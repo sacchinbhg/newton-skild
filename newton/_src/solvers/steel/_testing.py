@@ -38,6 +38,9 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     steps of flat 6- and 8-unit scissors land 12-17% off a 256-iteration serial sweep instead of 1-3%), while
     worlds whose factor never meets the floor run the unshifted arithmetic. Where that mode's accuracy matters,
     use the serial sweep.
+    ``closure_direct_contacts="elim"`` adds contact rows to it: their responses come from the
+    closure factor and ``closure_direct_contact_sweeps`` (default 16) sweeps solve them
+    (``closure_ds_contact_warps`` and ``closure_ds_contact_rows_per_warp`` shape the response phase).
     The sparse direct solve is correct on either mass solve, but on large looped mechanisms the dense Cholesky
     mass solve dominates the step (the Hoberman flower at resolution 2, one world: 199 ms per frame against
     2.37 ms with ``mass_solve="articulated_body"``), so pair it with the articulated-body solve there. Past the
