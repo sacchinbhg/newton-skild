@@ -66,13 +66,27 @@ def _run(model, solver, steps, dt, initial_qd, edit=None):
     return twists
 
 
-def _slide_box(device, *, scene, response, friction_combine, box_mu=0.8, ground_mu=0.4, edit_box_mu=None):
+def _slide_box(
+    device,
+    *,
+    scene,
+    response,
+    friction_combine,
+    box_mu=0.8,
+    ground_mu=0.4,
+    edit_box_mu=None,
+    friction_mode=newton.ShapeFrictionMode.SLIDING,
+):
     """Slide a box across the ground and return its x speed after every step."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-    builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=ground_mu, restitution=0.0, gap=0.01))
+    builder.add_ground_plane(
+        cfg=newton.ModelBuilder.ShapeConfig(mu=ground_mu, restitution=0.0, gap=0.01, friction_mode=friction_mode)
+    )
     xform = wp.transform(wp.vec3(0.0, 0.0, SLIDE_HALF), wp.quat_identity())
     body = _body(builder, scene, xform, _inertia(2.0 / 3.0 * SLIDE_HALF * SLIDE_HALF))
-    box_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=box_mu, restitution=0.0, gap=0.01)
+    box_cfg = newton.ModelBuilder.ShapeConfig(
+        density=0.0, mu=box_mu, restitution=0.0, gap=0.01, friction_mode=friction_mode
+    )
     box = builder.add_shape_box(body, hx=SLIDE_HALF, hy=SLIDE_HALF, hz=SLIDE_HALF, cfg=box_cfg)
     model = builder.finalize(device=device)
     solver = SolverSteel(model, iterations=32, **steel_mode_options(response), friction_combine=friction_combine)
@@ -187,6 +201,25 @@ class TestSteelMaterialCombineRoutes(unittest.TestCase):
                     with self.subTest(case=label):
                         speeds = _slide_box("cuda:0", scene=scene, response=response, friction_combine=mode)
                         _assert_deceleration(self, speeds, mu, label)
+
+    def test_frictionless_pairs_ignore_friction_combine(self):
+        """Keep a box on frictionless shapes sliding at its launch speed under every combine mode."""
+        for mode in COMBINE_MODES:
+            for scene, response in (
+                ("free", "immediate"),
+                ("articulated", "immediate"),
+                ("articulated", "propagation"),
+            ):
+                label = f"{mode}/{scene}/{response}"
+                with self.subTest(case=label):
+                    speeds = _slide_box(
+                        "cuda:0",
+                        scene=scene,
+                        response=response,
+                        friction_combine=mode,
+                        friction_mode=newton.ShapeFrictionMode.NONE,
+                    )
+                    np.testing.assert_allclose(speeds, SLIDE_SPEED, atol=1.0e-2, err_msg=label)
 
     def test_friction_combine_reads_notified_coefficient_edits(self):
         """Combine an in-place, notified shape friction edit under a non-average mode."""
