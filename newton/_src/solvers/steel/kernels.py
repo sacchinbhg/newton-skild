@@ -7,7 +7,7 @@ import warp as wp
 
 from ...core.types import MAXVAL
 from ...geometry.sdf_planar_recovery import MeshRecoveryData, active_recovery_contact, recovery_step_depth
-from ...sim import BodyFlags, JointType
+from ...sim import BodyFlags, JointType, ShapeFrictionMode
 from ...sim.articulation import (
     compute_2d_rotational_dofs,
     compute_3d_rotational_dofs,
@@ -15,6 +15,7 @@ from ...sim.articulation import (
 )
 from ...sim.contacts import GENERATION_SENTINEL
 from ..featherstone.kernels import jcalc_motion
+from ..solver import contact_friction_mode
 from .friction import contact_tangent_basis
 from .friction_patches import WARP_DETERMINISM_OFF, FrictionPatches, warmstart_dt_scale
 
@@ -5471,6 +5472,20 @@ def combine_shape_coefficients(shape_a: int, shape_b: int, coefficients: wp.arra
 
 
 @wp.func
+def _contact_mu(
+    shape_a: int,
+    shape_b: int,
+    shape_material_mu: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
+    friction_combine: int,
+):
+    """Return a shape pair's combined friction coefficient, zero for frictionless pairs."""
+    if contact_friction_mode(shape_material_friction_mode, shape_a, shape_b) == int(ShapeFrictionMode.NONE):
+        return 0.0
+    return combine_shape_coefficients(shape_a, shape_b, shape_material_mu, friction_combine)
+
+
+@wp.func
 def mixed_contact_restitution(
     shape_a: int,
     shape_b: int,
@@ -5624,6 +5639,7 @@ def prepare_world_contact_rows(
     prescribed_articulation: wp.array[int],
     articulation_origin: wp.array[wp.vec3],
     shape_material_mu: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
     shape_material_restitution: wp.array[float],
     friction_patches: FrictionPatches,
     contact_shared_anchor: int,
@@ -5677,7 +5693,7 @@ def prepare_world_contact_rows(
         if recovery_phi and recovery_phi[c] <= 0.0:
             phi = recovery_phi[c]
             restitution = 0.0
-        mu = combine_shape_coefficients(shape_a, shape_b, shape_material_mu, friction_combine)
+        mu = _contact_mu(shape_a, shape_b, shape_material_mu, shape_material_friction_mode, friction_combine)
         tangent0, tangent1 = contact_tangent_basis(normal)
 
         world_row_type[world, slot] = PGS_CONSTRAINT_TYPE_CONTACT
@@ -6964,6 +6980,7 @@ def _build_mf_contact_row(
     prescribed_articulation: wp.array[int],
     has_target_velocity: int,
     shape_material_mu: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
     contact_slots_needed: wp.array[int],
     shape_material_restitution: wp.array[float],
     friction_patches: FrictionPatches,
@@ -7029,7 +7046,7 @@ def _build_mf_contact_row(
     if recovery_phi and recovery_phi[c] <= 0.0:
         phi = recovery_phi[c]
         restitution = 0.0
-    mu = combine_shape_coefficients(shape_a, shape_b, shape_material_mu, friction_combine)
+    mu = _contact_mu(shape_a, shape_b, shape_material_mu, shape_material_friction_mode, friction_combine)
     point_a_normal, point_b_normal = contact_row_points(
         c, 0, point_a_world, point_b_world, contact_shared_anchor, contact_friction_shared_anchor, friction_patches
     )
@@ -7145,6 +7162,7 @@ def build_mf_contact_rows(
     prescribed_articulation: wp.array[int],
     has_target_velocity: int,
     shape_material_mu: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
     contact_slots_needed: wp.array[int],
     shape_material_restitution: wp.array[float],
     friction_patches: FrictionPatches,
@@ -7195,6 +7213,7 @@ def build_mf_contact_rows(
             prescribed_articulation,
             has_target_velocity,
             shape_material_mu,
+            shape_material_friction_mode,
             contact_slots_needed,
             shape_material_restitution,
             friction_patches,
@@ -8847,6 +8866,7 @@ def build_propagation_contact_rows(
     prescribed_articulation: wp.array[int],
     articulation_origin: wp.array[wp.vec3],
     shape_material_mu: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
     shape_material_restitution: wp.array[float],
     contact_slots_needed: wp.array[int],
     contact_shared_anchor: int,
@@ -8918,7 +8938,7 @@ def build_propagation_contact_rows(
         if recovery_phi and recovery_phi[c] <= 0.0:
             phi = recovery_phi[c]
             restitution = 0.0
-        mu = combine_shape_coefficients(shape_a, shape_b, shape_material_mu, friction_combine)
+        mu = _contact_mu(shape_a, shape_b, shape_material_mu, shape_material_friction_mode, friction_combine)
         tangent0, tangent1 = contact_tangent_basis(normal)
         com_a = wp.vec3(0.0)
         com_b = wp.vec3(0.0)
