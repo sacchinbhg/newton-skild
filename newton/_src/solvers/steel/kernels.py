@@ -5824,7 +5824,8 @@ def combine_coefficient_pair(value_a: float, has_a: bool, value_b: float, has_b:
             return value_a * value_b
         if combine == MATERIAL_COMBINE_MAX:
             return wp.max(value_a, value_b)
-        return (value_a + value_b) / 2.0
+        # Halving each before the sum keeps the mean of two finite coefficients finite.
+        return 0.5 * value_a + 0.5 * value_b
     if has_a:
         return value_a
     if has_b:
@@ -9151,10 +9152,37 @@ def build_distance_limit_rows(
 
 
 @wp.kernel
-def scale_array_inplace(values: wp.array[float], scale: float):
-    """Multiply every entry of ``values`` by ``scale``."""
-    i = wp.tid()
-    values[i] = values[i] * scale
+def scale_shape_friction(
+    shape_material_mu: wp.array[float],
+    scale: float,
+    shape_world: wp.array[wp.int32],
+    world_count: int,
+    # outputs
+    shape_mu: wp.array[float],
+    shape_mu_invalid: wp.array[wp.int32],
+    shape_mu_invalid_world: wp.array[wp.bool],
+    shape_friction_rejected: wp.array[wp.bool],
+):
+    """Write ``scale * shape_material_mu``, flagging shapes whose scaled coefficient is not finite and zeroing them.
+
+    ``shape_mu_invalid_world`` and ``shape_friction_rejected`` (``world_count + 1`` entries) mark the worlds
+    a flagged shape collides in.
+    """
+    shape = wp.tid()
+    mu = shape_material_mu[shape] * scale
+    if not wp.isfinite(mu):
+        wp.atomic_min(shape_mu_invalid, 0, shape)
+        mu = 0.0
+        world = shape_world[shape]
+        if world >= 0:
+            shape_mu_invalid_world[world] = True
+            shape_friction_rejected[world] = True
+        else:
+            # A global shape collides with every world.
+            for entry in range(world_count + 1):
+                shape_mu_invalid_world[entry] = True
+                shape_friction_rejected[entry] = True
+    shape_mu[shape] = mu
 
 
 # ---------------------------------------------------------------------------
