@@ -5357,6 +5357,56 @@ def test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction(
             SolverSteel(model, iterations=2, articulation_constraint_max=256, **options)
 
 
+def test_dense_direct_closure_solve_matches_the_block_solve(test, device):
+    """The dense per-thread closure solve writes what the sparse block solve writes, to float32 rounding.
+
+    The landing four-bar (9 DOFs) takes the dense kernel by default. At every solve of its 240-step landing, both
+    kernels run from the same inputs: the scaled rows, weights and ``diag(K)`` agree to float32 rounding, the contact
+    responses and diagonals to 2e-4, the velocity change to 2e-3 and the closure impulses (a difference of two terms
+    of order ``1 / eps``) to 1e-2, all relative to their largest entry. The two trajectories agree to 0.1 mm.
+    """
+    from newton._src.solvers.steel import closure_direct_sparse  # noqa: PLC0415
+
+    buffers = ("Jw", "qrow", "swrow", "kdiag", "cY", "status")
+    arrays = ("_v_out", "_impulses", "_diag")
+    tolerances = {"Jw": 1e-5, "qrow": 5e-5, "swrow": 1e-5, "kdiag": 1e-5, "cY": 2e-4, "_diag": 2e-4}
+    tolerances.update({"_v_out": 2e-3, "_impulses": 1e-2})
+    worst = dict.fromkeys(tolerances, 0.0)
+    original = closure_direct_sparse.launch_solve
+
+    def both(s, rhs, n, dt):
+        buf = s._closure_direct_sparse
+        test.assertTrue(buf.dense)
+        before = {k: getattr(buf, k).numpy().copy() for k in buffers}
+        before.update({k: getattr(s, k).numpy().copy() for k in arrays})
+        out = {}
+        for dense in (False, True):
+            for k in buffers:
+                getattr(buf, k).assign(before[k])
+            for k in arrays:
+                getattr(s, k).assign(before[k])
+            buf.dense = dense
+            original(s, rhs, n, dt)
+            out[dense] = {k: getattr(buf, k).numpy().astype(np.float64) for k in buffers}
+            out[dense].update({k: getattr(s, k).numpy().astype(np.float64) for k in arrays})
+        np.testing.assert_array_equal(out[True]["status"], out[False]["status"])
+        for k in tolerances:
+            a, b = out[False][k], out[True][k]
+            if k == "_v_out":
+                a, b = a - before[k], b - before[k]
+            worst[k] = max(worst[k], float(np.abs(a - b).max() / max(np.abs(a).max(), 1.0e-12)))
+
+    overrides = {**_SPARSE_ELIM, "closure_direct_eps": 1.0e-3, "closure_direct_contact_sweeps": 4}
+    with mock.patch.object(closure_direct_sparse, "launch_solve", both):
+        solver, dense, _ = _four_bar_drop(device, overrides, iterations=2)
+    for k, tol in tolerances.items():
+        test.assertLess(worst[k], tol, msg=k)
+    np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+    solver, block, _ = _four_bar_drop(device, {**overrides, "closure_direct_dense_max_dofs": 0}, iterations=2)
+    test.assertFalse(solver._closure_direct_sparse.dense)
+    test.assertLess(np.linalg.norm(dense - block, axis=2).max(), 1.0e-4)
+
+
 class TestSteelRevoluteLoop(unittest.TestCase):
     pass
 
@@ -5386,6 +5436,23 @@ class TestSteelSparseDirectClosureSolve(unittest.TestCase):
     pass
 
 
+def _on_the_block_solve(func):
+    """``func`` with the sparse block solve for every articulation size (no dense per-thread solve by default)."""
+
+    @functools.wraps(func)
+    def run(*args, **kwargs):
+        from newton._src.solvers.steel import closure_direct_dense  # noqa: PLC0415
+
+        with mock.patch.object(closure_direct_dense, "DENSE_MAX_DOFS", 0):
+            return func(*args, **kwargs)
+
+    return run
+
+
+# Compared after sixty steps of a motion whose velocities move by up to 7e-2 rad/s at step 50 when the initial ones
+# move by 1e-7 relative: the tolerance holds for the block solve's float32 rounding sequence, not for every one.
+_BLOCK_SOLVE_ONLY = ("test_sparse_direct_closure_solve_matches_the_serial_sweep",)
+
 for _name in (
     "test_sparse_direct_closure_solve_matches_float64",
     "test_sparse_direct_closure_solve_matches_the_serial_sweep",
@@ -5399,8 +5466,29 @@ for _name in (
     "test_sparse_direct_contact_responses_match_float64",
     "test_sparse_direct_contact_elim_is_translation_invariant",
     "test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction",
+    "test_dense_direct_closure_solve_matches_the_block_solve",
 ):
-    add_function_test(TestSteelSparseDirectClosureSolve, _name, globals()[_name], devices=get_cuda_test_devices())
+    _func = _on_the_block_solve(globals()[_name]) if _name in _BLOCK_SOLVE_ONLY else globals()[_name]
+    add_function_test(TestSteelSparseDirectClosureSolve, _name, _func, devices=get_cuda_test_devices())
+
+
+# The small mechanisms above take the dense per-thread solve by default; run the block solve's tests on it as well.
+for _name in (
+    "test_sparse_direct_closure_solve_matches_float64",
+    "test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve",
+    "test_sparse_direct_closure_solve_refactors_a_flat_scissor",
+    "test_sparse_direct_closure_solve_keeps_moving_scissors_finite",
+    "test_sparse_direct_closure_solve_keeps_folded_scissors_unshifted",
+    "test_sparse_direct_contact_elim_matches_the_serial_sweep",
+    "test_sparse_direct_contact_responses_match_float64",
+    "test_sparse_direct_contact_elim_is_translation_invariant",
+):
+    add_function_test(
+        TestSteelSparseDirectClosureSolve,
+        _name + "_on_the_block_solve",
+        _on_the_block_solve(globals()[_name]),
+        devices=get_cuda_test_devices(),
+    )
 for _name, _func in (
     ("test_sparse_direct_closure_rows_are_translation_invariant", test_closure_rows_are_translation_invariant),
     (
