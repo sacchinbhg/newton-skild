@@ -33,6 +33,11 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     ``diag(K)`` added, also in the refinements' proximal term; ``_closure_direct_sparse.status[0]``
     counts those refactors), ``closure_ds_threads`` (threads per world block),
     ``closure_ds_bc`` (update columns per pass) and ``closure_ds_timing`` (per-world phase times).
+    The shift trades accuracy along the nearly singular direction for a finite factor: on a flat scissor's
+    opening mode the shifted solve's velocities differ from the unshifted solution by tens of percent (the first
+    steps of flat 6- and 8-unit scissors land 12-17% off a 256-iteration serial sweep instead of 1-3%), while
+    worlds whose factor never meets the floor run the unshifted arithmetic. Where that mode's accuracy matters,
+    use the serial sweep.
     The sparse direct solve is correct on either mass solve, but on large looped mechanisms the dense Cholesky
     mass solve dominates the step (the Hoberman flower at resolution 2, one world: 199 ms per frame against
     2.37 ms with ``mass_solve="articulated_body"``), so pair it with the articulated-body solve there. Past the
