@@ -734,15 +734,19 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
     def test_torsion_warning_counts_a_radius_only_off_the_free_body_route(self):
         """A plane's torsion radius supplies a hinged sphere's contact but not a free sphere's, which patch torsion skips."""
         torsional = newton.ShapeFrictionMode.SLIDING_TORSIONAL
-        for hinged in (True, False):
-            model = _sphere_on_plane(hinged, (torsional, torsional), (3, 3))
-            model.steel.min_torsional_patch_radius.assign(np.array([0.01, 0.0], dtype=np.float32))
-            with self.subTest(hinged=hinged), warnings.catch_warnings(record=True) as seen:
-                warnings.simplefilter("always", newton.NewtonWarning)
-                # The rolling override turns on the free-body angular rows without a spin row.
-                SolverSteel(model, iterations=8, contact_warmstart=False, free_rigid_rolling_friction=0.004)
-                messages = [str(w.message) for w in seen if issubclass(w.category, newton.NewtonWarning)]
-                self.assertEqual(any("applies torsional friction only" in m for m in messages), not hinged)
+        # The rolling override turns on the free-body angular rows without a spin row; without it there are none.
+        for options in ({"free_rigid_rolling_friction": 0.004}, {}):
+            for hinged, radii in ((True, (0.01, 0.0)), (False, (0.01, 0.0)), (False, (0.01, 0.01))):
+                model = _sphere_on_plane(hinged, (torsional, torsional), (3, 3))
+                model.steel.min_torsional_patch_radius.assign(np.array(radii, dtype=np.float32))
+                with (
+                    self.subTest(options=options, hinged=hinged, radii=radii),
+                    warnings.catch_warnings(record=True) as seen,
+                ):
+                    warnings.simplefilter("always", newton.NewtonWarning)
+                    SolverSteel(model, iterations=8, contact_warmstart=False, **options)
+                    messages = [str(w.message) for w in seen if issubclass(w.category, newton.NewtonWarning)]
+                    self.assertEqual(any("applies torsional friction only" in m for m in messages), not hinged)
 
     def test_inactive_friction_zeroes_both_rows_of_each_pair(self):
         """Hold both rows of a sliding and a rolling pair at zero until friction activates, then solve both."""

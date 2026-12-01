@@ -105,24 +105,23 @@ def validate_free_rigid_angular_friction(solver) -> None:
 def unsupplied_angular_friction(solver, torsion_radius: np.ndarray) -> tuple[bool, bool]:
     """Return whether a shape requests rolling, or torsional, friction that no row supplies.
 
-    With free-body angular rows each candidate contact pair is checked: it gets them when both bodies are on the
-    free-body route and either shape enables the row (condim or override, mode not ``NONE``); off that route torsional
-    friction comes from a positive ``torsion_radius`` [m] on either shape. Needs :func:`free_rigid_route_bodies`.
+    Each candidate contact pair is checked: it gets free-body angular rows when both bodies are on the free-body route
+    and either shape enables the row (condim or override, mode not ``NONE``); off that route torsional friction comes
+    from a positive ``torsion_radius`` [m] on either shape.
     """
     model = solver.model
     modes = model.shape_material_friction_mode.numpy()
     rolling_requested = modes & FRICTION_ROLLING_BIT != 0
     torsional_requested = modes & FRICTION_TORSIONAL_BIT != 0
-    if not solver._free_rigid_angular_rows:
-        return bool(np.any(rolling_requested)), bool(np.any(torsional_requested & (torsion_radius <= 0.0)))
-    condim = solver._namespaced_attribute("condim")
-    values = condim.numpy() if condim is not None else np.full(model.shape_count, 3)
     shape_body = model.shape_body.numpy()
-    route = solver._free_rigid_route_body.numpy()
-    on_route = (shape_body < 0) | (route[np.maximum(shape_body, 0)] != 0)
-    enabled = _friction_enabled(model)
-    spin_rows = enabled & ((solver._free_rigid_torsional_friction is not None) | (values >= 4))
-    rolling_rows = enabled & ((solver._free_rigid_rolling_friction is not None) | (values >= 6))
+    on_route = (shape_body < 0) | _route_body_mask(solver)[np.maximum(shape_body, 0)]
+    spin_rows = rolling_rows = np.zeros_like(on_route)
+    if solver._free_rigid_angular_rows:
+        condim = solver._namespaced_attribute("condim")
+        values = condim.numpy() if condim is not None else np.full(model.shape_count, 3)
+        enabled = _friction_enabled(model)
+        spin_rows = enabled & ((solver._free_rigid_torsional_friction is not None) | (values >= 4))
+        rolling_rows = enabled & ((solver._free_rigid_rolling_friction is not None) | (values >= 6))
     rolling = _has_unsupplied_pair(model, rolling_requested, on_route, rolling_rows, np.zeros_like(on_route))
     torsional = _has_unsupplied_pair(model, torsional_requested, on_route, spin_rows, torsion_radius > 0.0)
     return rolling, torsional
@@ -135,15 +134,7 @@ def free_rigid_route_bodies(solver) -> wp.array | None:
     """
     if not solver._free_rigid_angular_rows:
         return None
-    model = solver.model
-    route = np.zeros(max(model.body_count, 1), dtype=np.int32)
-    if model.body_count and solver._has_free_rigid_bodies:
-        body_art = solver._body_to_articulation.numpy()[: model.body_count]
-        response = solver._articulation_response_dof_count.numpy()
-        free = solver._is_free_rigid.numpy()
-        safe = np.maximum(body_art, 0)
-        route[: model.body_count] = (body_art < 0) | (response[safe] == 0) | (free[safe] != 0)
-    return wp.array(route, dtype=wp.int32, device=model.device)
+    return wp.array(_route_body_mask(solver).astype(np.int32), dtype=wp.int32, device=solver.model.device)
 
 
 def launch_free_rigid_angular_friction_rows(solver, state_aug, contacts, threads: int) -> None:
@@ -379,3 +370,16 @@ def _has_unsupplied_pair(
         return False
     pairs = pairs.numpy().reshape((-1, 2))
     return bool(np.any(weights[categories[pairs[:, 0]], categories[pairs[:, 1]]]))
+
+
+def _route_body_mask(solver) -> np.ndarray:
+    """Mark each body on the free-body route on the host."""
+    model = solver.model
+    route = np.zeros(max(model.body_count, 1), dtype=bool)
+    if model.body_count and solver._has_free_rigid_bodies:
+        body_art = solver._body_to_articulation.numpy()[: model.body_count]
+        response = solver._articulation_response_dof_count.numpy()
+        free = solver._is_free_rigid.numpy()
+        safe = np.maximum(body_art, 0)
+        route[: model.body_count] = (body_art < 0) | (response[safe] == 0) | (free[safe] != 0)
+    return route
