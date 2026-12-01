@@ -66,6 +66,7 @@ from .implicit_velocity import (
     eval_velocity_derivative_product,
     eval_velocity_derivative_product_levels,
     flag_discontinuous_articulations,
+    forget_published_velocity,
     store_velocity_derivative_correction,
 )
 from .kernels import (
@@ -4232,7 +4233,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         articulation does not reuse a stale factorization, anchor or pose;
         other worlds keep their refresh cadence and history. An anchor between bodies of
         two entries (for example a global body and a world body) is discarded when either
-        is selected. Global articulations share world 0's rows, so selecting the global
+        is selected. With ``velocity_terms_theta`` above ``0`` it also drops the selected worlds' delayed
+        velocity-terms correction, which was measured at the pose before the reset. Global articulations share
+        world 0's rows, so selecting the global
         entry also discards world 0's warm-start impulses while a dynamic global
         articulation exists. Any reset, whatever its mask, also clears the solver-wide contact
         torsion input error; it clears the disabled-tree-joint and invalid-joint-friction status of the
@@ -4277,6 +4280,20 @@ class SolverSteel(SolverBase, CouplingInterface):
             # The torsion status is solver-wide; a cause that persists latches again on the next step.
             self._device_torsion.clear_status()
         world_mask = self._normalize_reset_world_mask(world_mask)
+        if self._ivt_buffers is not None:
+            # The delayed velocity-terms correction was measured at the old pose; a pose-only change keeps qd.
+            wp.launch(
+                forget_published_velocity,
+                dim=self.model.joint_dof_count,
+                inputs=[
+                    self._ivt_buffers["dof_art"],
+                    self._articulation_model_world,
+                    world_mask,
+                    int(self.model.world_count),
+                ],
+                outputs=[self._ivt_buffers["qd_published"]],
+                device=self.model.device,
+            )
         if self._sleeping is not None:
             if world_mask is None:
                 self._sleeping.wake()

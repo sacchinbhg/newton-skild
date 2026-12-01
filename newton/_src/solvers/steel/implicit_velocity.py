@@ -20,6 +20,7 @@ the kernel picks ``s = max|v| / max|x|`` per articulation so neither evaluation 
 import numpy as np
 import warp as wp
 
+from ...core.reset import reset_world_selected
 from .friction_patches import WARP_DETERMINISM_OFF
 from .kernels import _active_free_root_dof_start, compute_link_kinematics, write_body_dynamics
 from .latency_fused import _block_sync
@@ -227,6 +228,25 @@ def flag_discontinuous_articulations(
     art = dof_articulation[d]
     if art >= 0 and qd_in[d] != qd_published[d]:
         articulation_flag[art] = 1
+
+
+@wp.kernel
+def forget_published_velocity(
+    dof_articulation: wp.array[int],
+    articulation_world: wp.array[int],
+    world_mask: wp.array[wp.bool],
+    world_count: int,
+    # outputs
+    qd_published: wp.array[float],
+):
+    """Mark the DOFs of the articulations ``world_mask`` selects (all with a null mask) as not continuing."""
+    d = wp.tid()
+    art = dof_articulation[d]
+    if art < 0:
+        return
+    if not world_mask or reset_world_selected(articulation_world[art], world_mask, world_count):
+        # NaN never compares equal, so the next step drops the delayed correction.
+        qd_published[d] = wp.nan
 
 
 @wp.kernel

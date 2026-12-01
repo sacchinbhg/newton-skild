@@ -5527,8 +5527,11 @@ def test_velocity_terms_theta_matches_float64_reference(test, device):
             SolverSteel(_build_double_pendulum(device), velocity_terms_theta=theta)
 
 
-def _floating_chain_momentum_drift(device, theta, steps=500, dt=0.002):
-    """Change of total linear momentum [kg m/s] of a spinning free-floating two-link chain in zero gravity."""
+_FC_QD = (0.5, -0.2, 0.3, 2.0, 5.0, -3.0, 8.0)  # free-floating chain velocity: free root then hinge
+
+
+def _floating_chain_builder():
+    """Free-floating two-link chain (a free base and a skewed hinge) in zero gravity."""
     b = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
     base = b.add_link(
         xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()),
@@ -5549,8 +5552,13 @@ def _floating_chain_momentum_drift(device, theta, steps=500, dt=0.002):
         axis=(0.3, 1.0, 0.2),
     )
     b.add_articulation([j_free, j_hinge])
-    model = b.finalize(device=device)
-    model.joint_qd.assign(np.array([0.5, -0.2, 0.3, 2.0, 5.0, -3.0, 8.0], dtype=np.float32))
+    return b
+
+
+def _floating_chain_momentum_drift(device, theta, steps=500, dt=0.002):
+    """Change of total linear momentum [kg m/s] of a spinning free-floating two-link chain in zero gravity."""
+    model = _floating_chain_builder().finalize(device=device)
+    model.joint_qd.assign(np.array(_FC_QD, dtype=np.float32))
     solver = SolverSteel(model, iterations=1, update_mass_matrix_interval=1, velocity_terms_theta=theta)
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
@@ -5577,6 +5585,102 @@ def test_velocity_terms_theta_keeps_floating_base_momentum(test, device):
     for theta in (0.5, 1.0):
         with test.subTest(velocity_terms_theta=theta):
             test.assertLess(_floating_chain_momentum_drift(device, theta), 1.1 * explicit)
+
+
+def _two_floating_chains(device):
+    """Two worlds of the spinning floating chain; returns the model, a stepped-from state and its ping-pong peer."""
+    main = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+    chain = _floating_chain_builder()
+    for _ in range(2):
+        main.add_world(chain)
+    model = main.finalize(device=device)
+    model.joint_qd.assign(np.tile(np.array(_FC_QD, dtype=np.float32), 2))
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    return model, state_0, state_1
+
+
+def _chain_solver(model):
+    return SolverSteel(model, iterations=1, update_mass_matrix_interval=1, velocity_terms_theta=0.5)
+
+
+def _chain_rollout(solver, state_0, state_1, steps, dt):
+    """World 0's joint state [8 coordinates, 7 velocities] after each of ``steps`` eager steps."""
+    out = []
+    for _ in range(steps):
+        solver.step(state_0, state_1, None, None, dt)
+        state_0, state_1 = state_1, state_0
+        out.append(np.concatenate([state_0.joint_q.numpy()[:8], state_0.joint_qd.numpy()[:7]]))
+    return np.asarray(out)
+
+
+def _copy_state(model, state):
+    copy = model.state()
+    for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+        getattr(copy, name).assign(getattr(state, name))
+    return copy
+
+
+def test_velocity_terms_theta_reset_drops_the_delayed_correction(test, device):
+    """Drop the delayed correction of the worlds a reset selects, so a pose-only teleport steps like a fresh solver.
+
+    World 0 of two spinning floating chains is moved to a new pose with its velocity kept and reset, with a full and
+    with a one-world mask. The velocity guard cannot see the change, so a correction measured at the old pose would
+    reach the next step; after the reset world 0 matches a fresh solver started from the same state, bit for bit.
+    """
+    dt = 0.002
+    for mask in (None, [True, False, False]):
+        with test.subTest(world_mask=mask):
+            model, state_0, state_1 = _two_floating_chains(device)
+            solver = _chain_solver(model)
+            for _ in range(15):
+                solver.step(state_0, state_1, None, None, dt)
+                solver.step(state_1, state_0, None, None, dt)
+            # Teleport world 0: turn the base and bend the hinge; joint_qd stays the published one.
+            q = state_0.joint_q.numpy()
+            q[3:7] = [*wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 1.0)]
+            q[7] += 0.8
+            state_0.joint_q.assign(q)
+            newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+            solver.reset(state_0, None if mask is None else _mask(mask, device))
+            fresh_0 = _copy_state(model, state_0)
+            fresh = _chain_rollout(_chain_solver(model), fresh_0, model.state(), 20, dt)
+            np.testing.assert_array_equal(_chain_rollout(solver, state_0, state_1, 20, dt), fresh)
+
+
+def test_velocity_terms_theta_drops_the_correction_after_a_velocity_write(test, device):
+    """Drop a world's delayed correction once its joint state is written in place between captured steps.
+
+    Two spinning floating chains step in a captured CUDA graph; world 0's coordinates and velocities are then
+    overwritten in place, without a reset. Its input velocity no longer is the published one, so the next step uses
+    the explicit bias and world 0 matches a fresh solver started from the written state, bit for bit.
+    """
+    dt = 0.002
+    model, state_0, state_1 = _two_floating_chains(device)
+    solver = _chain_solver(model)
+
+    def step_pair():
+        solver.step(state_0, state_1, None, None, dt)
+        solver.step(state_1, state_0, None, None, dt)
+
+    step_pair()
+    with wp.ScopedCapture(device=device) as capture:
+        step_pair()
+    for _ in range(25):
+        wp.capture_launch(capture.graph)
+    q, qd = state_0.joint_q.numpy(), state_0.joint_qd.numpy()
+    q[3:7] = [*wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 1.0)]
+    q[7] += 0.8
+    qd[:7] = (-0.3, 0.4, 0.1, -4.0, 2.0, 3.0, -6.0)
+    state_0.joint_q.assign(q)
+    state_0.joint_qd.assign(qd)
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    fresh = _chain_rollout(_chain_solver(model), _copy_state(model, state_0), model.state(), 50, dt)
+    captured = []
+    for _ in range(25):
+        wp.capture_launch(capture.graph)
+        captured.append(np.concatenate([state_0.joint_q.numpy()[:8], state_0.joint_qd.numpy()[:7]]))
+    np.testing.assert_array_equal(np.asarray(captured), fresh[1::2])
 
 
 _RH_L, _RH_R = 0.2, 0.02  # rhombus bar half length and capsule radius [m]
@@ -5760,6 +5864,18 @@ add_function_test(
     "test_velocity_terms_theta_keeps_floating_base_momentum",
     test_velocity_terms_theta_keeps_floating_base_momentum,
     devices=get_test_devices(),
+)
+add_function_test(
+    TestSteelVelocityTermsTheta,
+    "test_velocity_terms_theta_reset_drops_the_delayed_correction",
+    test_velocity_terms_theta_reset_drops_the_delayed_correction,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSteelVelocityTermsTheta,
+    "test_velocity_terms_theta_drops_the_correction_after_a_velocity_write",
+    test_velocity_terms_theta_drops_the_correction_after_a_velocity_write,
+    devices=get_cuda_test_devices(),
 )
 add_function_test(
     TestSteelVelocityTermsTheta,
