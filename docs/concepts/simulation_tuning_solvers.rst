@@ -320,14 +320,17 @@ repository examples spend tuning effort, not a shared solver API.
        cost depends on the scene and can be significant for colored free-body
        piles. Each CUDA sweep keeps its row order, factorization
        and specialized solver, including fused colored propagation.
-       The opt-in ``velocity_terms_theta`` weights the end-of-step velocity in
-       the Coriolis, centrifugal and gyroscopic forces of articulations
-       (``1`` is the first-order form of MuJoCo's ``implicit`` integrator).
-       ``0.5`` cancels the first-order frequency error that both ``0`` and
-       ``1`` leave on fast closed loops, which can allow a larger ``dt``; each
-       step's correction enters the next step's prediction, so loop closures
-       and contacts keep their velocity targets. It costs one more
-       inverse-dynamics pass and mass solve per step.
+       The opt-in ``velocity_terms_theta`` (in ``[0, 0.5]``) weights the
+       end-of-step velocity in the Coriolis, centrifugal and gyroscopic forces
+       of articulations. ``0.5`` cancels the first-order frequency error the
+       explicit bias leaves on fast closed loops, which can allow a larger
+       ``dt``; each step's correction enters the next step's prediction, so
+       loop closures and contacts keep their velocity targets. That delay
+       makes the step only conditionally stable, so it can still diverge at a
+       large ``dt`` times angular rate, and weights above ``0.5`` (which add
+       energy on fast loops) are rejected. On slow loops it can cost some
+       phase accuracy. It costs one more inverse-dynamics pass and mass solve
+       per step.
        Experimental contact torsion adds spin friction to the contacts of
        articulated bodies whose shapes carry a positive
        ``steel:min_torsional_patch_radius`` (imported from

@@ -14,7 +14,8 @@ measured on each step's solved velocity ``v_out`` and added to the next step's u
 step's constraint solve projects it onto every loop closure and contact; the one-step delay changes the step by
 ``O(h^3)``. ``H`` stays symmetric, so every mass solve and constraint path is unchanged. ``D x`` is formed without
 ``D``: the bias is quadratic in the velocity, so ``D(v) x = (c(v + s x) - c(v - s x)) / (2 s)`` for any ``s``;
-the kernel picks ``s = max|v| / max|x|`` per articulation so neither evaluation cancels in float32.
+the kernel picks ``s = max|v| / max|x|`` per articulation so neither evaluation cancels in float32. The delay makes
+the step a two-step recurrence that is only conditionally stable, which is why the solver caps ``theta`` at 0.5.
 """
 
 import numpy as np

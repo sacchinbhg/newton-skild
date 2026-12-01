@@ -5499,14 +5499,14 @@ def test_velocity_terms_theta_matches_float64_reference(test, device):
 
     A double pendulum released horizontally reaches 12 rad/s in 0.3 s. For each ``theta`` the joint trajectory
     follows the float64 step that adds each step's ``-theta dt H^-1 (dc/dv) (v+ - v)`` to the next step's
-    prediction. The float64 trajectories of theta 0 and 1 part by more than 0.01 rad, far above the float32
-    tolerance, and theta 0.5 lies between them.
+    prediction. The float64 trajectories of theta 0 and 0.5 part by more than 5 mrad, far above the float32
+    tolerance, and theta 0.25 lies between them. Weights above 0.5 are rejected.
     """
     steps, dt = 150, 0.002
-    thetas = (0.0, 0.5, 1.0)
+    thetas = (0.0, 0.25, 0.5)
     refs = {theta: _double_pendulum_reference(steps, dt, theta) for theta in thetas}
-    test.assertGreater(float(np.abs(refs[1.0][:, :2] - refs[0.0][:, :2]).max()), 1.0e-2)
     test.assertGreater(float(np.abs(refs[0.5][:, :2] - refs[0.0][:, :2]).max()), 5.0e-3)
+    test.assertGreater(float(np.abs(refs[0.25][:, :2] - refs[0.0][:, :2]).max()), 2.0e-3)
     for theta in thetas:
         with test.subTest(velocity_terms_theta=theta):
             model = _build_double_pendulum(device)
@@ -5522,7 +5522,7 @@ def test_velocity_terms_theta_matches_float64_reference(test, device):
             history = np.asarray(history)
             np.testing.assert_allclose(history[:, :2], refs[theta][:, :2], atol=1.0e-4)
             np.testing.assert_allclose(history[:, 2:], refs[theta][:, 2:], atol=2.0e-3)
-    for theta in (-0.1, 1.5):
+    for theta in (-0.1, 0.75, 1.0):
         with test.assertRaisesRegex(ValueError, "velocity_terms_theta"):
             SolverSteel(_build_double_pendulum(device), velocity_terms_theta=theta)
 
@@ -5579,10 +5579,10 @@ def test_velocity_terms_theta_keeps_floating_base_momentum(test, device):
     """Differentiate the free root's transport ``w x v`` along with the bias, so the weight adds no momentum drift.
 
     The free root's bias, taken at its COM, holds ``m w x v``, which the predictor's transport cancels; correcting
-    the bias alone pushed the chain's COM (drift 1.6x and 2.2x the explicit step's at theta 0.5 and 1).
+    the bias alone pushed the chain's COM (drift 1.6x the explicit step's at theta 0.5).
     """
     explicit = _floating_chain_momentum_drift(device, 0.0)
-    for theta in (0.5, 1.0):
+    for theta in (0.25, 0.5):
         with test.subTest(velocity_terms_theta=theta):
             test.assertLess(_floating_chain_momentum_drift(device, theta), 1.1 * explicit)
 
@@ -5839,12 +5839,13 @@ def _branched_tree_rollout(device, kernel, theta, steps=200, dt=0.002, worlds=3)
 def test_velocity_terms_theta_level_kernel_matches_serial(test, device):
     """Form the velocity-derivative product level by level, one block per articulation, as the serial kernel does.
 
-    On a spinning floating tree with a forked branch the weight moves the joints by 0.05 rad over 200 steps; the
-    level kernel gathers each joint's child wrenches in the serial pass's order, so the rollouts agree exactly.
+    On a spinning floating tree with a forked branch the weight moves the joints by more than 0.01 rad over 200
+    steps; the level kernel gathers each joint's child wrenches in the serial pass's order, so the rollouts agree
+    exactly.
     """
     explicit = _branched_tree_rollout(device, "serial", 0.0)
-    serial = _branched_tree_rollout(device, "serial", 1.0)
-    levels = _branched_tree_rollout(device, "levels", 1.0)
+    serial = _branched_tree_rollout(device, "serial", 0.5)
+    levels = _branched_tree_rollout(device, "levels", 0.5)
     test.assertGreater(float(np.abs(serial - explicit).max()), 1.0e-2)
     np.testing.assert_allclose(levels, serial, rtol=0.0, atol=1.0e-6)
 

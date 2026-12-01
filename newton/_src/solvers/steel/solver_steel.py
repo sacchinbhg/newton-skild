@@ -2919,21 +2919,27 @@ class SolverSteel(SolverBase, CouplingInterface):
                 below ``0.5`` the step needs ``w * dt < 2 / sqrt(1 - 2 * theta)``, which is
                 ``w * dt < 2`` at ``0``. Values other than ``1`` require ``drive_mode="augmented"``;
                 other values raise :class:`ValueError`. Construction-only.
-            velocity_terms_theta: Weight ``theta`` in ``[0, 1]`` of the end-of-step velocity in the
+            velocity_terms_theta: Weight ``theta`` in ``[0, 0.5]`` of the end-of-step velocity in the
                 velocity-product forces of the inverse dynamics (Coriolis, centrifugal, gyroscopic), in
                 first-order form: each step measures ``-theta * dt * H^-1 D (qd - qd_0)``, with ``D`` the
                 derivative of the joint bias force ``c(q, qd)`` with respect to ``qd`` at the start-of-step
                 velocity ``qd_0`` and ``qd`` the solved velocity, and adds it to the next step's unconstrained
                 prediction. That step's constraint solve projects it, so every loop closure and contact still
                 meets its velocity target at the end of each step; the one-step delay changes the step by
-                ``O(dt^3)``. ``0`` (the default) keeps the explicit bias and adds no work. ``1`` is the
-                linearization of MuJoCo's ``implicit`` integrator. Both leave a fast closed loop with a
-                frequency error first order in ``dt``, of equal size and opposite sign; ``0.5`` cancels it. On
-                a four-bar swinging for 10 s at a 1.04 ms step the crank angle error is 17 deg at ``0``, 17 deg
-                at ``1`` and 0.6 deg at ``0.5``. A nonzero ``theta`` costs one more inverse-dynamics pass and
-                mass solve per step. The delayed correction applies only to articulations whose input velocity
-                is, bitwise, the one the previous step published; a reset or a written velocity drops it.
-                Single free rigid bodies keep their own gyroscopic update. Construction-only.
+                ``O(dt^3)``. ``0`` (the default) keeps the explicit bias and adds no work. The explicit bias
+                leaves a fast closed loop with a frequency error first order in ``dt``; the weight scales it by
+                ``1 - 2 * theta``, so ``0.5`` cancels it. On a four-bar swinging for 10 s at a 1.04 ms step the
+                crank angle error is 17 deg at ``0`` and 0.6 deg at ``0.5``. The delay makes the step a two-step
+                recurrence that is only conditionally stable: for a gyroscopic mode with ``a = dt * eig(H^-1 D)``
+                imaginary, the step grows faster than the explicit one once ``|a|`` passes about 0.84 at
+                ``0.5``, so it can still diverge at a large ``dt`` times the angular rate. Weights above ``0.5``
+                are rejected: they cross that bound earlier (0.66 at ``1``), add energy on fast loops and diverge
+                sooner, so ``1`` does not behave like MuJoCo's ``implicit`` integrator although it matches it to
+                first order. On slow loops ``0.5`` can cost some phase accuracy. A nonzero ``theta`` costs one
+                more inverse-dynamics pass and mass solve per step. The delayed correction applies only to
+                articulations whose input velocity is, bitwise, the one the previous step published; a written
+                velocity or a :meth:`reset` of their world drops it. Single free rigid bodies keep their own
+                gyroscopic update. Construction-only.
 
         Raises:
             ValueError: If the world count and the row capacities would pass the ``2**31 - 1`` elements of a
@@ -3068,8 +3074,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise ValueError("drive_stiffness_theta other than 1 requires drive_mode='augmented'")
         self._drive_stiffness_theta = drive_stiffness_theta
         velocity_terms_theta = float(velocity_terms_theta)
-        if not 0.0 <= velocity_terms_theta <= 1.0:
-            raise ValueError(f"velocity_terms_theta must be in [0, 1], got {velocity_terms_theta}")
+        if not 0.0 <= velocity_terms_theta <= 0.5:
+            # Above 0.5 the lagged step adds energy on fast loops and diverges sooner (see the docstring).
+            raise ValueError(f"velocity_terms_theta must be in [0, 0.5], got {velocity_terms_theta}")
         self._velocity_terms_theta = velocity_terms_theta
         self._ivt_buffers = None
         # D x kernel (override): "serial" (one thread per articulation), "levels" (one block per articulation,
