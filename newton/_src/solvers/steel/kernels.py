@@ -8067,6 +8067,8 @@ def build_mf_contact_rows(
 def gate_free_rigid_angular_coefficients(
     shape_condim: wp.array[wp.int32],
     has_condim: int,
+    shape_friction_mode: wp.array[wp.int32],
+    has_friction_mode: int,
     shape_mu_torsional: wp.array[float],
     shape_mu_rolling: wp.array[float],
     torsional_override: float,
@@ -8075,21 +8077,25 @@ def gate_free_rigid_angular_coefficients(
     free_rigid_mu_torsional: wp.array[float],
     free_rigid_mu_rolling: wp.array[float],
 ):
-    """Write each shape's free-rigid coefficients [m]: an override where given, else the material behind condim."""
+    """Write each shape's free-rigid coefficients [m]: an override where given, else the material behind condim.
+
+    A ``ShapeFrictionMode.NONE`` shape contributes zero, so a contact of two such shapes stays frictionless.
+    """
     shape = wp.tid()
     condim = int(3)
     if has_condim != 0:
         condim = shape_condim[shape]
     torsional = float(0.0)
     rolling = float(0.0)
-    if torsional_override >= 0.0:
-        torsional = torsional_override
-    elif condim >= 4:
-        torsional = shape_mu_torsional[shape]
-    if rolling_override >= 0.0:
-        rolling = rolling_override
-    elif condim >= 6:
-        rolling = shape_mu_rolling[shape]
+    if has_friction_mode == 0 or shape_friction_mode[shape] != int(ShapeFrictionMode.NONE):
+        if torsional_override >= 0.0:
+            torsional = torsional_override
+        elif condim >= 4:
+            torsional = shape_mu_torsional[shape]
+        if rolling_override >= 0.0:
+            rolling = rolling_override
+        elif condim >= 6:
+            rolling = shape_mu_rolling[shape]
     if not wp.isfinite(torsional) or torsional < 0.0:
         torsional = 0.0
     if not wp.isfinite(rolling) or rolling < 0.0:

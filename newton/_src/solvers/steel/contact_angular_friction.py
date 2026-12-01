@@ -6,7 +6,7 @@ A shape opts in through the ``steel:condim`` custom attribute, borrowing MuJoCo'
 convention: at 4 it contributes :attr:`~newton.Model.shape_material_mu_torsional` [m]
 to a spin row about the contact normal, at 6 also :attr:`~newton.Model.shape_material_mu_rolling`
 [m] to a rolling pair about the contact tangents. A contact takes the larger coefficient of its
-two shapes. The rows follow the contact's sliding pair, ``[normal, t1, t2, roll1, roll2, spin]``,
+two shapes; a shape whose friction mode is ``NONE`` contributes none. The rows follow the contact's sliding pair, ``[normal, t1, t2, roll1, roll2, spin]``,
 and are bounded by their coefficient times the pooled normal load of the contact's patch: the
 rolling pair on a disk, the spin row on a box. Only contacts on the free-body route (free bodies
 against free bodies or static and kinematic geometry) receive them.
@@ -15,6 +15,7 @@ against free bodies or static and kinematic geometry) receive them.
 import numpy as np
 import warp as wp
 
+from ...sim import ShapeFrictionMode
 from .kernels import (
     MF_META_ROW_TYPE_BITS,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
@@ -42,9 +43,10 @@ def configure_free_rigid_angular_friction(solver, model, torsional: float | None
     if values is not None:
         _check_condim_values(values)
     overridden = torsional is not None or rolling is not None
-    # Kernel argument for a model without steel:condim; the gate kernel ignores it.
+    # Kernel argument for a model without steel:condim or friction modes; the gate kernel ignores it.
     solver._free_rigid_condim_placeholder = wp.zeros(1, dtype=wp.int32, device=model.device)
-    solver._free_rigid_angular_rows = bool(overridden or (values is not None and np.any(values >= 4)))
+    gated = values is not None and np.any((values >= 4) & _friction_enabled(model))
+    solver._free_rigid_angular_rows = bool(overridden or gated)
     if not solver._free_rigid_angular_rows:
         return
     if values is not None:
@@ -69,6 +71,7 @@ def refresh_free_rigid_angular_friction(solver) -> None:
         return
     model = solver.model
     condim = solver._namespaced_attribute("condim")
+    modes = model.shape_material_friction_mode
     torsional, rolling = solver._free_rigid_torsional_friction, solver._free_rigid_rolling_friction
     wp.launch(
         gate_free_rigid_angular_coefficients,
@@ -76,6 +79,8 @@ def refresh_free_rigid_angular_friction(solver) -> None:
         inputs=[
             condim if condim is not None else solver._free_rigid_condim_placeholder,
             int(condim is not None),
+            modes if modes is not None else solver._free_rigid_condim_placeholder,
+            int(modes is not None),
             model.shape_material_mu_torsional,
             model.shape_material_mu_rolling,
             -1.0 if torsional is None else torsional,
@@ -93,6 +98,26 @@ def validate_free_rigid_angular_friction(solver) -> None:
         values = condim.numpy()
         _check_condim_values(values)
         _check_gated_coefficients(solver.model, values)
+
+
+def free_rigid_angular_shapes(solver) -> tuple[np.ndarray, np.ndarray]:
+    """Mark the shapes whose free-body contacts get spin rows and rolling rows, as the gate kernel and allocator do.
+
+    Needs :func:`free_rigid_route_bodies` to have run.
+    """
+    model = solver.model
+    none = np.zeros(model.shape_count, dtype=bool)
+    if not solver._free_rigid_angular_rows or not model.shape_count:
+        return none, none
+    condim = solver._namespaced_attribute("condim")
+    values = condim.numpy() if condim is not None else np.full(model.shape_count, 3)
+    shape_body = model.shape_body.numpy()
+    route = solver._free_rigid_route_body.numpy()
+    on_route = (shape_body < 0) | (route[np.maximum(shape_body, 0)] != 0)
+    active = on_route & _friction_enabled(model)
+    spin = active & ((solver._free_rigid_torsional_friction is not None) | (values >= 4))
+    rolling = active & ((solver._free_rigid_rolling_friction is not None) | (values >= 6))
+    return spin, rolling
 
 
 def free_rigid_route_bodies(solver) -> wp.array | None:
@@ -306,12 +331,20 @@ def _check_condim_values(values: np.ndarray) -> None:
         raise ValueError(f"steel:condim must be 3, 4 or 6, got {int(invalid[0])}")
 
 
+def _friction_enabled(model) -> np.ndarray:
+    """Mark the shapes whose friction mode is not ``NONE``; a ``NONE`` shape contributes no angular coefficient."""
+    if model.shape_material_friction_mode is None:
+        return np.ones(model.shape_count, dtype=bool)
+    return model.shape_material_friction_mode.numpy() != int(ShapeFrictionMode.NONE)
+
+
 def _check_gated_coefficients(model, condim: np.ndarray) -> None:
     """Reject a negative or non-finite coefficient on a shape whose condim enables its row."""
+    enabled = _friction_enabled(model)
     for name, array, gate in (
         ("shape_material_mu_torsional", model.shape_material_mu_torsional, 4),
         ("shape_material_mu_rolling", model.shape_material_mu_rolling, 6),
     ):
-        values = array.numpy()[condim >= gate]
+        values = array.numpy()[(condim >= gate) & enabled]
         if not np.all(np.isfinite(values)) or np.any(values < 0.0):
             raise ValueError(f"{name} must be finite and non-negative on shapes with steel:condim {gate} or above")

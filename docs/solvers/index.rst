@@ -235,7 +235,9 @@ formulation.
   friction budget). Other solvers apply sliding friction only, and warn if they
   solve rigid contacts. :class:`~newton.solvers.SolverSteel` provides
   experimental torsion on shapes whose mode enables torsional friction and that also set
-  ``steel:min_torsional_patch_radius``.
+  ``steel:min_torsional_patch_radius``, and experimental spin and rolling rows on
+  free-body contacts of shapes that set ``steel:condim`` 4 or 6 and whose mode is not
+  ``NONE``.
 - ``mu_torsional`` / ``mu_rolling``: :class:`~newton.solvers.SolverXPBD`,
   :class:`~newton.solvers.SolverMuJoCo`, :class:`~newton.solvers.SolverVBD`,
   and the LOX backend of :class:`~newton.solvers.SolverKamino`, on contacts

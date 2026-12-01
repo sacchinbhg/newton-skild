@@ -51,6 +51,7 @@ from .contact_angular_friction import (
     accumulate_free_rigid_angular_wrenches,
     configure_free_rigid_angular_friction,
     free_rigid_angular_friction_gs_sources,
+    free_rigid_angular_shapes,
     free_rigid_route_bodies,
     launch_free_rigid_angular_friction_rows,
     launch_propagation_free_rigid_angular_friction_rows,
@@ -2095,7 +2096,9 @@ class SolverSteel(SolverBase, CouplingInterface):
           :class:`ValueError`. At 4 a shape contributes :attr:`~newton.Model.shape_material_mu_torsional`
           [m] to a spin row bounded by that coefficient times the normal load; at 6 also
           :attr:`~newton.Model.shape_material_mu_rolling` [m] to a rolling pair. A contact takes the
-          larger coefficient of its two shapes, regardless of the other shape's condim. Only contacts
+          larger coefficient of its two shapes, regardless of the other shape's condim; a shape whose
+          :attr:`~newton.Model.shape_material_friction_mode` is ``NONE`` contributes none, so a contact
+          of two ``NONE`` shapes stays frictionless. Only contacts
           between free bodies, and free bodies on static or kinematic geometry, read it. USD reads it
           only from an explicitly authored ``newton:steel:condim``; the MJCF importer leaves it to
           :class:`~newton.solvers.SolverMuJoCo`'s ``mujoco:condim``. Under friction patches, contacts
@@ -2925,11 +2928,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 same modes as ``friction_combine``, after each coefficient is clamped to ``[0, 1]``.
                 Construction-only.
             free_rigid_torsional_friction: Experimental torsional coefficient [m] for every free-body
-                contact, replacing the shapes' ``steel:condim`` gate and
+                contact shape whose friction mode is not ``NONE``, replacing the shapes' ``steel:condim`` gate and
                 :attr:`~newton.Model.shape_material_mu_torsional` for that coefficient only; ``None`` keeps the
                 shape data. Meant for sweeps that cannot edit shape data. Construction-only.
-            free_rigid_rolling_friction: Experimental rolling coefficient [m] for every free-body contact,
-                replacing the shapes' ``steel:condim`` gate and
+            free_rigid_rolling_friction: Experimental rolling coefficient [m] for every free-body contact
+                shape whose friction mode is not ``NONE``, replacing the shapes' ``steel:condim`` gate and
                 :attr:`~newton.Model.shape_material_mu_rolling` for that coefficient only; ``None`` keeps the
                 shape data. Construction-only.
             deterministic: Run-to-run determinism of the solve. Pass a :class:`warp.DeterministicMode`, or
@@ -3187,20 +3190,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 stacklevel=2,
             )
         configure_contact_torsion(self)
-        torsion_radius = self._contact_torsion_shape_radius
-        if model.shape_count and model.shape_material_friction_mode is not None:
-            modes = model.shape_material_friction_mode.numpy()
-            radii = torsion_radius.numpy() if torsion_radius is not None else np.zeros(model.shape_count)
-            limits = []
-            if np.any(modes & FRICTION_ROLLING_BIT):
-                limits.append("does not support rolling friction")
-            if np.any((modes & FRICTION_TORSIONAL_BIT != 0) & (radii <= 0.0)):
-                limits.append(
-                    "applies torsional friction only to contacts of shapes with a positive "
-                    "steel:min_torsional_patch_radius"
-                )
-            if limits:
-                warnings.warn(f"SolverSteel {' and '.join(limits)}.", NewtonWarning, stacklevel=2)
         configure_contact_adhesion(self, bool(enable_sleeping))
         if self._enable_joint_friction:
             incompatible = [
@@ -3605,6 +3594,22 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._refresh_shape_materials()
         self._validate_shape_friction()
         self._free_rigid_route_body = free_rigid_route_bodies(self)
+        if model.shape_count and model.shape_material_friction_mode is not None:
+            # The free-body spin and rolling rows supply the components their shapes' modes enable.
+            modes = model.shape_material_friction_mode.numpy()
+            torsion_radius = self._contact_torsion_shape_radius
+            radii = torsion_radius.numpy() if torsion_radius is not None else np.zeros(model.shape_count)
+            spin, rolling = free_rigid_angular_shapes(self)
+            limits = []
+            if np.any((modes & FRICTION_ROLLING_BIT != 0) & ~rolling):
+                limits.append("does not support rolling friction")
+            if np.any((modes & FRICTION_TORSIONAL_BIT != 0) & (radii <= 0.0) & ~spin):
+                limits.append(
+                    "applies torsional friction only to contacts of shapes with a positive "
+                    "steel:min_torsional_patch_radius"
+                )
+            if limits:
+                warnings.warn(f"SolverSteel {' and '.join(limits)}.", NewtonWarning, stacklevel=2)
 
         self._contact_torsion_device = bool(contact_torsion_device)
         self._device_torsion = None
