@@ -1,0 +1,1 @@
+Speed up Nesterov momentum in `SolverSteel`'s serial sweep on worlds without free-body rows by rebuilding the dense velocity in double precision only when rounding requires it and before the solve ends, instead of on every accelerated sweep.

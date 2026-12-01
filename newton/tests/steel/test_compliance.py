@@ -1203,7 +1203,10 @@ def test_colored_sweep_bodies_match_immediate(test, device):
 
 
 def test_colored_mixed_routes_match_immediate(test, device):
-    """Solve a same-articulation dense contact and a colored propagation contact in one step, as immediate does."""
+    """Solve a same-articulation dense contact and a colored propagation contact in one step, as immediate does.
+
+    Momentum's roundoff correction runs only in the immediate route's sweep, so the routes are compared on plain sweeps.
+    """
 
     def build():
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
@@ -1240,7 +1243,9 @@ def test_colored_mixed_routes_match_immediate(test, device):
 
     traces = {}
     for response, routes in (("immediate", {0, 1}), ("colored", {0, 2})):
-        trace, paths, solver, count = _step_compliant(build(), response, 60, stiffness=3000.0, damping=20.0)
+        trace, paths, solver, count = _step_compliant(
+            build(), response, 60, stiffness=3000.0, damping=20.0, nesterov_momentum=False
+        )
         test.assertEqual(paths, routes)
         test.assertEqual(solver.compliance_contact_count, count)
         gamma = {

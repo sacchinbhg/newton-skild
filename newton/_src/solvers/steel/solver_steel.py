@@ -17675,13 +17675,14 @@ def _get_pgs_solve_mf_gs_kernel(
     )
     # Nesterov momentum with O'Donoghue-Candes restart; per-world scratch holds
     # [lam_prev dense][lam_prev mf][e dense][e mf].
-    momentum_init = momentum_sweep = ""
+    momentum_init = momentum_sweep = momentum_exit = ""
     if inner_momentum:
         # Dense and free row capacities can exceed the available registers. Keep
         # their histories in per-world scratch; velocity history is per lane.
         momentum_init = f"""
     float previous_velocity[{ELEMS_PER_LANE}];
     bool projected_limit = false;
+    bool affine_pending = false;
     float* mom_prev_d = &momentum_scratch.data[{offset64("world", "momentum_scratch.shape[1]")}];
     float* mom_prev_m = mom_prev_d + {M_D};
     float* mom_e_d = mom_prev_m + {M_MF};
@@ -17722,13 +17723,9 @@ def _get_pgs_solve_mf_gs_kernel(
             restart="global_iter == friction_start_iteration",
         )
         momentum_init += declarations
-        momentum_sweep = f"""
-        if ({inner_guard}) {{
-            {update}
-            // The retained dense matrix and entry impulses determine the whole velocity
-            // while no stateless clamp has acted. Round once, including on fast-spinning bodies.
-            const bool dense_affine = m_mf == 0 && !__any_sync(MASK, projected_limit);
-            if (beta != 0.0f && dense_affine) {{
+        # The retained dense matrix and entry impulses determine the whole velocity
+        # while no stateless clamp has acted. Round once, including on fast-spinning bodies.
+        dense_rebuild = f"""
                 for (int d = lane; d < {D}; d += 32) {{
                     const int dof = world_dof_indices.data[dof_map_base + d];
                     if (dof < 0) continue;
@@ -17741,7 +17738,20 @@ def _get_pgs_solve_mf_gs_kernel(
                     s_v[d] = (float)v;
                 }}
                 __syncwarp();
-            }} else if (beta != 0.0f && __any_sync(MASK, reapply_impulses)) {{
+                affine_pending = false;"""
+        momentum_exit = f"""
+            if (affine_pending && !__any_sync(MASK, projected_limit)) {{{dense_rebuild}
+            }}"""
+        momentum_sweep = f"""
+        if ({inner_guard}) {{
+            {update}
+            // The rebuild costs a pass over every dense row, so it runs only when rounding erased or
+            // overshot an increment, and before the solve ends so the final impulses see a consistent velocity.
+            const bool dense_affine = m_mf == 0 && !__any_sync(MASK, projected_limit);
+            const bool reapply = beta != 0.0f && __any_sync(MASK, reapply_impulses);
+            affine_pending = dense_affine && (affine_pending || beta != 0.0f);
+            if (affine_pending && (reapply || iter == iterations - 1)) {{{dense_rebuild}
+            }} else if (reapply) {{
                 // Advance the mixed velocity from its stored row increments when rounding
                 // erased an increment or exceeded the last projected correction.
                 for (int d = lane; d < {D}; d += 32) {{
@@ -18011,7 +18021,9 @@ def _get_pgs_solve_mf_gs_kernel(
 
         // An exactly stationary sweep is a fixed point once friction rows are active; later
         // sweeps are redundant.
-        if (global_iter >= friction_start_iteration && __ballot_sync(MASK, iteration_changed != 0) == 0u) break;
+        if (global_iter >= friction_start_iteration && __ballot_sync(MASK, iteration_changed != 0) == 0u) {{{momentum_exit}
+            break;
+        }}
     }}
 
     for (int d = lane; d < {D}; d += 32) {{
