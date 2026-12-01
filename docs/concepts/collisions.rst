@@ -2540,9 +2540,11 @@ resistance but no torsional friction, whatever the ground's ``mu_torsional``
 (for :class:`~newton.solvers.SolverMuJoCo`, see :ref:`mujoco-friction-modes`).
 A rigid contact is only frictionless
 when both shapes are ``NONE``. The experimental free-body spin and rolling rows
-of :class:`~newton.solvers.SolverSteel` differ: ``steel:condim`` or a solver
-override enables them per shape, a ``NONE`` shape contributes no coefficient to
-them, and a contact takes the larger contribution of its two shapes. Particles have no mode and count as ``NONE``,
+of :class:`~newton.solvers.SolverSteel` follow the modes the same way but take
+the larger coefficient of the two shapes, whatever its ``friction_combine``; its
+``free_rigid_torsional_friction`` and ``free_rigid_rolling_friction`` overrides
+also enable their component on every shape that is not ``NONE``.
+Particles have no mode and count as ``NONE``,
 so particle contacts follow the shape's mode, and torsional and rolling
 friction do not act on them because particles do not rotate
 (:class:`~newton.solvers.SolverMuJoCo` flexes keep sliding friction, see
