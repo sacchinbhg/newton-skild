@@ -1,0 +1,1 @@
+Solve the experimental free-body spin and rolling friction rows of `SolverSteel` with the `"propagation"` articulated contact response as well, in both solve modes; the rows need CUDA, `row_schedule="interleaved"`, `friction_mode="fixed_normal"` and no contact compliance.
