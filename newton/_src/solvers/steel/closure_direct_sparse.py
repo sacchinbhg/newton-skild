@@ -379,7 +379,7 @@ class DirectSparseBuffers:
         # Per-world phase times [ns] (rows, factor, solves) and world 0's level stamps, with ``closure_ds_timing``.
         self.timing_enabled = bool(solver._kernel_overrides.get("closure_ds_timing", False))
         self.timing = wp.zeros(max(W * 4, 160) if self.timing_enabled else 1, dtype=wp.int64, device=device)
-        # Small mechanisms: one thread per world with a dense factor in registers (closure_direct_dense.py), same
+        # Small mechanisms: a few threads per world with a dense factor in registers (closure_direct_dense.py), same
         # outputs. ``closure_direct_dense_max_dofs`` sets the largest articulation it takes (0: always the block solve).
         from . import closure_direct_dense  # noqa: PLC0415
 

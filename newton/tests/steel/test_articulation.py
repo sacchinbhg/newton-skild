@@ -4856,13 +4856,13 @@ def test_sparse_direct_closure_solve_sizes_shared_memory_from_the_device(test, d
             run(steps=1)
 
 
-def _build_scissor_linkage(device, units, angle=0.0):
+def _build_scissor_linkage(device, units, angle=0.0, worlds=1):
     """A planar scissor linkage (lazy tongs) of ``units`` crossed bar pairs on a free root, without gravity.
 
     Bars are 0.1 m long (0.1 kg, thin-rod inertia) at ``angle`` [rad] to the x axis; ``angle = 0`` is the flat, fully
     extended pose. Bar A of unit 0 is the free root; the tree runs along the bars' ends (A_i carries B_(i+1), B_i carries
     A_(i+1)) and the centre pivots of units 1 to ``units - 1`` are the revolute closures: ``6 + 2 * units - 1`` tree
-    DOFs and ``units - 1`` closures (29 DOFs and 11 closures for 12 units).
+    DOFs and ``units - 1`` closures (29 DOFs and 11 closures for 12 units). ``worlds`` copies sit 3 m apart.
     """
     b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     inertia = wp.mat33(np.diag([1.0e-6, 8.4e-5, 8.4e-5]))
@@ -4893,6 +4893,10 @@ def _build_scissor_linkage(device, units, angle=0.0):
     b.add_articulation(joints)
     for i in range(1, units):
         hinge(bars[i][0], bars[i][1], 0.0, 0.0, qa, qb)
+    if worlds > 1:
+        scene = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        scene.replicate(b, worlds, spacing=(3.0, 3.0, 0.0))
+        b = scene
     return b.finalize(device=device)
 
 
@@ -4951,7 +4955,7 @@ def _scissor_run(device, units, steps, eps=1.0e-3, speed=0.0, angle=0.0, overrid
     return solver, model, state_0, np.asarray(gaps)
 
 
-def _scissor_float64_step(solver, cap, shift=0.0):
+def _scissor_float64_step(solver, cap, shift=0.0, world=0):
     """Velocity change of one sparse direct solve (one solve plus one refinement) from a float64 dense solve.
 
     ``K = H + J^T W J`` is rebuilt from the solve's own rows and mass matrix; ``shift`` adds ``shift * K_jj`` to the
@@ -4961,14 +4965,14 @@ def _scissor_float64_step(solver, cap, shift=0.0):
     plan, D, KL, MAXR, KJ = buf.plan, buf.D, buf.KL, buf.MAXR, buf.KJ
     sup_dof, sup_count = buf.sup_dof.numpy().reshape(KL, KJ), buf.sup_count.numpy()
     rows_local = buf.rows_local.numpy()
-    Ha = cap["Ha"][0].astype(np.float64)
+    Ha = cap["Ha"][world].astype(np.float64)
     H = np.zeros((D, D))
     for d in range(D):
         for k in range(int(plan.na[d])):
             a = int(plan.ancestors[d, k])
             H[d, a] = H[a, d] = Ha[d, k]
-    Jt = cap["Jw"][0].astype(np.float64).reshape(KL, MAXR, KJ)
-    q = cap["qrow"][0].astype(np.float64).reshape(KL, MAXR)
+    Jt = cap["Jw"][world].astype(np.float64).reshape(KL, MAXR, KJ)
+    q = cap["qrow"][world].astype(np.float64).reshape(KL, MAXR)
     K, g0 = H.copy(), np.zeros(D)
     for k in range(KL):
         for r in range(rows_local[k]):
@@ -5407,6 +5411,63 @@ def test_dense_direct_closure_solve_matches_the_block_solve(test, device):
     test.assertLess(np.linalg.norm(dense - block, axis=2).max(), 1.0e-4)
 
 
+def test_dense_direct_closure_solve_is_as_accurate_as_the_block_solve(test, device):
+    """On an ill-conditioned closure system the dense solve is about as close to float64 as the block solve.
+
+    Sixty-four 9-unit scissor linkages (23 DOFs, the dense kernel by default) folded to 35 deg, every joint at up to
+    0.5 rad/s, follow the block solve for 30 steps. At every solve both kernels run from the same inputs and each
+    world's velocity change is compared with a float64 solve of that kernel's own rows. ``K``'s scaled condition
+    number is about 1e6, so both are off by about 1% on average. The dense kernel once added each closure row into
+    ``K`` separately and was 1.4x to 1.5x further off; summing each closure's rows first, as the block solve does,
+    brings it to 1.1x.
+    """
+    from newton._src.solvers.steel import closure_direct_sparse  # noqa: PLC0415
+
+    model = _build_scissor_linkage(device, 9, angle=float(np.radians(35.0)), worlds=64)
+    with kernel_overrides({"closure_direct_factor": "sparse", "closure_direct_eps": 1.0e-3}):
+        solver = SolverSteel(model, iterations=2, update_mass_matrix_interval=1, articulation_constraint_max=72)
+    buf = solver._closure_direct_sparse
+    test.assertTrue(buf.dense)
+    test.assertEqual(buf.D, 23)
+    buffers = ("Jw", "qrow", "swrow", "kdiag", "status")
+    arrays = ("_v_out", "_impulses")
+    errors = {True: [], False: []}
+    original = closure_direct_sparse.launch_solve
+
+    def both(s, rhs, n, dt):
+        before = {k: getattr(buf, k).numpy().copy() for k in buffers}
+        before.update({k: getattr(s, k).numpy().copy() for k in arrays})
+        cap = {"Ha": buf.Ha.numpy()}
+        dofs = s._world_dof_indices.numpy()
+        for dense in (True, False):  # the block solve last: the trajectory follows it
+            for k in buffers:
+                getattr(buf, k).assign(before[k])
+            for k in arrays:
+                getattr(s, k).assign(before[k])
+            buf.dense = dense
+            original(s, rhs, n, dt)
+            cap.update(Jw=buf.Jw.numpy(), qrow=buf.qrow.numpy())
+            dv = s._v_out.numpy().astype(np.float64) - before["_v_out"].astype(np.float64)
+            for w in range(buf.W):
+                ref = _scissor_float64_step(solver, cap, world=w)
+                errors[dense].append(np.abs(dv[dofs[w]] - ref).max() / np.abs(ref).max())
+        buf.dense = True
+
+    state_0, state_1 = model.state(), model.state()
+    qd = np.random.default_rng(0).uniform(-0.5, 0.5, model.joint_dof_count).astype(np.float32)
+    state_0.joint_qd.assign(qd)
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    control = model.control()
+    with mock.patch.object(closure_direct_sparse, "launch_solve", both):
+        for _ in range(30):
+            solver.step(state_0, state_1, control, None, 1.0 / 400.0)
+            state_0, state_1 = state_1, state_0
+    dense, block = np.asarray(errors[True]), np.asarray(errors[False])
+    test.assertEqual(len(dense), 30 * 64)
+    test.assertTrue(np.all(np.isfinite(dense)) and np.all(np.isfinite(block)))
+    test.assertLess(dense.mean() / block.mean(), 1.25)
+
+
 class TestSteelRevoluteLoop(unittest.TestCase):
     pass
 
@@ -5449,9 +5510,18 @@ def _on_the_block_solve(func):
     return run
 
 
-# Compared after sixty steps of a motion whose velocities move by up to 7e-2 rad/s at step 50 when the initial ones
-# move by 1e-7 relative: the tolerance holds for the block solve's float32 rounding sequence, not for every one.
-_BLOCK_SOLVE_ONLY = ("test_sparse_direct_closure_solve_matches_the_serial_sweep",)
+def _on_the_dense_solve(func):
+    """``func`` with the dense per-thread solve for articulations of up to 32 DOFs."""
+
+    @functools.wraps(func)
+    def run(*args, **kwargs):
+        from newton._src.solvers.steel import closure_direct_dense  # noqa: PLC0415
+
+        with mock.patch.object(closure_direct_dense, "DENSE_MAX_DOFS", 32):
+            return func(*args, **kwargs)
+
+    return run
+
 
 for _name in (
     "test_sparse_direct_closure_solve_matches_float64",
@@ -5467,18 +5537,17 @@ for _name in (
     "test_sparse_direct_contact_elim_is_translation_invariant",
     "test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction",
     "test_dense_direct_closure_solve_matches_the_block_solve",
+    "test_dense_direct_closure_solve_is_as_accurate_as_the_block_solve",
 ):
-    _func = _on_the_block_solve(globals()[_name]) if _name in _BLOCK_SOLVE_ONLY else globals()[_name]
-    add_function_test(TestSteelSparseDirectClosureSolve, _name, _func, devices=get_cuda_test_devices())
+    add_function_test(TestSteelSparseDirectClosureSolve, _name, globals()[_name], devices=get_cuda_test_devices())
 
 
 # The small mechanisms above take the dense per-thread solve by default; run the block solve's tests on it as well.
 for _name in (
     "test_sparse_direct_closure_solve_matches_float64",
+    "test_sparse_direct_closure_solve_matches_the_serial_sweep",
     "test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve",
-    "test_sparse_direct_closure_solve_refactors_a_flat_scissor",
     "test_sparse_direct_closure_solve_keeps_moving_scissors_finite",
-    "test_sparse_direct_closure_solve_keeps_folded_scissors_unshifted",
     "test_sparse_direct_contact_elim_matches_the_serial_sweep",
     "test_sparse_direct_contact_responses_match_float64",
     "test_sparse_direct_contact_elim_is_translation_invariant",
@@ -5487,6 +5556,18 @@ for _name in (
         TestSteelSparseDirectClosureSolve,
         _name + "_on_the_block_solve",
         _on_the_block_solve(globals()[_name]),
+        devices=get_cuda_test_devices(),
+    )
+# The 12-unit scissors (29 DOFs) take the block solve by default; run them on the dense solve too, up to its 32-DOF
+# override.
+for _name in (
+    "test_sparse_direct_closure_solve_refactors_a_flat_scissor",
+    "test_sparse_direct_closure_solve_keeps_folded_scissors_unshifted",
+):
+    add_function_test(
+        TestSteelSparseDirectClosureSolve,
+        _name + "_on_the_dense_solve",
+        _on_the_dense_solve(globals()[_name]),
         devices=get_cuda_test_devices(),
     )
 for _name, _func in (

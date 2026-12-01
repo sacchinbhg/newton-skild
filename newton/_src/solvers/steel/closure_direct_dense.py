@@ -6,9 +6,10 @@
 ``closure_direct_sparse.py`` runs one thread block per world and factors ``P K P^T`` with a supernodal Cholesky kept
 in shared memory. For a mechanism of a few DOFs (a landing four-bar: 9 DOFs, 3 closure rows) that block is mostly
 idle: its levels are a single narrow supernode each, its barriers dominate, and one block per world caps the worlds
-resident per SM. This module solves the same system with one thread per world: ``K`` lives in registers as a packed
-dense lower triangle, and every loop over DOFs, supports and ancestors is unrolled at code generation from the
-group's static plan (closure supports, ancestor layout, elimination order), so no index is computed at run time.
+resident per SM. This module solves the same system with a few threads per world (``closure_dd_lanes``, default
+:data:`DENSE_LANES`), each holding ``K`` in registers as a packed dense lower triangle, and every loop over DOFs,
+supports and ancestors is unrolled at code generation from the group's static plan (closure supports, ancestor
+layout, elimination order), so no index is computed at run time.
 
 The kernel writes exactly what the sparse solve writes, so the rest of the step is unchanged: the closure rows scaled
 by ``sqrt(w)`` in place (``Jw``), ``qrow``, ``swrow``, ``kdiag``, the velocity, the closure impulses, the status
@@ -32,12 +33,15 @@ from .kernels import PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
-DENSE_MAX_DOFS = 32
+DENSE_MAX_DOFS = 24
 """Default largest articulation [DOFs] solved by the dense kernel.
 
-The kernel is faster than the block solve at every size measured (closure ladders of 10 to 50 DOFs, 1 and 4,096
-worlds, RTX 3090), but its fully unrolled source grows as ``D^3``: compiling it takes about 10 s at 30 DOFs, 45 s at
-40 and 2.5 min at 50.
+Up to 23 DOFs the dense kernel steps as fast as the block solve or faster at every world count measured (1 to 65,536
+worlds, RTX PRO 6000 Blackwell). Past that it depends on the mechanism: on folded scissor linkages of 25 to 31 DOFs
+without contacts it is 3% to 20% slower at 1 and 1,024 worlds and faster only from 8,192, while on closure ladders
+with ground contacts it is 1.4x to 2.1x faster at every count up to 30 DOFs. Its fully unrolled source also grows as
+``D^3``: compiling it takes about 7 s at 23 DOFs, 11 s at 25 and 33 s at 31. Raising the limit to 32 is safe; it
+trades compile time and small-world speed for large-world speed.
 """
 
 DENSE_THREADS = 64
@@ -206,13 +210,17 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1) -> wp.Kernel:
             emit(f"        K[{p}] = 0.0f;")
     for p, off, _, _ in h_entries:
         emit(f"        K[{p}] = Hw[{off}];")
+    # Each closure's rows are summed first and added to K once, as the block solve does. Adding them one by one
+    # rounds every row's product at the size of the running entry of K: on ill-conditioned K (folded scissors of 23
+    # to 31 DOFs) that made the velocity change about 1.4x less accurate than the block solve's on average.
     for kl in range(KL):
         sup = supports[kl]
-        for r in range(rows_local[kl]):
-            base = (kl * MAXR + r) * KJ
-            for a, da in enumerate(sup):
-                for b in range(a + 1):
-                    emit(f"        K[{_kp(iperm[da], iperm[sup[b]])}] += J{kl}_{r}_{a} * J{kl}_{r}_{b};")
+        if rows_local[kl] == 0:
+            continue
+        for a, da in enumerate(sup):
+            for b in range(a + 1):
+                terms = " + ".join(f"J{kl}_{r}_{a} * J{kl}_{r}_{b}" for r in range(rows_local[kl]))
+                emit(f"        K[{_kp(iperm[da], iperm[sup[b]])}] += ({terms});")
     emit("        if (pass == 0) {")
     for i in range(D):
         emit(f"            dk[{i}] = K[{_kp(i, i)}]; if (writer) dKp[{i}] = dk[{i}];")
@@ -427,7 +435,7 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1) -> wp.Kernel:
 
 
 def launch_solve(solver, rhs: wp.array, iterations: int, dt: float, spring_k: float, spring_b: float, qd0) -> None:
-    """Rows, assembly, factor, solves, velocity, impulses and contact responses: one thread per world."""
+    """Rows, assembly, factor, solves, velocity, impulses and contact responses: ``buf.dense_lanes`` threads per world."""
     from .closure_direct_sparse import CLOSURE_FLOATS  # noqa: PLC0415
 
     buf = solver._closure_direct_sparse
