@@ -2,115 +2,128 @@
 # SPDX-License-Identifier: Apache-2.0
 """Experimental rolling and spin friction rows for free-body contacts.
 
-A shape opts in through the ``steel:condim`` custom attribute, borrowing MuJoCo's 3/4/6
-convention: at 4 it contributes :attr:`~newton.Model.shape_material_mu_torsional` [m]
-to a spin row about the contact normal, at 6 also :attr:`~newton.Model.shape_material_mu_rolling`
-[m] to a rolling pair about the contact tangents. A contact takes the larger coefficient of its
-two shapes. The rows follow the contact's sliding pair, ``[normal, t1, t2, roll1, roll2, spin]``,
-and are bounded by their coefficient times the pooled normal load of the contact's patch: the
-rolling pair on a disk, the spin row on a box. Only contacts on the free-body route (free bodies
-against free bodies or static and kinematic geometry) receive them.
+A contact gets a row when either of its shapes' :attr:`~newton.Model.shape_material_friction_mode` enables its
+component: torsional friction adds a spin row about the contact normal bounded by
+:attr:`~newton.Model.shape_material_mu_torsional` [m], rolling friction a rolling pair about the contact tangents
+bounded by :attr:`~newton.Model.shape_material_mu_rolling` [m]. Each coefficient is the larger of the
+two shapes' values, times the solver's ``contact_friction_scale``. The rows follow the contact's sliding pair,
+``[normal, t1, t2, roll1, roll2, spin]``, and are bounded by their coefficient times the pooled normal load
+of the contact's patch: the rolling pair on a disk, the spin row on a box. Only contacts on the free-body
+route (free bodies against free bodies or static and kinematic geometry) receive them.
 """
 
 import numpy as np
 import warp as wp
 
+from ...sim import ShapeFrictionMode
+from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
 from .kernels import (
     MF_META_ROW_TYPE_BITS,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
     PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     accumulate_free_rigid_angular_wrenches_from_impulses,
     build_mf_angular_friction_rows,
-    build_propagation_free_rigid_angular_rows,
-    gate_free_rigid_angular_coefficients,
+    clamp_free_rigid_angular_coefficients,
+    override_free_rigid_angular_coefficients,
 )
 
 
-def configure_free_rigid_angular_friction(solver, model, torsional: float | None, rolling: float | None) -> None:
-    """Decide from ``steel:condim`` and the solver-wide overrides whether free-body contacts get angular rows.
+def configure_free_rigid_angular_friction(solver, model) -> None:
+    """Decide from the shapes' friction modes and the solver-wide overrides whether free-body contacts get angular rows.
 
-    Raises :class:`ValueError` for a condim other than 3, 4 or 6, an invalid gated coefficient or override, and
-    :class:`NotImplementedError` for an option the angular rows do not support.
+    Needs the free-body classification. Raises :class:`ValueError` for an invalid mode, override or coefficient the rows
+    read, and :class:`NotImplementedError` for an override under options the rows do not support; without an override
+    such options leave the rows off.
     """
+    torsional, rolling = solver._free_rigid_torsional_friction, solver._free_rigid_rolling_friction
+    overridden = torsional is not None or rolling is not None
+    solver._free_rigid_angular_rows = False
+    solver._free_rigid_route_body = None
+    solver._free_rigid_friction_mode = model.shape_material_friction_mode
+    modes = model.shape_material_friction_mode
+    if not model.shape_count or not solver._has_free_rigid_bodies:
+        return
+    values = modes.numpy() if modes is not None else np.full(model.shape_count, int(ShapeFrictionMode.SLIDING))
+    _check_mode_values(values)
+    route_body = _free_rigid_route_body_mask(solver, model)
+    shape_body = model.shape_body.numpy()
+    route_shape = (shape_body < 0) | (route_body[np.maximum(shape_body, 0)] != 0)
+    if not overridden and not np.any(route_shape & ((values & (FRICTION_TORSIONAL_BIT | FRICTION_ROLLING_BIT)) != 0)):
+        return
+    if not free_rigid_angular_rows_supported(solver):
+        if overridden:
+            raise NotImplementedError(
+                "free_rigid_*_friction needs CUDA, solve_mode='serial', articulated_contact_response='immediate', "
+                "row_schedule='interleaved', friction_mode='fixed_normal' and no contact compliance"
+            )
+        return
+    _check_coefficients(model, values, solver._contact_friction_scale)
+    solver._free_rigid_angular_rows = True
+    solver._free_rigid_route_body = wp.array(route_body, dtype=wp.int32, device=model.device)
+    if overridden:
+        solver._free_rigid_friction_mode = wp.zeros(model.shape_count, dtype=wp.int32, device=model.device)
+
+
+def validate_free_rigid_angular_overrides(solver, torsional: float | None, rolling: float | None) -> None:
+    """Store the solver-wide torsional and rolling overrides [m]; raises :class:`ValueError` unless finite and >= 0."""
     for name, value in (("free_rigid_torsional_friction", torsional), ("free_rigid_rolling_friction", rolling)):
         if value is not None and (not np.isfinite(float(value)) or float(value) < 0.0):
             raise ValueError(f"{name} must be finite and non-negative [m], or None")
     solver._free_rigid_torsional_friction = None if torsional is None else float(torsional)
     solver._free_rigid_rolling_friction = None if rolling is None else float(rolling)
-    condim = solver._namespaced_attribute("condim")
-    values = condim.numpy() if condim is not None and model.shape_count else None
-    if values is not None:
-        _check_condim_values(values)
-    overridden = torsional is not None or rolling is not None
-    # Kernel argument for a model without steel:condim; the gate kernel ignores it.
-    solver._free_rigid_condim_placeholder = wp.zeros(1, dtype=wp.int32, device=model.device)
-    solver._free_rigid_angular_rows = bool(overridden or (values is not None and np.any(values >= 4)))
-    if not solver._free_rigid_angular_rows:
-        return
-    if values is not None:
-        _check_gated_coefficients(model, values)
-    unsupported = [
-        name
-        for name, requested in (
-            (f"row_schedule={solver._row_schedule!r}", solver._row_schedule != "interleaved"),
-            (f"friction_mode={solver._friction_mode!r}", solver._friction_mode != "fixed_normal"),
-            ("contact_compliance=True", solver._contact_compliance),
-        )
-        if requested
-    ]
-    if unsupported:
-        source = "free_rigid_*_friction" if overridden else "steel:condim above 3"
-        raise NotImplementedError(f"{source} does not support {', '.join(unsupported)}")
+
+
+def free_rigid_angular_rows_supported(solver) -> bool:
+    """Return whether the solver's device and options support the free-body angular rows."""
+    return (
+        solver.model.device.is_cuda
+        and solver._solve_mode == "serial"
+        and solver._articulated_contact_response == "immediate"
+        and solver._row_schedule == "interleaved"
+        and solver._friction_mode == "fixed_normal"
+        and not solver._contact_compliance
+    )
 
 
 def refresh_free_rigid_angular_friction(solver) -> None:
-    """Write each shape's gated torsional and rolling coefficients [m] on the device; capturable."""
+    """Write each shape's scaled torsional and rolling coefficients [m] to the rows' device buffers; capturable."""
     if not solver._free_rigid_angular_rows:
         return
     model = solver.model
-    condim = solver._namespaced_attribute("condim")
-    torsional, rolling = solver._free_rigid_torsional_friction, solver._free_rigid_rolling_friction
     wp.launch(
-        gate_free_rigid_angular_coefficients,
+        clamp_free_rigid_angular_coefficients,
         dim=model.shape_count,
         inputs=[
-            condim if condim is not None else solver._free_rigid_condim_placeholder,
-            int(condim is not None),
             model.shape_material_mu_torsional,
             model.shape_material_mu_rolling,
-            -1.0 if torsional is None else torsional,
-            -1.0 if rolling is None else rolling,
+            solver._contact_friction_scale,
         ],
         outputs=[solver._free_rigid_mu_torsional, solver._free_rigid_mu_rolling],
+        device=model.device,
+    )
+    if solver._free_rigid_torsional_friction is None and solver._free_rigid_rolling_friction is None:
+        return
+    modes = model.shape_material_friction_mode
+    wp.launch(
+        override_free_rigid_angular_coefficients,
+        dim=model.shape_count,
+        inputs=[
+            modes if modes is not None else solver._free_rigid_friction_mode,
+            int(modes is not None),
+            -1.0 if solver._free_rigid_torsional_friction is None else solver._free_rigid_torsional_friction,
+            -1.0 if solver._free_rigid_rolling_friction is None else solver._free_rigid_rolling_friction,
+        ],
+        outputs=[solver._free_rigid_mu_torsional, solver._free_rigid_mu_rolling, solver._free_rigid_friction_mode],
         device=model.device,
     )
 
 
 def validate_free_rigid_angular_friction(solver) -> None:
-    """Read ``steel:condim`` and the gated coefficients on the host and raise :class:`ValueError` for invalid values."""
-    condim = solver._namespaced_attribute("condim")
-    if solver._free_rigid_angular_rows and condim is not None:
-        values = condim.numpy()
-        _check_condim_values(values)
-        _check_gated_coefficients(solver.model, values)
-
-
-def free_rigid_route_bodies(solver) -> wp.array | None:
-    """Mark the bodies whose contacts can take the free-body route; ``None`` without angular rows.
-
-    A contact takes that route when each side is a free rigid body or has no response DOFs, as the allocator decides.
-    """
-    if not solver._free_rigid_angular_rows:
-        return None
-    model = solver.model
-    route = np.zeros(max(model.body_count, 1), dtype=np.int32)
-    if model.body_count and solver._has_free_rigid_bodies:
-        body_art = solver._body_to_articulation.numpy()[: model.body_count]
-        response = solver._articulation_response_dof_count.numpy()
-        free = solver._is_free_rigid.numpy()
-        safe = np.maximum(body_art, 0)
-        route[: model.body_count] = (body_art < 0) | (response[safe] == 0) | (free[safe] != 0)
-    return wp.array(route, dtype=wp.int32, device=model.device)
+    """Read the friction modes and the coefficients they enable on the host and raise :class:`ValueError` if invalid."""
+    if solver._free_rigid_angular_rows and solver.model.shape_material_friction_mode is not None:
+        values = solver.model.shape_material_friction_mode.numpy()
+        _check_mode_values(values)
+        _check_coefficients(solver.model, values, solver._contact_friction_scale)
 
 
 def launch_free_rigid_angular_friction_rows(solver, state_aug, contacts, threads: int) -> None:
@@ -135,6 +148,7 @@ def launch_free_rigid_angular_friction_rows(solver, state_aug, contacts, threads
             state_aug._body_v_s,
             solver._prescribed_articulation,
             int(solver._has_prescribed_response),
+            solver._free_rigid_friction_mode,
             solver._free_rigid_mu_torsional,
             solver._free_rigid_mu_rolling,
         ],
@@ -149,47 +163,6 @@ def launch_free_rigid_angular_friction_rows(solver, state_aug, contacts, threads
             solver._mf_phi,
             solver._mf_target_velocity,
             solver._mf_row_rebound_velocity,
-        ],
-        device=solver.model.device,
-    )
-
-
-def launch_propagation_free_rigid_angular_friction_rows(solver, state_aug, contacts, threads: int) -> None:
-    """Write the rolling and spin rows that follow each free-body propagation contact's sliding pair."""
-    wp.launch(
-        build_propagation_free_rigid_angular_rows,
-        dim=threads,
-        inputs=[
-            contacts.rigid_contact_count,
-            threads,
-            contacts.rigid_contact_normal,
-            contacts.rigid_contact_shape0,
-            contacts.rigid_contact_shape1,
-            solver._contact_world,
-            solver._contact_slot,
-            solver._contact_path,
-            solver._contact_slots_needed,
-            solver._contact_art_a,
-            solver._contact_art_b,
-            solver._articulation_response_dof_count,
-            solver._is_free_rigid,
-            solver.model.shape_body,
-            state_aug._body_v_s,
-            solver._prescribed_articulation,
-            solver._free_rigid_mu_torsional,
-            solver._free_rigid_mu_rolling,
-        ],
-        outputs=[
-            solver._propagation_body_a,
-            solver._propagation_body_b,
-            solver._propagation_J_a,
-            solver._propagation_J_b,
-            solver._propagation_row_type,
-            solver._propagation_row_parent,
-            solver._propagation_row_mu,
-            solver._propagation_phi,
-            solver._propagation_target_velocity,
-            solver._propagation_row_rebound_velocity,
         ],
         device=solver.model.device,
     )
@@ -214,10 +187,6 @@ def accumulate_free_rigid_angular_wrenches(solver, contacts, rigid_contact_max: 
             solver._mf_constraint_count,
             solver._mf_row_type,
             solver._mf_impulses,
-            solver._propagation_constraint_count,
-            # Contacts take path 2 only under an active propagation response, which allocates its row types.
-            solver._propagation_row_type if solver._propagation_active else solver._mf_row_type,
-            solver._propagation_impulses,
             inv_dt,
         ],
         outputs=[wrench],
@@ -299,19 +268,43 @@ def free_rigid_angular_friction_gs_sources() -> tuple[str, str, str]:
     return skip, radius, update
 
 
-def _check_condim_values(values: np.ndarray) -> None:
-    """Reject a ``steel:condim`` other than the implemented 3, 4 and 6."""
-    invalid = np.setdiff1d(values, (3, 4, 6))
+def _free_rigid_route_body_mask(solver, model) -> np.ndarray:
+    """Return a per-body flag of the bodies whose contacts can take the free-body route, as the allocator decides.
+
+    A contact takes that route when each side is a free rigid body or has no response DOFs.
+    """
+    route = np.zeros(max(model.body_count, 1), dtype=np.int32)
+    if model.body_count:
+        body_art = solver._body_to_articulation.numpy()[: model.body_count]
+        response = solver._articulation_response_dof_count.numpy()
+        free = solver._is_free_rigid.numpy()
+        safe = np.maximum(body_art, 0)
+        route[: model.body_count] = (body_art < 0) | (response[safe] == 0) | (free[safe] != 0)
+    return route
+
+
+def _check_mode_values(values: np.ndarray) -> None:
+    """Reject a friction mode outside :class:`~newton.ShapeFrictionMode`."""
+    invalid = np.setdiff1d(values, [int(mode) for mode in ShapeFrictionMode])
     if invalid.size:
-        raise ValueError(f"steel:condim must be 3, 4 or 6, got {int(invalid[0])}")
+        raise ValueError(f"shape_material_friction_mode must be a ShapeFrictionMode value, got {int(invalid[0])}")
 
 
-def _check_gated_coefficients(model, condim: np.ndarray) -> None:
-    """Reject a negative or non-finite coefficient on a shape whose condim enables its row."""
-    for name, array, gate in (
-        ("shape_material_mu_torsional", model.shape_material_mu_torsional, 4),
-        ("shape_material_mu_rolling", model.shape_material_mu_rolling, 6),
+def _check_coefficients(model, modes: np.ndarray, scale: float) -> None:
+    """Reject a coefficient a friction mode can enable that is negative, non-finite, or out of float32 range scaled.
+
+    A contact gets a component when either shape enables it, so then every shape's coefficient counts.
+    """
+    for name, array, bit in (
+        ("shape_material_mu_torsional", model.shape_material_mu_torsional, FRICTION_TORSIONAL_BIT),
+        ("shape_material_mu_rolling", model.shape_material_mu_rolling, FRICTION_ROLLING_BIT),
     ):
-        values = array.numpy()[condim >= gate]
+        if not np.any(modes & bit):
+            continue
+        values = array.numpy()
         if not np.all(np.isfinite(values)) or np.any(values < 0.0):
-            raise ValueError(f"{name} must be finite and non-negative on shapes with steel:condim {gate} or above")
+            raise ValueError(f"{name} must be finite and non-negative when a shape's friction mode enables it")
+        with np.errstate(over="ignore"):
+            scaled = values.astype(np.float32) * np.float32(scale)
+        if not np.all(np.isfinite(scaled)):
+            raise ValueError(f"{name} * contact_friction_scale must be finite in float32 when a mode enables it")

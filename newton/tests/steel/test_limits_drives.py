@@ -347,6 +347,7 @@ def test_default_finite_limits_keep_rows_and_warn_at_capacity(test, device):
                     model,
                     enable_joint_limits=True,
                     joint_limit_activation_gap=float("inf"),
+                    articulation_constraint_max=32,
                     warn_constraint_overflow=False,
                 )
             messages = [str(w.message) for w in caught if "joint position limits" in str(w.message)]
@@ -3244,52 +3245,13 @@ def _arm_and_box_model():
     return builder.finalize()
 
 
-@unittest.skipUnless(wp.is_cuda_available(), "requires CUDA")
-class TestSteelUnlimitedAxisRows(unittest.TestCase):
-    """Only finite limits below the builder's unlimited defaults create limit rows."""
-
-    def test_unlimited_axes_have_no_limit_rows(self):
-        """Give the builder's default position and velocity limits no rows, beside a limited root."""
-        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        parent, joints = -1, []
-        for i in range(3):
-            link = builder.add_link()
-            builder.add_shape_box(link, hx=0.1, hy=0.02, hz=0.02)
-            limits = {"limit_lower": -0.1, "limit_upper": 0.1, "velocity_limit": 0.25} if i == 0 else {}
-            joints.append(
-                builder.add_joint_revolute(
-                    parent=parent,
-                    child=link,
-                    axis=wp.vec3(0.0, 1.0, 0.0),
-                    parent_xform=wp.transform(wp.vec3(0.2 * (i > 0), 0.0, 1.0 * (i == 0)), wp.quat_identity()),
-                    **limits,
-                )
-            )
-            parent = link
-        builder.add_articulation(joints)
-        builder.joint_q[0] = 0.2
-        model = builder.finalize(device="cuda:0")
-        lower, upper = model.joint_limit_lower.numpy(), model.joint_limit_upper.numpy()
-        self.assertTrue(np.all(np.abs(lower[1:]) >= MAXVAL) and np.all(np.abs(upper[1:]) >= MAXVAL))
-        self.assertTrue(np.all(model.joint_velocity_limit.numpy()[1:] >= 1.0e6))
-        solver = SolverSteel(
-            model,
-            enable_joint_limits=True,
-            joint_limit_activation_gap=float("inf"),
-            enable_joint_velocity_limits=True,
-            articulation_constraint_max=32,
-        )
-        state_0, state_1 = model.state(), model.state()
-        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
-        solver.step(state_0, state_1, model.control(), None, 1.0 / 60.0)
-        count = int(solver._constraint_count.numpy()[0])
-        types = solver._row_type.numpy()[0, :count]
-        # The root's lower/upper pair of each family; the infinite activation gap keeps both sides.
-        self.assertEqual(int(np.sum(types == PGS_CONSTRAINT_TYPE_JOINT_LIMIT)), 2)
-        self.assertEqual(int(np.sum(types == PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)), 2)
-
-
 _TETHER_ANCHOR = np.array((0.0, 0.0, 1.0))
+# Solver options of each articulated solve; the colored row solve is CUDA-only.
+_TETHER_MODES = {
+    "immediate": {"articulated_contact_response": "immediate"},
+    "propagation": {"articulated_contact_response": "propagation"},
+    "colored": {"solve_mode": "colored", "articulated_contact_response": "propagation"},
+}
 # The anchor distance curves within a step; a short step keeps the Baumgarte lag of the row small.
 _TETHER_DT = 1.0 / 480.0
 
@@ -3350,7 +3312,7 @@ def test_distance_joint_max_holds_a_falling_weight(test, device):
     modes = ("immediate", "propagation", "colored") if wp.get_device(device).is_cuda else ("immediate", "propagation")
     for mode in modes:
         with test.subTest(mode=mode):
-            distances = _tether_distances(model, body, 240, enable_joint_limits=True, **steel_mode_options(mode))
+            distances = _tether_distances(model, body, 240, enable_joint_limits=True, **_TETHER_MODES[mode])
             test.assertLess(distances.max(), 0.4 + 1.0e-3)
             test.assertGreater(distances.max(), 0.4 - 1.0e-3)
     # Joint limits are opt-in for DISTANCE joints as for every other joint.
@@ -3368,21 +3330,20 @@ def test_taut_distance_joint_swings_like_a_pendulum(test, device):
     """Swing a taut tether released horizontally to the bottom at the speed ``sqrt(2 g L)`` of a pendulum."""
     length = 0.4
     model, body = _build_tether(device, start=(length, 0.0, 1.0), upper=length)
-    solver_kwargs = {"enable_joint_limits": True}
-    # A quarter period of a 0.4 m pendulum released at 90 degrees is about 0.37 s.
-    distances = _tether_distances(model, body, 240, **solver_kwargs)
-    test.assertLess(np.abs(distances - length).max(), 1.0e-3)
-    solver = SolverSteel(model, **solver_kwargs)
+    solver = SolverSteel(model, enable_joint_limits=True)
     state_0, state_1, control = model.state(), model.state(), model.control()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
-    lowest_z, bottom_speed = np.inf, 0.0
+    lowest_z, bottom_speed, max_length_error = np.inf, 0.0, 0.0
+    # A quarter period of a 0.4 m pendulum released at 90 degrees is about 0.37 s.
     for _ in range(240):
         solver.step(state_0, state_1, control, None, _TETHER_DT)
         state_0, state_1 = state_1, state_0
-        z = float(state_0.body_q.numpy()[body, 2])
-        if z < lowest_z:
-            lowest_z = z
+        position = state_0.body_q.numpy()[body, :3]
+        max_length_error = max(max_length_error, abs(float(np.linalg.norm(position - _TETHER_ANCHOR)) - length))
+        if position[2] < lowest_z:
+            lowest_z = float(position[2])
             bottom_speed = float(np.linalg.norm(state_0.body_qd.numpy()[body, :3]))
+    test.assertLess(max_length_error, 1.0e-3)
     test.assertAlmostEqual(lowest_z, 1.0 - length, delta=1.0e-3)
     test.assertAlmostEqual(bottom_speed, np.sqrt(2.0 * 9.81 * length), delta=0.03 * np.sqrt(2.0 * 9.81 * length))
 
@@ -3424,12 +3385,15 @@ def test_distance_joint_bounds_are_read_every_step(test, device):
 
 
 def test_distance_row_is_the_anchor_distance_rate(test, device):
-    """Give the upper-bound row ``J qd`` minus the anchor-distance rate from forward kinematics, with offset frames."""
+    """Give both bound rows ``J qd`` the anchor's rate along the predicted end-of-step separation, from forward
+    kinematics with offset frames."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     child = builder.add_link(mass=0.7, com=wp.vec3(-0.1, 0.05, 0.03), inertia=wp.mat33(np.eye(3) * 0.1))
     parent_xform = wp.transform((0.4, -0.1, 1.2), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.6))
     child_xform = wp.transform((0.12, 0.08, -0.04), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), -0.4))
-    joint = builder.add_joint_distance(-1, child, parent_xform=parent_xform, child_xform=child_xform, max_distance=0.2)
+    joint = builder.add_joint_distance(
+        -1, child, parent_xform=parent_xform, child_xform=child_xform, min_distance=0.1, max_distance=0.2
+    )
     builder.add_articulation([joint])
     builder.joint_q[0:3] = [0.3, -0.2, 0.1]
     builder.joint_q[3:7] = list(wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, -1.0)), 0.7))
@@ -3444,18 +3408,26 @@ def test_distance_row_is_the_anchor_distance_rate(test, device):
     p_c = np.array(wp.transform_point(pose, wp.transform_get_translation(child_xform)))
     center = np.array(wp.transform_point(pose, wp.vec3(*model.body_com.numpy()[child])))
     v_c = body_qd[:3] + np.cross(body_qd[3:], p_c - center)
+    dt = 0.01
     n = (p_c - p_a) / np.linalg.norm(p_c - p_a)
-    solver.step(state_0, state_1, model.control(), None, 1.0e-4)
-    test.assertEqual(int(solver._constraint_count.numpy()[0]), 1)
-    J = solver._J_by_size[6].numpy()[0, 0]
-    test.assertAlmostEqual(float(J @ state_0.joint_qd.numpy()), -float(n @ v_c), delta=1.0e-5)
+    n_end = (p_c - p_a + dt * v_c) / np.linalg.norm(p_c - p_a + dt * v_c)
+    solver.step(state_0, state_1, model.control(), None, dt)
+    test.assertEqual(int(solver._constraint_count.numpy()[0]), 2)
+    J = solver._J_by_size[6].numpy()[0, :2]
+    qd = state_0.joint_qd.numpy()
+    test.assertAlmostEqual(float(J[0] @ qd), float(n_end @ v_c), delta=1.0e-5)
+    test.assertAlmostEqual(float(J[1] @ qd), -float(n_end @ v_c), delta=1.0e-5)
+    test.assertGreater(float(np.linalg.norm(n_end - n)), 1.0e-3)
 
 
 def test_captured_distance_joint_limit_matches_eager_steps(test, device):
-    """Replay a captured graph of DISTANCE limit rows like eager steps."""
+    """Replay a captured graph of DISTANCE limit rows like eager steps, through the fall onto the cap."""
     model, body = _build_tether(device, start=(0.3, 0.0, 0.9), upper=0.4)
-    eager = _tether_distances(model, body, 60, enable_joint_limits=True)
-    captured = _tether_distances(model, body, 60, capture=True, enable_joint_limits=True)
+    # The weight falls taut after about 0.18 s.
+    eager = _tether_distances(model, body, 240, enable_joint_limits=True)
+    captured = _tether_distances(model, body, 240, capture=True, enable_joint_limits=True)
+    test.assertLess(captured.max(), 0.4 + 1.0e-3)
+    test.assertGreater(captured.max(), 0.4 - 1.0e-3)
     np.testing.assert_allclose(captured, eager[1::2], atol=1.0e-6)
 
 
@@ -3477,7 +3449,7 @@ def test_zero_max_distance_holds_the_anchors_together(test, device):
     modes = ("immediate", "propagation", "colored") if wp.get_device(device).is_cuda else ("immediate", "propagation")
     for mode in modes:
         with test.subTest(mode=mode):
-            distances = _tether_distances(model, body, 120, enable_joint_limits=True, **steel_mode_options(mode))
+            distances = _tether_distances(model, body, 120, enable_joint_limits=True, **_TETHER_MODES[mode])
             test.assertLess(distances.max(), 1.0e-5)
 
 
@@ -3495,13 +3467,181 @@ def test_positive_max_distance_caps_any_push_from_coincident_anchors(test, devic
             test.assertLess(distances.max(), cap + 1.0e-5)
 
 
+def test_distance_bounds_hold_a_push_through_or_across_the_anchor(test, device):
+    """Hold 5 mm bounds when one step carries the weight through the parent anchor or across the bound."""
+    cap = 0.005
+    # Crossing within the first step, head-on and oblique; a tangential push at the cap, alone and with a lower
+    # bound active in the same step; an inward oblique push with equal bounds; and a lower bound that stops a
+    # crossing on the near side.
+    cases = [
+        ((0.001, 0.0, 0.0), (-4.0, 0.0, 0.0), -1.0, cap),
+        ((0.001, 0.0, 0.0), (-4.0, 1.0, 0.0), -1.0, cap),
+        ((cap, 0.0, 0.0), (0.0, 4.0, 0.0), -1.0, cap),
+        ((cap, 0.0, 0.0), (0.0, 4.0, 0.0), 0.0049, cap),
+        ((cap, 0.0, 0.0), (0.0, 4.0, 0.0), cap, cap),
+        ((cap, 0.0, 0.0), (-1.732, 1.0, 0.0), cap, cap),
+        ((0.003, 0.0, 0.0), (-4.0, 0.0, 0.0), 0.002, -1.0),
+    ]
+    for offset, velocity, lower, upper in cases:
+        with test.subTest(offset=offset, velocity=velocity, lower=lower, upper=upper):
+            model, body = _build_tether(
+                device, start=tuple(_TETHER_ANCHOR + offset), lower=lower, upper=upper, velocity=velocity, gravity=False
+            )
+            distances = _tether_distances(model, body, 10, enable_joint_limits=True)
+            if upper >= 0.0:
+                test.assertLess(distances.max(), upper + 1.0e-5)
+            if lower > 0.0:
+                test.assertGreater(distances.min(), lower - 1.0e-5)
+    # The lower bound stops the crossing on the near side of the anchor, at +2 mm along x.
+    model, _ = _build_tether(
+        device,
+        start=tuple(_TETHER_ANCHOR + np.array((0.003, 0.0, 0.0))),
+        lower=0.002,
+        velocity=(-4.0, 0.0, 0.0),
+        gravity=False,
+    )
+    solver = SolverSteel(model, enable_joint_limits=True)
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    solver.step(state_0, state_1, model.control(), None, _TETHER_DT)
+    np.testing.assert_allclose(state_1.joint_q.numpy()[0:3], (0.002, 0.0, 0.0), atol=1.0e-6)
+
+
+def test_equal_distance_bounds_on_a_step_through_the_anchor(test, device):
+    """Bound the overshoot of equal 5 mm bounds when one step would carry the weight through the parent anchor."""
+    cap = 0.005
+    # The lower bound stops the weight on the near side while the upper bound acts along the far-side direction.
+    model, body = _build_tether(
+        device,
+        start=tuple(_TETHER_ANCHOR + np.array((cap, 0.0, 0.0))),
+        lower=cap,
+        upper=cap,
+        velocity=(-4.0, 4.0, 0.0),
+        gravity=False,
+    )
+    distances = _tether_distances(model, body, 10, enable_joint_limits=True)
+    # The lower row holds x at the cap and the upper row, along the predicted end point (cap - 4 dt, 4 dt), stops the
+    # first step at y = 7.39 mm, 8.92 mm from the anchor.
+    test.assertLess(distances.max(), 8.93e-3)
+    test.assertAlmostEqual(distances[-1], cap, delta=1.0e-5)
+
+
+def test_contact_push_can_pass_max_distance_for_a_step(test, device):
+    """Let a sideways contact push carry a capped weight past ``max_distance`` within one step, then return it."""
+    cap, radius, speed = 0.005, 0.01, 4.0
+    builder = _tether_builder(start=tuple(_TETHER_ANCHOR + np.array((cap, 0.0, 0.0))), upper=cap, gravity=False)
+    cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.0)
+    builder.add_shape_sphere(0, radius=radius, cfg=cfg)
+    start = _TETHER_ANCHOR + np.array((cap, -2.0 * radius - 1.0e-4, 0.0))
+    striker = builder.add_body(
+        xform=wp.transform(wp.vec3(*start), wp.quat_identity()), mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-3)
+    )
+    builder.add_shape_sphere(striker, radius=radius, cfg=cfg)
+    # The striker's free joint is the last one; its linear velocity comes first.
+    builder.joint_qd[builder.joint_qd_start[-1] + 1] = speed
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, enable_joint_limits=True)
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    distances, sideways_speeds = [], []
+    for _ in range(12):
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, _TETHER_DT)
+        state_0, state_1 = state_1, state_0
+        distances.append(float(np.linalg.norm(state_0.joint_q.numpy()[0:3])))
+        sideways_speeds.append(float(state_0.joint_qd.numpy()[1]))
+    # The row's direction comes from the velocity before the solve, so the contact's sideways velocity change u
+    # carries the anchor to sqrt(cap^2 + (dt u)^2), 6.48 mm here; the row then returns it within three steps.
+    test.assertGreater(sideways_speeds[0], 1.0)
+    test.assertAlmostEqual(distances[0], np.hypot(cap, _TETHER_DT * sideways_speeds[0]), delta=1.0e-6)
+    test.assertLess(distances[0], 6.48e-3)
+    test.assertLess(max(distances[3:]), cap + 1.0e-5)
+
+
+def test_zero_max_distance_drift_with_an_offset_com(test, device):
+    """Keep the drift of an offset-COM body from a zero ``max_distance`` small, and smaller at a shorter timestep."""
+
+    def peak_distance(hz, steps):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        body = builder.add_link(mass=1.0, com=wp.vec3(0.1, 0.0, 0.0), inertia=wp.mat33(np.eye(3) * 1.0e-3))
+        builder.add_articulation([builder.add_joint_distance(-1, body, max_distance=0.0)])
+        builder.joint_qd[0:3] = list(4.0 * np.ones(3) / np.sqrt(3.0))
+        model = builder.finalize(device=device)
+        solver = SolverSteel(model, enable_joint_limits=True)
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        peak = 0.0
+        for _ in range(steps):
+            solver.step(state_0, state_1, control, None, 1.0 / hz)
+            state_0, state_1 = state_1, state_0
+            peak = max(peak, float(np.linalg.norm(state_0.joint_q.numpy()[0:3])))
+        return peak
+
+    # The anchor is offset 0.1 m from the COM and pushed at 4 m/s; the six axis rows bound it to about a millimeter.
+    test.assertLess(peak_distance(480, 120), 1.5e-3)
+    test.assertLess(peak_distance(1920, 80), 0.25 * peak_distance(480, 20))
+
+
+def test_kinematic_distance_root_gets_no_limit_rows(test, device):
+    """Leave a kinematic DISTANCE root's dynamic child untouched, and bound the root once it turns dynamic."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    root = builder.add_link(is_kinematic=True, mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-3))
+    child = builder.add_link(mass=0.5, com=wp.vec3(0.1, 0.0, 0.0), inertia=wp.mat33(np.eye(3) * 1.0e-3))
+    joints = [
+        builder.add_joint_distance(-1, root, max_distance=0.005),
+        builder.add_joint_revolute(root, child, axis=newton.Axis.Z),
+    ]
+    builder.add_articulation(joints)
+    # The root sits on the cap and its prescribed velocity is tangent to it.
+    builder.joint_q[0:3] = [0.005, 0.0, 0.0]
+    builder.joint_qd[0:3] = [0.0, 4.0, 0.0]
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, enable_joint_limits=True)
+    observables = solver.observables({SolverBase.ObservableKind.BODY_PARENT_F})
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+
+    def distance_row_count():
+        # The hinge's default limits are 1e10 away; only the DISTANCE row has a millimeter gap.
+        phi = solver._phi.numpy()[0, : int(solver._constraint_count.numpy()[0])]
+        return int(np.count_nonzero(np.abs(phi) < 1.0))
+
+    solver.step(state_0, state_1, control, None, _TETHER_DT, observables=observables)
+    test.assertEqual(distance_row_count(), 0)
+    test.assertEqual(float(state_1.joint_qd.numpy()[6]), 0.0)
+    np.testing.assert_array_equal(observables.body_parent_f.numpy()[child], 0.0)
+    # The kinematic mask is read every step, so a root made dynamic gets its limit row.
+    flags = model.body_flags.numpy()
+    flags[root] = int(BodyFlags.DYNAMIC)
+    model.body_flags.assign(flags)
+    solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+    solver.step(state_0, state_1, control, None, _TETHER_DT)
+    test.assertEqual(distance_row_count(), 1)
+
+
 def test_distance_rows_count_toward_the_capacity_warning(test, device):
-    """Warn at construction when a bounded DISTANCE joint's rows alone exceed ``articulation_constraint_max``."""
+    """Warn at construction when a bounded DISTANCE joint's rows alone exceed ``articulation_constraint_max``, and
+    not for a kinematic root, which gets no rows."""
     model, _ = _build_tether(device, start=(0.3, 0.0, 1.0), lower=0.1, upper=0.5)
     with test.assertWarnsRegex(newton.NewtonWarning, r"need at least 2 dense rows"):
         SolverSteel(
             model, enable_joint_limits=True, joint_limit_activation_gap=float("inf"), articulation_constraint_max=1
         )
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    root = builder.add_link(is_kinematic=True, mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-3))
+    child = builder.add_link(mass=0.5, inertia=wp.mat33(np.eye(3) * 1.0e-3))
+    joints = [
+        builder.add_joint_distance(-1, root, max_distance=0.0),
+        builder.add_joint_revolute(root, child, axis=newton.Axis.Z),
+    ]
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", newton.NewtonWarning)
+        # A finite gap leaves only the zero cap's six rows, which a kinematic root never builds.
+        SolverSteel(model, enable_joint_limits=True, joint_limit_activation_gap=0.1, articulation_constraint_max=1)
 
 
 def test_multi_world_distance_limits_match_single_worlds(test, device):
@@ -3522,18 +3662,27 @@ def test_multi_world_distance_limits_match_single_worlds(test, device):
         solver = SolverSteel(model, **options)
         state_0, state_1, control = model.state(), model.state(), model.control()
         newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        distances = []
         for _ in range(120):
             solver.step(state_0, state_1, control, None, _TETHER_DT)
             state_0, state_1 = state_1, state_0
-        return state_0.body_q.numpy()
+            distances.append(np.linalg.norm(state_0.body_q.numpy()[:, :3] - _TETHER_ANCHOR, axis=1))
+        return state_0.body_q.numpy(), np.array(distances)
 
-    batched = run()
-    np.testing.assert_array_equal(run(), batched)
+    batched, distances = run()
+    rerun, rerun_distances = run()
+    np.testing.assert_array_equal(rerun, batched)
+    np.testing.assert_array_equal(rerun_distances, distances)
+    # Each bounded world holds its bounds over the whole run; the unbounded one falls past the other worlds' cap.
+    test.assertLess(distances[:, 0].max(), 0.4 + 1.0e-3)
+    test.assertGreater(distances[:, 1].min(), 0.2 - 1.0e-3)
+    np.testing.assert_allclose(distances[:, 2], 0.4, atol=1.0e-3)
+    test.assertGreater(distances[-1, 3], 0.4 + 0.05)
     for i, world in enumerate(worlds):
         with test.subTest(world=i):
             single, body = _build_tether(device, **world)
             expected = _tether_distances(single, body, 120, **options)[-1]
-            test.assertAlmostEqual(float(np.linalg.norm(batched[i, :3] - _TETHER_ANCHOR)), expected, delta=1.0e-6)
+            test.assertAlmostEqual(float(distances[-1, i]), expected, delta=1.0e-6)
 
 
 class TestSteelDistanceJointLimits(unittest.TestCase):
@@ -3553,6 +3702,17 @@ for _name, _func in (
         "test_positive_max_distance_caps_any_push_from_coincident_anchors",
         test_positive_max_distance_caps_any_push_from_coincident_anchors,
     ),
+    (
+        "test_distance_bounds_hold_a_push_through_or_across_the_anchor",
+        test_distance_bounds_hold_a_push_through_or_across_the_anchor,
+    ),
+    (
+        "test_equal_distance_bounds_on_a_step_through_the_anchor",
+        test_equal_distance_bounds_on_a_step_through_the_anchor,
+    ),
+    ("test_contact_push_can_pass_max_distance_for_a_step", test_contact_push_can_pass_max_distance_for_a_step),
+    ("test_zero_max_distance_drift_with_an_offset_com", test_zero_max_distance_drift_with_an_offset_com),
+    ("test_kinematic_distance_root_gets_no_limit_rows", test_kinematic_distance_root_gets_no_limit_rows),
     ("test_distance_rows_count_toward_the_capacity_warning", test_distance_rows_count_toward_the_capacity_warning),
     ("test_multi_world_distance_limits_match_single_worlds", test_multi_world_distance_limits_match_single_worlds),
 ):

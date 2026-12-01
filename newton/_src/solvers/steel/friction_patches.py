@@ -31,13 +31,11 @@ Sorting body pairs makes construction local to a pair and preserves CUDA graph
 capture: all buffers and the radix-sort workspace have fixed capacity.
 """
 
-import inspect
-
 import warp as wp
 
 from ...core.reset import reset_world_selected
 from ...math.spatial import velocity_at_point
-from ...sim.enums import ShapeFrictionMode
+from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
 from ..solver import contact_friction_mode
 from .friction import contact_tangent_basis
 
@@ -115,6 +113,35 @@ def _local_point(q: wp.array[wp.transform], body: int, point: wp.vec3):
     return result
 
 
+@wp.func
+def free_rigid_angular_friction_coefficients(
+    shape_a: int,
+    shape_b: int,
+    shape_material_friction_mode: wp.array[wp.int32],
+    free_rigid_mu_torsional: wp.array[float],
+    free_rigid_mu_rolling: wp.array[float],
+):
+    """Return a free-rigid pair's torsional and rolling coefficients [m], as either shape's friction mode enables them.
+
+    Each enabled coefficient is the larger of the two shapes' values; a disabled one is zero.
+    """
+    mode = contact_friction_mode(shape_material_friction_mode, shape_a, shape_b)
+    torsional = float(0.0)
+    rolling = float(0.0)
+    if (mode & (FRICTION_TORSIONAL_BIT | FRICTION_ROLLING_BIT)) != 0:
+        if shape_a >= 0:
+            torsional = wp.max(torsional, free_rigid_mu_torsional[shape_a])
+            rolling = wp.max(rolling, free_rigid_mu_rolling[shape_a])
+        if shape_b >= 0:
+            torsional = wp.max(torsional, free_rigid_mu_torsional[shape_b])
+            rolling = wp.max(rolling, free_rigid_mu_rolling[shape_b])
+    if (mode & FRICTION_TORSIONAL_BIT) == 0:
+        torsional = 0.0
+    if (mode & FRICTION_ROLLING_BIT) == 0:
+        rolling = 0.0
+    return torsional, rolling
+
+
 @wp.kernel(enable_backward=False)
 def _prepare(
     count: wp.array[int],
@@ -137,6 +164,7 @@ def _prepare(
     shape_mu_torsional: wp.array[float],
     shape_mu_rolling: wp.array[float],
     free_rigid_route_body: wp.array[wp.int32],
+    angular_friction_mode: wp.array[wp.int32],
     recovery_phi: wp.array[float],
     frame: _PatchFrame,
     patches: FrictionPatches,
@@ -229,14 +257,10 @@ def _prepare(
     if free_rigid_route and b >= 0:
         free_rigid_route = free_rigid_route_body[b] != 0
     if free_rigid_route:
-        for side in range(2):
-            shape = sa
-            if side == 1:
-                shape = sb
-            if shape >= 0:
-                angular = wp.vec2(
-                    wp.max(angular[0], shape_mu_torsional[shape]), wp.max(angular[1], shape_mu_rolling[shape])
-                )
+        torsional, rolling = free_rigid_angular_friction_coefficients(
+            sa, sb, angular_friction_mode, shape_mu_torsional, shape_mu_rolling
+        )
+        angular = wp.vec2(torsional, rolling)
     frame.angular[c] = angular
     r = float(1.0e10)
     if a >= 0:
@@ -627,14 +651,8 @@ def _flood_regions(
 
 # Capped at the register count of the single-path kernel: the device-flood branch
 # otherwise raises it from 96 to 120, and the lost occupancy costs more than the
-# branch saves when a batch of small worlds floods every pair here. The cap needs
-# Warp's cuda_max_registers (1.17); older Warp builds the uncapped kernel.
-_BUILD_KERNEL_OPTIONS = (
-    {"cuda_max_registers": 96} if "cuda_max_registers" in inspect.signature(wp.kernel).parameters else {}
-)
-
-
-@wp.kernel(enable_backward=False, **_BUILD_KERNEL_OPTIONS)
+# branch saves when a batch of small worlds floods every pair here.
+@wp.kernel(enable_backward=False, cuda_max_registers=96)
 def _build(
     count: wp.array[int],
     q: wp.array[wp.transform],
@@ -1493,14 +1511,15 @@ class _FrictionPatchState:
         contact_gap_limit=float("inf"),
         friction_gap_limit=float("inf"),
         frozen_bodies=None,
+        angular_mu=None,
         recovery_phi=None,
         dt=0.0,
-        angular_mu=None,
     ):
         """Build this step's friction patches.
 
-        ``angular_mu`` is ``(torsional, rolling, route)`` with free-rigid angular rows: the gated per-shape
-        coefficients [m] and a per-body flag of the bodies whose contacts take the free-rigid route. Such
+        ``angular_mu`` is ``(torsional, rolling, route, modes)`` with free-rigid angular rows: the per-shape
+        coefficients [m], a per-body flag of the bodies whose contacts take the free-rigid route and the
+        per-shape friction modes that enable the rows. Such
         contacts then share a patch only if their pair coefficients match.
         """
         wp.launch(
@@ -1527,6 +1546,7 @@ class _FrictionPatchState:
                 angular_mu[0] if angular_mu is not None else model.shape_gap,
                 angular_mu[1] if angular_mu is not None else model.shape_gap,
                 angular_mu[2] if angular_mu is not None else self._no_route_bodies,
+                angular_mu[3] if angular_mu is not None else model.shape_material_friction_mode,
                 recovery_phi,
                 self.current,
                 self.view,
