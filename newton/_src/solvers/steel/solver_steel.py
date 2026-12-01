@@ -17735,13 +17735,18 @@ def _get_pgs_solve_mf_gs_kernel(
                         const double e = (double)s_lam_dense[i] - world_impulses.data[off_dense + i];
                         v += Y_world.data[jy_world_base + i * {D} + d] * e;
                     }}
-                    s_v[d] = (float)v;
+                    {{track}}s_v[d] = (float)v;
                 }}
                 __syncwarp();
                 affine_pending = false;"""
+        exit_rebuild = dense_rebuild.replace("{track}", "rebuild_moved |= s_v[d] != (float)v;\n                    ")
+        dense_rebuild = dense_rebuild.replace("{track}", "")
+        # A stationary sweep ends the solve only if its velocity is also the rebuilt one.
         momentum_exit = f"""
-            if (affine_pending && !__any_sync(MASK, projected_limit)) {{{dense_rebuild}
-            }}"""
+            bool rebuild_moved = false;
+            if (affine_pending && !__any_sync(MASK, projected_limit)) {{{exit_rebuild}
+            }}
+            if (__any_sync(MASK, rebuild_moved)) continue;"""
         momentum_sweep = f"""
         if ({inner_guard}) {{
             {update}
