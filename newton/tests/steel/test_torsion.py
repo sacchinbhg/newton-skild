@@ -35,6 +35,7 @@ from newton._src.solvers.steel.contact_torsion_device import (
 from newton._src.solvers.steel.friction_patches import link_patch_rows
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
+    PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
     PGS_CONSTRAINT_TYPE_JOINT_TARGET,
@@ -438,13 +439,13 @@ def test_invalid_input_and_unsupported_modes(test, device):
         model.shape_material_friction_mode.fill_(int(friction_mode))
         with test.assertRaisesRegex(ValueError, "Model.shape_material_friction_mode"):
             SolverSteel(model)
-    # One warning names every friction component the solver leaves out; the propagation response has no
-    # free-body angular rows.
+    # One warning names every friction component the solver leaves out; bisection friction has no free-body
+    # angular rows.
     model.steel.min_torsional_patch_radius.zero_()
     model.shape_material_friction_mode.fill_(int(mode.SLIDING_TORSIONAL_ROLLING))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        SolverSteel(model, articulated_contact_response="propagation")
+        SolverSteel(model, friction_mode="bisection", friction_anchor_beta=0.0)
     messages = [str(w.message) for w in caught if issubclass(w.category, newton.NewtonWarning)]
     test.assertEqual(len(messages), 1, messages)
     test.assertRegex(messages[0], "rolling friction in this configuration and applies torsional friction")
@@ -2519,7 +2520,7 @@ def test_propagation_rows_host_groups_in_spares(test, device):
 
 
 def test_propagation_free_body_contacts_reserve_no_spare(test, device):
-    """Give free-body contacts, which immediate solves without torsion, no spare and no torsion row."""
+    """Give free-body contacts no torsion spare: their spin friction is the free-body spin row."""
     b = newton.ModelBuilder()
     b.add_ground_plane()
     body = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0099), wp.quat_identity()))
@@ -2541,7 +2542,9 @@ def test_propagation_free_body_contacts_reserve_no_spare(test, device):
     count = int(contacts.rigid_contact_count.numpy()[0])
     test.assertGreater(count, 0)
     test.assertTrue(np.all(solver._contact_path.numpy()[:count] == 2))
-    test.assertTrue(np.all(solver._contact_slots_needed.numpy()[:count] == 3))
+    test.assertTrue(np.all(solver._contact_slots_needed.numpy()[:count] == 4))
+    slots = solver._contact_slot.numpy()[:count]
+    np.testing.assert_array_equal(solver._propagation_row_type.numpy()[0, slots + 3], PGS_CONSTRAINT_TYPE_CONTACT_SPIN)
     test.assertEqual(int(solver._propagation_torsion_head.numpy()[0]), -1)
 
 
@@ -3798,13 +3801,22 @@ def _family_census(solver, contacts):
     free = [c for c in range(count) if slot[c] >= 0 and free_pair(c)]
     dense_count = solver._constraint_count.numpy()
     dense_type = solver._row_type.numpy()
+    world = solver._contact_world.numpy()[:count]
+    propagation_type = solver._propagation_row_type.numpy()
+
+    def free_rows(c):
+        # A torsional free body's fourth row is its free-body spin row, never a torsion spare.
+        if needed[c] == 4:
+            return propagation_type[world[c], slot[c] + 3] == PGS_CONSTRAINT_TYPE_CONTACT_SPIN
+        return needed[c] in (1, 3)
+
     return {
         "propagation_groups": [len(_propagation_torsion_rows(solver, w)) for w in range(solver._world_count)],
         "dense_torsion": [
             int(np.count_nonzero(dense_type[w, : dense_count[w]] == PGS_CONSTRAINT_TYPE_TORSION))
             for w in range(solver._world_count)
         ],
-        "free_body_rows": bool(free) and all(path[c] == 2 and needed[c] in (1, 3) for c in free),
+        "free_body_rows": bool(free) and all(path[c] == 2 and free_rows(c) for c in free),
     }
 
 

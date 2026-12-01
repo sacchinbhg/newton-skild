@@ -66,7 +66,8 @@ def configure_free_rigid_angular_friction(solver, model) -> None:
         (("free_rigid_torsional_friction", torsional), ("free_rigid_rolling_friction", rolling))
     ):
         if value is not None:
-            scaled = np.float32(value) * scale
+            with np.errstate(over="ignore"):
+                scaled = np.float32(value) * scale
             if not np.isfinite(scaled):
                 raise ValueError(f"{name} * contact_friction_scale must be finite in float32")
             solver._free_rigid_override_values[index] = float(scaled)
