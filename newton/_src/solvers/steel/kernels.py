@@ -9377,9 +9377,8 @@ def build_distance_limit_rows(
     joint_limit_upper: wp.array[float],
     body_com: wp.array[wp.vec3],
     joint_q: wp.array[float],
-    activation_gap: wp.array[float],
+    activation_gap: float,
     joint_qd: wp.array[float],
-    activation_speed_scale: float,
     dt: float,
     max_constraints: int,
     # outputs
@@ -9481,16 +9480,15 @@ def build_distance_limit_rows(
                 n_lower = n_upper
                 # phi stays the distance gap, so only a real violation is stabilized; the target adds the rest.
                 target_lower = (distance - wp.dot(n_upper, p)) / dt
-        gap = joint_limit_effective_gap(activation_gap[dof], activation_speed_scale, dt, wp.dot(n, u))
         for side in range(2):
             phi = distance - lower
             target = target_lower
-            active = has_lower and distance <= lower + gap
+            active = has_lower and distance <= lower + activation_gap
             d = n_lower
             if side == 1:
                 phi = phi_upper
                 target = 0.0
-                active = has_upper and distance >= upper - gap
+                active = has_upper and distance >= upper - activation_gap
                 d = -n_upper
             if not active:
                 continue

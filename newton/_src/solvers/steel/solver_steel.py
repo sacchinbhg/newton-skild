@@ -2425,7 +2425,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``q <= lower + gap`` or ``q >= upper - gap``. ``None`` (the default) uses a
                 speed-aware gap of ``0.05 + 2 * dt * |v|`` per DOF, where ``v`` is the joint's
                 unconstrained velocity at the end of the step, after drives, gravity and parent
-                motion; a DISTANCE joint uses its first DOF's gap and its anchor-distance rate.
+                motion. DISTANCE joint rows use the gap without the speed term, 0.05 under ``None``.
                 Limit rows are speculative and apply no impulse while the joint cannot reach
                 its bound within the step, so the skipped rows are no-ops unless constraint impulses
                 in the solve, such as contacts, accelerate the joint toward the bound by more than
@@ -4789,7 +4789,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             upper = model.joint_limit_upper.numpy()[dofs]
             bounds = ((lower > 0.0) & np.isfinite(lower)).astype(np.int64) + ((upper >= 0.0) & np.isfinite(upper))
             # A zero maximum takes six rows in every step, whatever the activation gap.
-            per_joint = np.where(upper == 0.0, 6, np.where(np.isinf(self._joint_limit_gap.numpy()[dofs]), bounds, 0))
+            per_joint = np.where(upper == 0.0, 6, bounds if np.isinf(self._joint_limit_gap_base) else 0)
             per_joint[self._kinematic_dof_mask_host[dofs] != 0] = 0
             worlds = self._art_to_world.numpy()[model.joint_articulation.numpy()[joints]]
             np.add.at(limit_rows, worlds, per_joint)
@@ -11446,9 +11446,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                         model.joint_limit_upper,
                         model.body_com,
                         state_in.joint_q,
-                        self._joint_limit_gap,
+                        # DISTANCE rows take the base gap without the speed term.
+                        self._joint_limit_gap_base,
                         self._v_hat,
-                        self._joint_limit_activation_speed_scale,
                         dt,
                         max_constraints,
                     ],
