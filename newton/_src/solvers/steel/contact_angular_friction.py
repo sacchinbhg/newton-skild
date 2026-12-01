@@ -53,8 +53,9 @@ def configure_free_rigid_angular_friction(solver, model) -> None:
     if not free_rigid_angular_rows_supported(solver):
         if overridden:
             raise NotImplementedError(
-                "free_rigid_*_friction needs CUDA, solve_mode='serial', articulated_contact_response='immediate', "
-                "row_schedule='interleaved', friction_mode='fixed_normal' and no contact compliance"
+                "free_rigid_*_friction overrides require CUDA, solve_mode='serial', "
+                "articulated_contact_response='immediate', row_schedule='interleaved', friction_mode='fixed_normal' "
+                "and no contact compliance"
             )
         return
     _check_coefficients(model, values, solver._contact_friction_scale)
