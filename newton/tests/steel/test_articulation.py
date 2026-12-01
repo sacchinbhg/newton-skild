@@ -5536,7 +5536,8 @@ def test_packed_contact_sweep_handles_partial_warps_and_uneven_contacts(test, de
     counts, and some have none (and leave the sweep at once) while their warp mates sweep. At 4 worlds per warp the
     last warp holds two worlds. Each world's trajectory and last impulses equal the unpacked run's bitwise (each
     world's support fits its 8 lanes), and a packed run repeats bitwise (``RUN_TO_RUN``), also at 16 worlds per warp
-    (2 lanes each), where the sums differ from the unpacked run's in rounding.
+    (2 lanes each), where the sums differ from the unpacked run's in rounding: the landing amplifies that to 0.11 mm
+    at its peak (step 109), and the four-bars come to rest within 3.3e-6 m of the unpacked run.
     """
     from newton._src.solvers.steel import closure_direct_compact  # noqa: PLC0415
 
@@ -5570,7 +5571,9 @@ def test_packed_contact_sweep_handles_partial_warps_and_uneven_contacts(test, de
             for kind in ("contact", "closure"):
                 for a, b in zip(packed[0][2][kind], last[kind], strict=True):
                     np.testing.assert_array_equal(a, b, err_msg=f"G={G} {what} {kind}")
-        test.assertLess(np.linalg.norm(packed[0][1] - unpacked, axis=2).max(), 1.0e-4)
+        apart = np.linalg.norm(packed[0][1] - unpacked, axis=2)
+        test.assertLess(apart.max(), 5.0e-4)
+        test.assertLess(apart[-1].max(), 2.0e-5)
 
 
 def test_packed_contact_sweep_sizes_shared_memory_from_the_device(test, device):
