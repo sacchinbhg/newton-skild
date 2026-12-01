@@ -55,13 +55,30 @@ STATIC_SMEM_LIMIT = 48 * 1024
 AUTO_MAX_WORLDS_PER_WARP = 8
 AUTO_MIN_LANES = 4
 AUTO_DOFS_PER_LANE = 4
-AUTO_SMEM_PER_WARP = 4096
 AUTO_WARPS_PER_SM = 20
+# Packing may not leave fewer than AUTO_MIN_RESIDENT_WARPS of the sweep's one-warp blocks resident per SM, so each
+# doubling of G at least multiplies the resident worlds by 2 * 18 / 24 = 1.5. The residency model is sm_120's: at most
+# 24 blocks, 100 KiB of shared memory per SM, 1 KiB reserved per block, 128-byte allocation granularity.
+AUTO_MIN_RESIDENT_WARPS = 18
+SM_MAX_BLOCKS = 24
+SM_SHARED_MEMORY = 100 * 1024
+SM_SMEM_PER_BLOCK_RESERVED = 1024
+SM_SMEM_GRANULARITY = 128
 
 
 def sweep_smem_bytes(D: int, C: int, G: int) -> int:
     """Shared memory [bytes] of one compact sweep block: velocity, impulses and row metadata of each of its worlds."""
     return 4 * G * (D + 2 * C)
+
+
+def resident_sweep_warps(D: int, C: int, G: int) -> int:
+    """One-warp sweep blocks of ``G`` worlds that the shared memory of one SM holds at once (at most ``SM_MAX_BLOCKS``).
+
+    Registers can lower it further (the sweep uses 72 to 96 per thread, 20 to 24 blocks on sm_120); they are only
+    known once the kernel is compiled, so the automatic choice counts shared memory alone.
+    """
+    smem = -(-sweep_smem_bytes(D, C, G) // SM_SMEM_GRANULARITY) * SM_SMEM_GRANULARITY
+    return min(SM_MAX_BLOCKS, SM_SHARED_MEMORY // (smem + SM_SMEM_PER_BLOCK_RESERVED))
 
 
 def auto_worlds_per_warp(D: int, C: int, W: int, sm_count: int) -> int:
@@ -70,8 +87,10 @@ def auto_worlds_per_warp(D: int, C: int, W: int, sm_count: int) -> int:
     One world per warp leaves most lanes idle on a small mechanism, but it gives each world the shortest sweep. Packing
     pays only once the warps no longer fit on the device at once, so G stays 1 up to ``AUTO_WARPS_PER_SM`` worlds per
     SM and then doubles until the packed warps fit, within three caps: at most ``AUTO_MAX_WORLDS_PER_WARP`` worlds, at
-    least ``max(AUTO_MIN_LANES, D / AUTO_DOFS_PER_LANE)`` lanes per world, and at most ``AUTO_SMEM_PER_WARP`` bytes
-    of shared memory per warp (more cuts the warps resident per SM; it grows with the contact-row capacity ``C``).
+    least ``max(AUTO_MIN_LANES, D / AUTO_DOFS_PER_LANE)`` lanes per world, and at least ``AUTO_MIN_RESIDENT_WARPS``
+    packed blocks resident per SM (:func:`resident_sweep_warps`). The block's shared memory grows with G and the
+    contact-row capacity ``C``; once it limits the resident blocks, packing trades warps for worlds, and that pays only
+    while each doubling still raises the resident worlds by half.
 
     Args:
         D: DOFs of the articulation.
@@ -86,7 +105,7 @@ def auto_worlds_per_warp(D: int, C: int, W: int, sm_count: int) -> int:
         -(-W // G) > AUTO_WARPS_PER_SM * sm_count
         and 2 * G <= AUTO_MAX_WORLDS_PER_WARP
         and 32 // (2 * G) >= max(AUTO_MIN_LANES, D / AUTO_DOFS_PER_LANE)
-        and sweep_smem_bytes(D, C, 2 * G) <= AUTO_SMEM_PER_WARP
+        and resident_sweep_warps(D, C, 2 * G) >= AUTO_MIN_RESIDENT_WARPS
     ):
         G *= 2
     return G
