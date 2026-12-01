@@ -1649,21 +1649,32 @@ def test_sleeping_contact_f_keeps_the_last_force(test, device):
     scene = _SleepingContactForces(device)
     reference = _SleepingContactForces(device, skip_constraints=False)
     asleep_steps = 0
-    last = None
+    last_f, last_net = None, None
     for _ in range(SLEEP_SETTLE_STEPS + 10):
         scene.step()
         reference.step()
         if scene.awake().any():
             continue
         asleep_steps += 1
-        net = scene.net()
-        _check_rows(test, scene.contacts, scene.observables.contact_f.numpy())
+        # Copy: on the CPU, numpy() aliases the buffer the next step overwrites.
+        contact_f = scene.observables.contact_f.numpy().copy()
+        count = int(scene.contacts.rigid_contact_count.numpy()[0])
+        net = _net_body_forces(scene.model, scene.contacts, contact_f)
+        _check_rows(test, scene.contacts, contact_f)
         scene.assert_resting(net)
         np.testing.assert_allclose(net, reference.net(), rtol=0.0, atol=0.01 * scene.weight)
-        # The step an island falls asleep still solves its rows; later steps carry that force bit for bit.
-        if asleep_steps > 1:
-            np.testing.assert_array_equal(net, last)
-        last = net
+        # The step an island falls asleep still solves its rows; later steps carry each row's force bit for bit.
+        if asleep_steps == 1:
+            # Loaded rows differ from each other, so a contact matched to the wrong row changes its force.
+            loaded = contact_f[:count][np.any(contact_f[:count, :3] != 0.0, axis=1)]
+            test.assertGreaterEqual(len(loaded), 8)
+            test.assertEqual(len(np.unique(loaded, axis=0)), len(loaded))
+        else:
+            match = scene.contacts.rigid_contact_match_index.numpy()[:count]
+            test.assertTrue((match >= 0).all())
+            np.testing.assert_array_equal(contact_f[:count], last_f[match])
+            np.testing.assert_array_equal(net, last_net)
+        last_f, last_net = contact_f, net
         if asleep_steps == 10:
             break
     test.assertEqual(asleep_steps, 10)
@@ -1720,6 +1731,35 @@ def test_sleeping_contact_f_needs_every_step(test, device, collide=True):
     np.testing.assert_array_equal(scene.net(), 0.0)
     scene.step()
     np.testing.assert_array_equal(scene.net(), 0.0)
+
+
+def test_sleeping_contact_f_needs_the_solved_contact_set(test, device, interruption):
+    """Report zero once the contacts break from the solved set, and the solved force after a wake."""
+    scene = _SleepingContactForces(device)
+    scene.settle()
+    np.testing.assert_array_equal(scene.awake(), [0, 0])
+    scene.assert_resting(scene.net())
+    if interruption == "collision_pass":
+        # The next pass matches to this unsolved set, not to the one the solver last recorded.
+        scene.pipeline.collide(scene.states[0], scene.contacts)
+    else:
+        scene.contacts = scene.pipeline.contacts()
+    scene.step()
+    count = int(scene.contacts.rigid_contact_count.numpy()[0])
+    test.assertTrue((scene.contacts.rigid_contact_match_index.numpy()[:count] >= 0).all())
+    for _ in range(2):
+        np.testing.assert_array_equal(scene.awake(), [0, 0])
+        np.testing.assert_array_equal(scene.net(), 0.0)
+        scene.step()
+    # A wake event restores the rows, and the next sleep carries the solved force again.
+    body_f = np.zeros((2, 6), dtype=np.float32)
+    body_f[1, 2] = 0.5 * UPPER_MASS * scene.weight
+    scene.step(body_f)
+    np.testing.assert_array_equal(scene.awake(), [1, 1])
+    np.testing.assert_allclose(scene.net()[1, 2], 0.5 * UPPER_MASS * scene.weight, rtol=0.05)
+    scene.settle()
+    np.testing.assert_array_equal(scene.awake(), [0, 0])
+    scene.assert_resting(scene.net())
 
 
 def test_sleeping_contact_f_in_a_captured_graph(test, device):
@@ -1973,6 +2013,16 @@ add_function_test(
     devices=all_devices,
     collide=False,
 )
+
+
+for _interruption in ("collision_pass", "contacts_buffer"):
+    add_function_test(
+        TestSteelContactObservable,
+        f"test_sleeping_contact_f_needs_the_solved_contact_set_after_a_new_{_interruption}",
+        test_sleeping_contact_f_needs_the_solved_contact_set,
+        devices=all_devices,
+        interruption=_interruption,
+    )
 
 
 add_function_test(

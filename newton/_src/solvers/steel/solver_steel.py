@@ -1982,13 +1982,15 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         With ``sleep_skip_constraints=True``, a contact of a sleeping island gets no rows and reports
         the force it reported on the previous solver step, so a resting body keeps its last solved
-        support force while it sleeps. Across a collision pass the force follows
-        :attr:`~newton.Contacts.rigid_contact_match_index`, so it needs contact matching
-        (``contact_matching="latest"`` or ``"sticky"``); a step on the unchanged contact set carries
-        it without matching. Every solver step must request ``CONTACT_F``. Otherwise, or without
-        matching across a collision pass, such a contact reports zero until its island wakes. With
-        ``sleep_skip_constraints=False`` the rows of sleeping islands are solved and their forces
-        are reported directly, with or without matching.
+        support force while it sleeps. The force carries only between consecutive solver steps that
+        both request ``CONTACT_F`` with the same :class:`~newton.Contacts` buffer, and only when the
+        contact set is unchanged or comes from one collision pass whose
+        :attr:`~newton.Contacts.rigid_contact_match_index` refers to the preceding step's recorded set,
+        carried forces included (contact matching, ``contact_matching="latest"`` or ``"sticky"``). A
+        second collision pass between solver steps, a new contacts buffer or a step without
+        ``CONTACT_F`` drops such a contact to zero until its island wakes. With
+        ``sleep_skip_constraints=False`` the rows of sleeping islands are solved and their forces are
+        reported directly, with or without matching.
 
         With ``enable_sleeping``, :attr:`SolverSteel.Observables.body_awake` reports per-body sleep
         flags; see :ref:`steel_sleep_observable`.
@@ -2512,7 +2514,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 world that solves it, its articulation's world (world 0 for a global articulation),
                 whatever the worlds of its shapes. The result is
                 at least 32 and at most 256 unless the joint rows alone need more; the attribute reads
-                the resolved capacity. An explicit value is used as given.
+                the resolved capacity. An explicit value is used as given. On CUDA the matrix-free
+                sweep keeps these rows and the world's response DOFs (six per free body) in 48 KiB
+                of shared memory, about 12,000 together; a larger shape raises :class:`ValueError`
+                unless ``iterations`` and ``velocity_iterations`` are both 0.
             free_body_constraint_max: Capacity of free-body rows per world: free-body contact rows
                 and free-body velocity-limit rows. Under the ``"propagation"`` response free-body
                 contacts use the propagation rows, so
@@ -2522,8 +2527,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 (about 12,000 in total), the sweep keeps their impulses in global memory: the
                 results are the same, each sweep is slower, and ``solve_mode="colored"`` with the
                 ``"propagation"`` response is usually faster for such large worlds. The CUDA sweep
-                indexes at most 8,388,608 rows per world; a larger value raises :class:`ValueError` on
-                CUDA.
+                indexes at most 8,388,608 rows per world and 357,913,941 over all worlds; a larger value
+                raises :class:`ValueError` on CUDA.
             propagation_constraint_max: Capacity of the propagation row family per world in the
                 ``"propagation"`` response, which holds every contact
                 row except those between two links of one articulation; these stay dense unless
@@ -2755,9 +2760,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 none of them friction rows, which saves the rows that zero friction coefficients
                 would keep. A finite negative value keeps friction rows for contacts that
                 penetrate deeper than it. Switching between ``None`` (or ``inf``) and a
-                finite or ``-inf`` value requires a new solver. With patch friction, a separated
-                contact of a body pair that also touches never holds a friction anchor, whatever
-                this limit.
+                finite or ``-inf`` value requires a new solver. With patch friction, a contact
+                separated by more than 1% of the smaller body's radius never holds a friction
+                anchor when another contact of its friction region touches, whatever this limit.
             contact_shared_anchor: Apply every contact row at the midpoint of the two witness
                 points instead of at each body's own witness point, as PhysX applies a contact at
                 one point. ``phi`` still comes from the witness points. Friction patch rows keep
@@ -3543,8 +3548,34 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._keep_dense_factor_groups_on_cholesky()
         self._hinv_jt_diag_sizes -= self._articulated_body_sizes
         self._check_tiled_trisolve_fits(model)
-
         self._check_index_range(model)
+
+        self._uses_mf_gs_sweep = (
+            self._world_count > 0
+            and self._max_world_dofs > 0
+            and self._sparse_mass_matrix_size is None
+            and not self._sparse_diagonal_contact_solve
+        )
+        if model.device.is_cuda:
+            # Only a solve that runs a sweep compiles it; the impulses can stream, the dense rows and DOFs cannot.
+            min_bytes = _mfgs_block_shared_bytes(
+                self._articulation_constraint_max,
+                0,
+                self._max_world_dofs,
+                shared_metadata=False,
+                has_drive_rows=self._has_drive_rows,
+                fuse_vel_limits=self._velocity_limits_fused,
+                velocity_limit_units=self._enable_joint_velocity_limits,
+                stream_mf_lambda=True,
+            )
+            runs_sweep = self._iterations > 0 or self._velocity_iterations > 0
+            if self._uses_mf_gs_sweep and runs_sweep and min_bytes > _STATIC_SHARED_MEMORY_BYTES:
+                raise ValueError(
+                    f"articulation_constraint_max={self._articulation_constraint_max} with {self._max_world_dofs} "
+                    f"DOFs per world needs {min_bytes} B of sweep shared memory, over the "
+                    f"{_STATIC_SHARED_MEMORY_BYTES} B limit."
+                )
+
         self._allocate_common_buffers(model)
         self._allocate_buffers(model)
         self._allocate_articulated_body_buffers(model)
@@ -7485,12 +7516,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._sparse_diagonal_contact_solve
             else None
         )
-        if (
-            self._world_count > 0
-            and self._max_world_dofs > 0
-            and self._sparse_mass_matrix_size is None
-            and not self._sparse_diagonal_contact_solve
-        ):
+        if self._uses_mf_gs_sweep:
             mf_rows = self._mf_meta_packed.shape[1] // 4
             mfgs_dims = (self._articulation_constraint_max, mf_rows, self._max_world_dofs)
             mfgs_shape = (*mfgs_dims, int(getattr(model.device, "max_shared_memory_per_block", 0)))
@@ -7503,12 +7529,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._mfgs_stream_mf_lambda = (
                 _mfgs_block_shared_bytes(*mfgs_dims, shared_metadata=False, **mfgs_rows) > _STATIC_SHARED_MEMORY_BYTES
             )
-            min_bytes = _mfgs_block_shared_bytes(*mfgs_dims, shared_metadata=False, stream_mf_lambda=True, **mfgs_rows)
-            if model.device.is_cuda and min_bytes > _STATIC_SHARED_MEMORY_BYTES:
-                raise ValueError(
-                    f"articulation_constraint_max={mfgs_dims[0]} with {mfgs_dims[2]} DOFs per world needs {min_bytes} B "
-                    f"of sweep shared memory, over the {_STATIC_SHARED_MEMORY_BYTES} B limit."
-                )
             shared_metadata = _use_resident_mfgs_metadata(
                 *mfgs_shape, stream_mf_lambda=self._mfgs_stream_mf_lambda, **mfgs_rows
             )
