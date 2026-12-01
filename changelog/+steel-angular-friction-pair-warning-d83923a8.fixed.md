@@ -1,0 +1,1 @@
+Check `SolverSteel`'s rolling and torsional friction warning per candidate contact pair when the free-body angular rows are on: a static shape whose mode requests rolling or torsional friction under an articulated body now warns, and a positive `steel:min_torsional_patch_radius` on either shape supplies torsional friction to a contact off the free-body route.

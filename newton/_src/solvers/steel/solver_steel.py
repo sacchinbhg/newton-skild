@@ -56,6 +56,7 @@ from .contact_angular_friction import (
     launch_free_rigid_angular_friction_rows,
     launch_propagation_free_rigid_angular_friction_rows,
     refresh_free_rigid_angular_friction,
+    unsupplied_angular_friction,
     validate_free_rigid_angular_friction,
     validate_free_rigid_angular_overrides,
 )
@@ -4171,20 +4172,17 @@ class SolverSteel(SolverBase, CouplingInterface):
         modes = model.shape_material_friction_mode.numpy()
         torsion_radius = self._contact_torsion_shape_radius
         radii = torsion_radius.numpy() if torsion_radius is not None else np.zeros(model.shape_count)
-        missing = ((modes & FRICTION_TORSIONAL_BIT) != 0) & (radii <= 0.0)
-        rolling = (modes & FRICTION_ROLLING_BIT) != 0
         if rows:
-            # The free-body angular rows cover the shapes whose contacts take the free-body route.
-            shape_body = model.shape_body.numpy()
-            route = self._free_rigid_route_body.numpy()
-            articulated = (shape_body >= 0) & (route[np.maximum(shape_body, 0)] == 0)
-            missing &= articulated
-            rolling &= articulated
+            # Each candidate pair is checked against the rows its contacts get, from either shape's mode.
+            rolling, missing = unsupplied_angular_friction(self, radii)
+        else:
+            missing = np.any(((modes & FRICTION_TORSIONAL_BIT) != 0) & (radii <= 0.0))
+            rolling = np.any((modes & FRICTION_ROLLING_BIT) != 0)
         limits = []
-        if np.any(rolling):
+        if rolling:
             where = "on articulated contacts" if free_rigid_angular_rows_supported(self) else "in this configuration"
             limits.append(f"does not support rolling friction {where}")
-        if np.any(missing):
+        if missing:
             limits.append(
                 "applies torsional friction to articulated contacts only for shapes with a positive "
                 "steel:min_torsional_patch_radius"

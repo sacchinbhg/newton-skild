@@ -17,6 +17,7 @@ import warp as wp
 
 from ...sim import ShapeFrictionMode
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
+from ...sim.shape_contact_pairs import _shape_contact_pair_override, _shape_contact_pair_topology
 from .kernels import (
     MF_META_ROW_TYPE_BITS,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
@@ -101,6 +102,22 @@ def free_rigid_angular_rows_supported(solver) -> bool:
         and solver._friction_mode == "fixed_normal"
         and not solver._contact_compliance
     )
+
+
+def unsupplied_angular_friction(solver, torsion_radius: np.ndarray) -> tuple[bool, bool]:
+    """Return whether a candidate contact pair requests rolling, or torsional, friction that no row supplies.
+
+    A pair whose bodies both take the free-body route gets the rows its modes enable; off that route torsional
+    friction comes from a positive ``torsion_radius`` [m] on either shape. Needs the free-body angular rows.
+    """
+    model = solver.model
+    modes = model.shape_material_friction_mode.numpy()
+    shape_body = model.shape_body.numpy()
+    route = solver._free_rigid_route_body.numpy()
+    on_route = (shape_body < 0) | (route[np.maximum(shape_body, 0)] != 0)
+    rolling = _has_unsupplied_pair(model, modes & FRICTION_ROLLING_BIT != 0, on_route, np.zeros_like(on_route))
+    torsional = _has_unsupplied_pair(model, modes & FRICTION_TORSIONAL_BIT != 0, on_route, torsion_radius > 0.0)
+    return rolling, torsional
 
 
 def refresh_free_rigid_angular_friction(solver) -> None:
@@ -373,3 +390,22 @@ def _check_coefficients(model, modes: np.ndarray, scale: float) -> None:
             scaled = values.astype(np.float32) * np.float32(scale)
         if not np.all(np.isfinite(scaled)):
             raise ValueError(f"{name} * contact_friction_scale must be finite in float32 when a mode enables it")
+
+
+def _has_unsupplied_pair(model, requested: np.ndarray, on_route: np.ndarray, radius: np.ndarray) -> bool:
+    """Whether a candidate pair has a requesting shape, is off the free-body route and has no radius on either shape."""
+    if not np.any(requested):
+        return False
+    # Category bits per shape: requested, on route, has a torsion radius.
+    categories = (requested * 1 + on_route * 2 + radius * 4).astype(np.int32)
+    a, b = np.divmod(np.arange(64), 8)
+    # Patch torsion skips free-body pairs, and the rows supply every free-body pair, so a radius supplies the others.
+    unsupplied = (((a | b) & 1) != 0) & (((a & b) & 2) == 0) & (((a | b) & 4) == 0)
+    weights = unsupplied.astype(np.int64).reshape(8, 8)
+    authored, pairs = _shape_contact_pair_override(model)
+    if not authored:
+        return bool(_shape_contact_pair_topology(model).count_pairs(categories=categories, weights=weights).any())
+    if pairs is None:
+        return False
+    pairs = pairs.numpy().reshape((-1, 2))
+    return bool(np.any(weights[categories[pairs[:, 0]], categories[pairs[:, 1]]]))
