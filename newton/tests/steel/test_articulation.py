@@ -5143,11 +5143,12 @@ def _build_landing_four_bar(device, worlds=2):
     return model
 
 
-def _four_bar_drop(device, overrides, iterations, steps=240):
-    """Drop the floating four-bar; return the solver, the body origins [m] per step and the last step's impulses.
+def _four_bar_drop(device, overrides, iterations, steps=240, rest=40):
+    """Drop the floating four-bar; return the solver, the body origins [m] per step and the resting impulses.
 
-    The impulses are per world: ``"contact"`` the normal rows', ``"closure"`` the loop-closure rows'; ``"parent_f"``
-    is the last step's ``body_parent_f`` [N, N m].
+    Per world: ``"contact"`` the last step's normal rows; ``"closure"`` the loop-closure rows and ``"parent_f"`` the
+    ``body_parent_f`` [N, N m], each the median over the last ``rest`` steps. The loop is planar, so its out-of-plane
+    closure row is nearly redundant with the hinges and a single step can carry an indeterminate self-stress.
     """
     model = _build_landing_four_bar(device)
     with kernel_overrides(overrides):
@@ -5164,19 +5165,26 @@ def _four_bar_drop(device, overrides, iterations, steps=240):
     pipe = newton.CollisionPipeline(model)
     contacts = pipe.contacts()
     observables = solver.observables({SolverSteel.ObservableKind.BODY_PARENT_F}, contacts=contacts)
-    trajectory = []
-    for _ in range(steps):
+    trajectory, closure, parent_f = [], [], []
+    for step in range(steps):
         state_0.clear_forces()
         pipe.collide(state_0, contacts)
         solver.step(state_0, state_1, control, contacts, 1.0 / 120.0, observables=observables)
         state_0, state_1 = state_1, state_0
         trajectory.append(state_0.body_q.numpy()[:, :3].copy())
-    rows, types, impulses = solver._constraint_count.numpy(), solver._row_type.numpy(), solver._impulses.numpy()
+        if step >= steps - rest:
+            rows, types, impulses = solver._constraint_count.numpy(), solver._row_type.numpy(), solver._impulses.numpy()
+            closure.append(
+                [impulses[w, : rows[w]][types[w, : rows[w]] == PGS_CONSTRAINT_TYPE_CONNECT] for w in range(len(rows))]
+            )
+            parent_f.append(observables.body_parent_f.numpy())
     last = {
-        kind: [impulses[w, : rows[w]][types[w, : rows[w]] == row_type] for w in range(len(rows))]
-        for kind, row_type in (("contact", PGS_CONSTRAINT_TYPE_CONTACT), ("closure", PGS_CONSTRAINT_TYPE_CONNECT))
+        "contact": [
+            impulses[w, : rows[w]][types[w, : rows[w]] == PGS_CONSTRAINT_TYPE_CONTACT] for w in range(len(rows))
+        ],
+        "closure": list(np.median(np.asarray(closure), axis=0)),
+        "parent_f": np.median(np.asarray(parent_f), axis=0),
     }
-    last["parent_f"] = observables.body_parent_f.numpy()
     return solver, np.asarray(trajectory), last
 
 
@@ -5188,7 +5196,8 @@ def test_sparse_direct_contact_elim_matches_the_serial_sweep(test, device):
     2 mm (the serial sweep at 64 iterations is 0.5 mm off) and at rest to 0.1 mm. The four feet share the weight
     indeterminately, so only their total impulse is compared (to 2%), and every foot must carry load: every contact
     row of every world is solved, including the first one past the closure rows. At rest the closure rows' impulses
-    (1%) and ``body_parent_f`` (5%) match too: they carry the closure's reaction to the contact impulses.
+    (1%) and ``body_parent_f`` (5%), medians over the resting steps, match too: they carry the closure's reaction to
+    the contact impulses.
     """
     _, serial, serial_last = _four_bar_drop(device, {}, iterations=256)
     solver, elim, elim_last = _four_bar_drop(device, _SPARSE_ELIM, iterations=2)
