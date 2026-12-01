@@ -842,12 +842,12 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         torsional = int(newton.ShapeFrictionMode.SLIDING_TORSIONAL)
         inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
         pose = wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity())
-        # A hinged sphere alone leaves no free body for the rows; a phased row schedule does not support them.
+        # A hinged sphere alone leaves no free body for the rows; contact compliance does not support them.
         for hinged, radii, options, expected in (
             (True, (0.01, 0.0), {}, False),
             (True, (0.0, 0.0), {}, True),
-            (False, (0.01, 0.0), {"row_schedule": "phased"}, True),
-            (False, (0.01, 0.01), {"row_schedule": "phased"}, True),
+            (False, (0.01, 0.0), {"contact_compliance": True}, True),
+            (False, (0.01, 0.01), {"contact_compliance": True}, True),
         ):
             builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
             SolverSteel.register_custom_attributes(builder)
