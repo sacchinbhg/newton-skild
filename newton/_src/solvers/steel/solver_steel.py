@@ -52,6 +52,7 @@ from .contact_angular_friction import (
     configure_free_rigid_angular_friction,
     free_rigid_angular_friction_gs_sources,
     free_rigid_angular_rows_supported,
+    free_rigid_friction_modes,
     launch_free_rigid_angular_friction_rows,
     launch_propagation_free_rigid_angular_friction_rows,
     refresh_free_rigid_angular_friction,
@@ -2945,12 +2946,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 Construction-only.
             free_rigid_torsional_friction: Experimental torsional coefficient [m] for every free-body
                 contact, replacing the shapes' friction-mode gate and
-                :attr:`~newton.Model.shape_material_mu_torsional` for that coefficient only; ``None`` keeps the
-                shape data. Meant for sweeps that cannot edit shape data. Construction-only.
+                :attr:`~newton.Model.shape_material_mu_torsional` for that coefficient only, times
+                ``contact_friction_scale``; ``None`` keeps the shape data. Meant for sweeps that cannot edit shape
+                data. Construction-only.
             free_rigid_rolling_friction: Experimental rolling coefficient [m] for every free-body contact,
                 replacing the shapes' friction-mode gate and
-                :attr:`~newton.Model.shape_material_mu_rolling` for that coefficient only; ``None`` keeps the
-                shape data. Construction-only.
+                :attr:`~newton.Model.shape_material_mu_rolling` for that coefficient only, times
+                ``contact_friction_scale``; ``None`` keeps the shape data. Construction-only.
             deterministic: Run-to-run determinism of the solve. Pass a :class:`warp.DeterministicMode`, or
                 ``None`` (default) to inherit ``wp.config.deterministic``, which defaults to
                 ``NOT_GUARANTEED``. With ``RUN_TO_RUN`` the solver reserves its constraint rows in a fixed
@@ -11631,7 +11633,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._free_rigid_mu_torsional,
                         self._free_rigid_mu_rolling,
                         self._free_rigid_route_body,
-                        self._free_rigid_friction_mode,
+                        free_rigid_friction_modes(self),
                     )
                     if self._free_rigid_angular_rows
                     else None,
@@ -11671,7 +11673,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._friction_gap,
                     self._friction_patches.view,
                     int(self._free_rigid_angular_rows),
-                    self._free_rigid_friction_mode,
+                    free_rigid_friction_modes(self),
                     self._free_rigid_mu_torsional,
                     self._free_rigid_mu_rolling,
                     int(self._ordered_rows),

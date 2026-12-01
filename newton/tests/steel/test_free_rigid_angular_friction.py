@@ -1013,6 +1013,80 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                 np.testing.assert_array_equal(slots[on_sphere], 3)
 
 
+@unittest.skipUnless(wp.is_cuda_available(), "Steel matrix-free requires CUDA")
+class TestFreeRigidAngularFrictionOverrides(unittest.TestCase):
+    def test_override_matches_the_mode_and_material(self):
+        """Give the rolling override and a rolling mode with the same coefficient the same trajectory, at any scale."""
+        for scale in (1.0, 0.5, 3.0):
+            with self.subTest(scale=scale):
+                override = _simulate(
+                    "sphere",
+                    0.5,
+                    rolling_material=0.0,
+                    free_rigid_rolling_friction=0.002,
+                    contact_friction_scale=scale,
+                    **_ROLLING,
+                )
+                shapes = _simulate(
+                    "sphere",
+                    0.5,
+                    friction_mode=_ROLLING_ONLY,
+                    rolling_material=0.002,
+                    contact_friction_scale=scale,
+                    **_ROLLING,
+                )
+                np.testing.assert_array_equal(override[0], shapes[0])
+                np.testing.assert_array_equal(override[1], shapes[1])
+
+    def test_override_stops_a_rolling_sphere_on_sliding_shapes(self):
+        """Stop a rolling sphere at the Coulomb distance from the solver-wide rolling coefficient alone."""
+        _, twist, travel = _simulate("sphere", 0.8, free_rigid_rolling_friction=0.002, **_ROLLING)
+        self.assertLess(np.linalg.norm(twist[3:6]), 1.0e-3)
+        expected = _coulomb_stopping_distance(0.3, 0.002)
+        self.assertAlmostEqual(travel, expected, delta=0.05 * expected)
+
+    def test_one_override_keeps_the_other_component_on_the_modes(self):
+        """Override only rolling: a sliding shape gets no spin row, a torsional shape keeps its material spin row."""
+        for mode, slots in ((_SLIDING, 5), (_TORSIONAL, 6)):
+            seen = {}
+
+            def observe(solver, contacts, observables, seen=seen):
+                seen["slots"] = int(solver._contact_slots_needed.numpy()[0])
+                seen["modes"] = solver._free_rigid_override_modes.numpy()
+                seen["rolling"] = solver._free_rigid_mu_rolling.numpy()[: solver.model.shape_count]
+                seen["model_modes"] = solver.model.shape_material_friction_mode.numpy()
+
+            with self.subTest(mode=mode.name):
+                _simulate(
+                    "sphere",
+                    0.0,
+                    steps=1,
+                    friction_mode=mode,
+                    torsional_material=5.0e-4,
+                    free_rigid_rolling_friction=0.001,
+                    observe=observe,
+                )
+                self.assertEqual(seen["slots"], slots)
+                np.testing.assert_array_equal(seen["modes"], int(mode) | int(_ROLLING_ONLY))
+                np.testing.assert_array_equal(seen["model_modes"], int(mode))
+                np.testing.assert_array_equal(seen["rolling"], np.float32(0.001))
+
+    def test_invalid_overrides_raise(self):
+        """Reject a negative or non-finite override, one that overflows float32 once scaled, and unsupported options."""
+        model, _ = _scene("sphere")
+        for name in ("free_rigid_torsional_friction", "free_rigid_rolling_friction"):
+            for value in (-1.0e-3, float("nan"), float("inf")):
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
+                    SolverSteel(model, **{name: value})
+            with self.subTest(name=name, scaled=True), self.assertRaisesRegex(ValueError, f"{name} \\* contact"):
+                SolverSteel(model, contact_friction_scale=1.0e10, **{name: 1.0e30})
+        with self.assertRaisesRegex(NotImplementedError, "require CUDA"):
+            SolverSteel(model, free_rigid_rolling_friction=1.0e-3, friction_mode="bisection", friction_anchor_beta=0.0)
+        solver = SolverSteel(model, free_rigid_rolling_friction=1.0e-3)
+        self.assertEqual(solver.free_rigid_rolling_friction, 1.0e-3)
+        self.assertIsNone(solver.free_rigid_torsional_friction)
+
+
 _PROPAGATION = {"articulated_contact_response": "propagation"}
 _RESPONSES = {"immediate": {}, "propagation": _PROPAGATION}
 # Matrix-free (1) on the immediate response; the propagation responses route free-free contacts to propagation (2).

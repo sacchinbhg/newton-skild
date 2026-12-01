@@ -40,7 +40,7 @@ def configure_free_rigid_angular_friction(solver, model) -> None:
     overridden = torsional is not None or rolling is not None
     solver._free_rigid_angular_rows = False
     solver._free_rigid_route_body = None
-    solver._free_rigid_friction_mode = model.shape_material_friction_mode
+    solver._free_rigid_override_modes = None
     modes = model.shape_material_friction_mode
     if not model.shape_count or not solver._has_free_rigid_bodies:
         return
@@ -59,10 +59,21 @@ def configure_free_rigid_angular_friction(solver, model) -> None:
             )
         return
     _check_coefficients(model, values, solver._contact_friction_scale)
+    # Scaled in float32, as the kernels scale the shapes' coefficients; -1 keeps the shape data.
+    scale = np.float32(solver._contact_friction_scale)
+    solver._free_rigid_override_values = [-1.0, -1.0]
+    for index, (name, value) in enumerate(
+        (("free_rigid_torsional_friction", torsional), ("free_rigid_rolling_friction", rolling))
+    ):
+        if value is not None:
+            scaled = np.float32(value) * scale
+            if not np.isfinite(scaled):
+                raise ValueError(f"{name} * contact_friction_scale must be finite in float32")
+            solver._free_rigid_override_values[index] = float(scaled)
     solver._free_rigid_angular_rows = True
     solver._free_rigid_route_body = wp.array(route_body, dtype=wp.int32, device=model.device)
     if overridden:
-        solver._free_rigid_friction_mode = wp.zeros(model.shape_count, dtype=wp.int32, device=model.device)
+        solver._free_rigid_override_modes = wp.zeros(model.shape_count, dtype=wp.int32, device=model.device)
 
 
 def validate_free_rigid_angular_overrides(solver, torsional: float | None, rolling: float | None) -> None:
@@ -72,6 +83,13 @@ def validate_free_rigid_angular_overrides(solver, torsional: float | None, rolli
             raise ValueError(f"{name} must be finite and non-negative [m], or None")
     solver._free_rigid_torsional_friction = None if torsional is None else float(torsional)
     solver._free_rigid_rolling_friction = None if rolling is None else float(rolling)
+
+
+def free_rigid_friction_modes(solver) -> wp.array | None:
+    """Return the per-shape friction modes the free-body angular rows read: the overrides' copy, else the model's."""
+    if solver._free_rigid_override_modes is not None:
+        return solver._free_rigid_override_modes
+    return solver.model.shape_material_friction_mode
 
 
 def free_rigid_angular_rows_supported(solver) -> bool:
@@ -100,19 +118,20 @@ def refresh_free_rigid_angular_friction(solver) -> None:
         outputs=[solver._free_rigid_mu_torsional, solver._free_rigid_mu_rolling],
         device=model.device,
     )
-    if solver._free_rigid_torsional_friction is None and solver._free_rigid_rolling_friction is None:
+    if solver._free_rigid_override_modes is None:
         return
     modes = model.shape_material_friction_mode
+    torsional, rolling = solver._free_rigid_override_values
     wp.launch(
         override_free_rigid_angular_coefficients,
         dim=model.shape_count,
         inputs=[
-            modes if modes is not None else solver._free_rigid_friction_mode,
+            modes if modes is not None else solver._free_rigid_override_modes,
             int(modes is not None),
-            -1.0 if solver._free_rigid_torsional_friction is None else solver._free_rigid_torsional_friction,
-            -1.0 if solver._free_rigid_rolling_friction is None else solver._free_rigid_rolling_friction,
+            torsional,
+            rolling,
         ],
-        outputs=[solver._free_rigid_mu_torsional, solver._free_rigid_mu_rolling, solver._free_rigid_friction_mode],
+        outputs=[solver._free_rigid_mu_torsional, solver._free_rigid_mu_rolling, solver._free_rigid_override_modes],
         device=model.device,
     )
 
@@ -147,7 +166,7 @@ def launch_free_rigid_angular_friction_rows(solver, state_aug, contacts, threads
             state_aug._body_v_s,
             solver._prescribed_articulation,
             int(solver._has_prescribed_response),
-            solver._free_rigid_friction_mode,
+            free_rigid_friction_modes(solver),
             solver._free_rigid_mu_torsional,
             solver._free_rigid_mu_rolling,
         ],
@@ -189,7 +208,7 @@ def launch_propagation_free_rigid_angular_friction_rows(solver, state_aug, conta
             solver.model.shape_body,
             state_aug._body_v_s,
             solver._prescribed_articulation,
-            solver._free_rigid_friction_mode,
+            free_rigid_friction_modes(solver),
             solver._free_rigid_mu_torsional,
             solver._free_rigid_mu_rolling,
         ],
