@@ -557,6 +557,8 @@ def test_steel_torsion_covers_variants(test, device):
         body = env.add_body(label="object")
         variants = [variant("mesh", mesh_radius, friction_mode), variant("cube", cube_radius, friction_mode)]
         env.add_body_variants(body, variants, initial=initial)
+        # The torsion warning checks contact pairs, so the variants need a partner.
+        env.add_ground_plane()
         return env.finalize(device=device)
 
     options = {"contact_warmstart": False, "contact_torsion_device": True}
