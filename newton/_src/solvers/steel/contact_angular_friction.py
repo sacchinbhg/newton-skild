@@ -107,16 +107,20 @@ def free_rigid_angular_rows_supported(solver) -> bool:
 def unsupplied_angular_friction(solver, torsion_radius: np.ndarray) -> tuple[bool, bool]:
     """Return whether a candidate contact pair requests rolling, or torsional, friction that no row supplies.
 
-    A pair whose bodies both take the free-body route gets the rows its modes enable; off that route torsional
-    friction comes from a positive ``torsion_radius`` [m] on either shape. Needs the free-body angular rows.
+    A pair whose bodies both take the free-body route gets the rows its modes enable, and nothing without the
+    free-body angular rows; off that route torsional friction comes from a positive ``torsion_radius`` [m] on either
+    shape.
     """
     model = solver.model
     modes = model.shape_material_friction_mode.numpy()
     shape_body = model.shape_body.numpy()
-    route = solver._free_rigid_route_body.numpy()
+    route = np.zeros(max(model.body_count, 1), dtype=np.int32)
+    if solver._has_free_rigid_bodies:
+        route = _free_rigid_route_body_mask(solver, model)
     on_route = (shape_body < 0) | (route[np.maximum(shape_body, 0)] != 0)
-    rolling = _has_unsupplied_pair(model, modes & FRICTION_ROLLING_BIT != 0, on_route, np.zeros_like(on_route))
-    torsional = _has_unsupplied_pair(model, modes & FRICTION_TORSIONAL_BIT != 0, on_route, torsion_radius > 0.0)
+    rows = solver._free_rigid_angular_rows
+    rolling = _has_unsupplied_pair(model, modes & FRICTION_ROLLING_BIT != 0, on_route, np.zeros_like(on_route), rows)
+    torsional = _has_unsupplied_pair(model, modes & FRICTION_TORSIONAL_BIT != 0, on_route, torsion_radius > 0.0, rows)
     return rolling, torsional
 
 
@@ -392,15 +396,18 @@ def _check_coefficients(model, modes: np.ndarray, scale: float) -> None:
             raise ValueError(f"{name} * contact_friction_scale must be finite in float32 when a mode enables it")
 
 
-def _has_unsupplied_pair(model, requested: np.ndarray, on_route: np.ndarray, radius: np.ndarray) -> bool:
-    """Whether a candidate pair has a requesting shape, is off the free-body route and has no radius on either shape."""
+def _has_unsupplied_pair(
+    model, requested: np.ndarray, on_route: np.ndarray, radius: np.ndarray, rows_enabled: bool
+) -> bool:
+    """Whether a candidate pair has a request that neither the free-body rows nor a torsion radius supply."""
     if not np.any(requested):
         return False
     # Category bits per shape: requested, on route, has a torsion radius.
     categories = (requested * 1 + on_route * 2 + radius * 4).astype(np.int32)
     a, b = np.divmod(np.arange(64), 8)
-    # Patch torsion skips free-body pairs, and the rows supply every free-body pair, so a radius supplies the others.
-    unsupplied = (((a | b) & 1) != 0) & (((a & b) & 2) == 0) & (((a | b) & 4) == 0)
+    # Patch torsion skips free-body pairs, which only the rows supply, so a radius supplies the others.
+    routed = ((a & b) & 2) != 0
+    unsupplied = (((a | b) & 1) != 0) & np.where(routed, not rows_enabled, ((a | b) & 4) == 0)
     weights = unsupplied.astype(np.int64).reshape(8, 8)
     authored, pairs = _shape_contact_pair_override(model)
     if not authored:
