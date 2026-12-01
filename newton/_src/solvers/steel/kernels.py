@@ -6265,7 +6265,8 @@ def combine_coefficient_pair(value_a: float, has_a: bool, value_b: float, has_b:
         if combine == MATERIAL_COMBINE_MIN:
             return wp.min(value_a, value_b)
         if combine == MATERIAL_COMBINE_MULTIPLY:
-            return value_a * value_b
+            # Saturate a product of two finite coefficients at the float32 range, as the mean stays in it.
+            return wp.clamp(value_a * value_b, -_FLOAT32_MAX, _FLOAT32_MAX)
         if combine == MATERIAL_COMBINE_MAX:
             return wp.max(value_a, value_b)
         # Halving each before the sum keeps the mean of two finite coefficients finite.

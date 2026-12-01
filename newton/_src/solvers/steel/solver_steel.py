@@ -2940,17 +2940,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``"average"``, ``"min"``, ``"multiply"`` or ``"max"``, as PhysX's material combine modes. It applies
                 to sliding friction (:attr:`~newton.Model.shape_material_mu`); the free-body angular rows keep the
                 larger coefficient of the pair under every mode. A contact with one shape keeps that shape's
-                coefficient. Construction-only.
+                coefficient. ``"multiply"`` saturates at the float32 range. Construction-only.
             restitution_combine: How a contact combines its two shapes' restitution coefficients, with the
                 same modes as ``friction_combine``, after each coefficient is clamped to ``[0, 1]``.
                 Construction-only.
             free_rigid_torsional_friction: Experimental torsional coefficient [m] for every free-body
-                contact, replacing the shapes' friction-mode gate and
+                contact shape whose friction mode is not ``NONE``, replacing the shapes' friction-mode gate and
                 :attr:`~newton.Model.shape_material_mu_torsional` for that coefficient only, times
-                ``contact_friction_scale``; ``None`` keeps the shape data. Meant for sweeps that cannot edit shape
-                data. Construction-only.
-            free_rigid_rolling_friction: Experimental rolling coefficient [m] for every free-body contact,
-                replacing the shapes' friction-mode gate and
+                ``contact_friction_scale``; ``None`` keeps the shape data. A ``NONE`` shape keeps no friction, but
+                its coefficient is replaced as well. Meant for sweeps that cannot edit shape data. Construction-only.
+            free_rigid_rolling_friction: Experimental rolling coefficient [m] for every free-body contact
+                shape whose friction mode is not ``NONE``, replacing the shapes' friction-mode gate and
                 :attr:`~newton.Model.shape_material_mu_rolling` for that coefficient only, times
                 ``contact_friction_scale``; ``None`` keeps the shape data. Construction-only.
             deterministic: Run-to-run determinism of the solve. Pass a :class:`warp.DeterministicMode`, or

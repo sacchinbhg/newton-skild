@@ -5,6 +5,7 @@
 
 import math
 import unittest
+import warnings
 from typing import NamedTuple
 from unittest import mock
 
@@ -652,6 +653,104 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         zero, _, _ = _simulate("sphere", 0.3, **_rows(), **_ROLLING)
         np.testing.assert_array_equal(default, sliding)
         np.testing.assert_array_equal(default, zero)
+
+    def test_frictionless_shapes_get_no_angular_rows(self):
+        """Keep a contact of two NONE shapes frictionless under both overrides.
+
+        A contact takes the union of its shapes' modes, so a NONE shape beside a rolling one still gets the rows.
+        """
+        none, mode = newton.ShapeFrictionMode.NONE, _ROLLING_MODE
+        overrides = {"free_rigid_rolling_friction": 0.004, "free_rigid_torsional_friction": 0.002}
+        spin = {"angular": (0.0, 0.0, 6.0), "steps": 60}
+        for label, probe in (("spin", spin), ("rolling", {**_ROLLING, "steps": 80})):
+            reference = _trajectory("sphere", 0.0, friction_mode=(none, none), **probe)
+            with self.subTest(probe=label):
+                trajectory = _trajectory("sphere", 0.0, friction_mode=(none, none), **probe, **overrides)
+                np.testing.assert_array_equal(trajectory[0], reference[0])
+                np.testing.assert_array_equal(trajectory[1], reference[1])
+        _, twist, _ = _simulate("sphere", 0.0, friction_mode=(none, none), **spin, **overrides)
+        self.assertGreater(twist[5], 5.9)
+        _, twist, _ = _simulate("sphere", 0.0, friction_mode=(none, _TORSIONAL), torsional_material=0.002, **spin)
+        self.assertLess(abs(twist[5]), 1.0e-3)
+        for modes, options, expected in (
+            ((none, none), overrides, (1, 3)),
+            ((none, mode), {"rolling_material": 0.004, "torsional_material": 0.002}, (6,)),
+            ((mode, none), {"rolling_material": 0.004, "torsional_material": 0.002}, (6,)),
+            ((none, _SLIDING), overrides, (6,)),
+        ):
+            seen = {}
+
+            def observe(solver, contacts, observables, seen=seen):
+                seen["slots"] = int(solver._contact_slots_needed.numpy()[0])
+
+            with self.subTest(modes=modes, options=options):
+                _simulate("sphere", 0.0, steps=1, friction_mode=modes, observe=observe, **options)
+                self.assertIn(seen["slots"], expected)
+
+    def test_notified_friction_mode_edit_matches_a_fresh_solver(self):
+        """Under the overrides, gain the rows when NONE shapes turn SLIDING_ROLLING and lose them on the reverse edit.
+
+        Without an override the friction modes decide at construction whether the solver builds the rows.
+        """
+        none, rolling = newton.ShapeFrictionMode.NONE, newton.ShapeFrictionMode.SLIDING_ROLLING
+        overrides = {"free_rigid_rolling_friction": 0.004, "free_rigid_torsional_friction": 0.002}
+        for start, end in ((none, rolling), (rolling, none)):
+
+            def edit(solver, end=end):
+                modes = np.full(solver.model.shape_count, int(end), dtype=np.int32)
+                solver.model.shape_material_friction_mode.assign(modes)
+                solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+
+            options = {"steps": 80, **_ROLLING, **overrides}
+            with self.subTest(start=start, end=end):
+                edited = _trajectory("sphere", 0.0, friction_mode=start, on_solver=edit, **options)
+                fresh = _trajectory("sphere", 0.0, friction_mode=end, **options)
+                np.testing.assert_array_equal(edited[0], fresh[0])
+                np.testing.assert_array_equal(edited[1], fresh[1])
+        # A solver built without the rows keeps sliding friction after the same edit.
+        model, _ = _scene("sphere")
+        model.shape_material_friction_mode.fill_(int(none))
+        solver = SolverSteel(model)
+        model.shape_material_friction_mode.fill_(int(rolling))
+        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        self.assertFalse(solver._free_rigid_angular_rows)
+
+    def test_friction_mode_warning_counts_the_angular_rows(self):
+        """Construct without a NewtonWarning when the rows supply the modes' rolling and torsional friction."""
+        mode = newton.ShapeFrictionMode
+        for friction_mode, options in (
+            (mode.SLIDING_ROLLING, {}),
+            (mode.SLIDING_TORSIONAL, {}),
+            (mode.SLIDING_TORSIONAL_ROLLING, {}),
+            (mode.SLIDING_ROLLING, {"free_rigid_rolling_friction": 0.004}),
+            (mode.SLIDING_TORSIONAL, {"free_rigid_rolling_friction": 0.004}),
+            (mode.SLIDING_ROLLING, {"articulated_contact_response": "propagation"}),
+            (mode.SLIDING_ROLLING, {"solve_mode": "colored", "articulated_contact_response": "propagation"}),
+        ):
+            with self.subTest(friction_mode=friction_mode, options=options), warnings.catch_warnings():
+                warnings.simplefilter("error", newton.NewtonWarning)
+                _, twist, _ = _simulate(
+                    "sphere",
+                    0.0,
+                    steps=80,
+                    friction_mode=friction_mode,
+                    rolling_material=0.004,
+                    torsional_material=0.0,
+                    **_ROLLING,
+                    **options,
+                )
+                if (friction_mode & mode.SLIDING_ROLLING) == mode.SLIDING_ROLLING:
+                    self.assertLess(np.linalg.norm(twist[3:6]), 6.0)
+        for friction_mode, message in (
+            (mode.SLIDING_ROLLING, "does not support rolling friction"),
+            (mode.SLIDING_TORSIONAL, "applies torsional friction"),
+        ):
+            model, _ = _scene("sphere")
+            model.shape_material_friction_mode.fill_(int(friction_mode))
+            # Point friction: bisection with persistent patches would warn about the patches as well.
+            with self.subTest(friction_mode=friction_mode, unsupported=True):
+                with self.assertWarnsRegex(newton.NewtonWarning, message):
+                    SolverSteel(model, friction_mode="bisection", friction_anchor_beta=0.0)
 
     def test_inactive_friction_zeroes_both_rows_of_each_pair(self):
         """Hold both rows of a sliding and a rolling pair at zero until friction activates, then solve both."""
