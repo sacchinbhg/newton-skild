@@ -1092,6 +1092,20 @@ class TestFreeRigidAngularFrictionOverrides(unittest.TestCase):
         self.assertLessEqual(seen["slots"], 3)
         self.assertGreater(twist[5], 5.8)
 
+    def test_override_sets_the_coefficient_of_a_pair_with_one_frictionless_shape(self):
+        """Stop a NONE sphere on a sliding table at the override's Coulomb distance, whatever the sphere's material."""
+        _, twist, travel = _simulate(
+            "sphere",
+            0.8,
+            friction_mode=(_SLIDING, newton.ShapeFrictionMode.NONE),
+            rolling_material=0.05,
+            free_rigid_rolling_friction=0.002,
+            **_ROLLING,
+        )
+        self.assertLess(np.linalg.norm(twist[3:6]), 1.0e-3)
+        expected = _coulomb_stopping_distance(0.3, 0.002)
+        self.assertAlmostEqual(travel, expected, delta=0.05 * expected)
+
     def test_invalid_overrides_raise(self):
         """Reject a negative or non-finite override, one that overflows float32 once scaled, and unsupported options."""
         model, _ = _scene("sphere")

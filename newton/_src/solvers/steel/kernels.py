@@ -8089,23 +8089,23 @@ def override_free_rigid_angular_coefficients(
     free_rigid_mu_rolling: wp.array[float],
     free_rigid_friction_mode: wp.array[wp.int32],
 ):
-    """Replace each shape's coefficient [m] and enable its mode bit for every non-negative solver-wide override.
+    """Replace each shape's coefficient [m] by every non-negative solver-wide override and enable its mode bit.
 
-    A frictionless (``NONE``) shape stays frictionless.
+    A frictionless (``NONE``) shape keeps mode ``NONE``, so a contact of two such shapes stays frictionless.
     """
     shape = wp.tid()
     mode = int(ShapeFrictionMode.SLIDING)
     if has_friction_mode != 0:
         mode = shape_material_friction_mode[shape]
-    free_rigid_friction_mode[shape] = mode
-    if mode == int(ShapeFrictionMode.NONE):
-        return
+    frictionless = mode == int(ShapeFrictionMode.NONE)
     if torsional_override >= 0.0:
         free_rigid_mu_torsional[shape] = torsional_override
-        mode = mode | FRICTION_TORSIONAL_BIT
+        if not frictionless:
+            mode = mode | FRICTION_TORSIONAL_BIT
     if rolling_override >= 0.0:
         free_rigid_mu_rolling[shape] = rolling_override
-        mode = mode | FRICTION_ROLLING_BIT
+        if not frictionless:
+            mode = mode | FRICTION_ROLLING_BIT
     free_rigid_friction_mode[shape] = mode
 
 
