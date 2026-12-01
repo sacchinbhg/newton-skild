@@ -2923,7 +2923,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``"average"``, ``"min"``, ``"multiply"`` or ``"max"``, as PhysX's material combine modes. It applies
                 to sliding friction (:attr:`~newton.Model.shape_material_mu`); the free-body angular rows keep the
                 larger coefficient of the pair under every mode. A contact with one shape keeps that shape's
-                coefficient. Construction-only.
+                coefficient. ``"multiply"`` saturates at the float32 range. Construction-only.
             restitution_combine: How a contact combines its two shapes' restitution coefficients, with the
                 same modes as ``friction_combine``, after each coefficient is clamped to ``[0, 1]``.
                 Construction-only.
