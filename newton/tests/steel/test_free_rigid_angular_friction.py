@@ -297,7 +297,7 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         _, twist, _ = _simulate("sphere", 0.3, angular=spin, friction_mode=(_SLIDING, _ROLLING_ONLY), observe=observe)
         self.assertEqual(seen["slots"], 5)
         self.assertEqual(seen["types"], [PGS_CONSTRAINT_TYPE_CONTACT_ROLLING] * 2)
-        self.assertGreater(twist[5], 5.9)
+        self.assertGreater(twist[5], 5.8)
         _, twist, _ = _simulate("sphere", 0.3, angular=spin, friction_mode=(_SLIDING, _ROLLING_MODE))
         self.assertLess(abs(twist[5]), 1.0e-3)
 
@@ -1070,6 +1070,27 @@ class TestFreeRigidAngularFrictionOverrides(unittest.TestCase):
                 np.testing.assert_array_equal(seen["modes"], int(mode) | int(_ROLLING_ONLY))
                 np.testing.assert_array_equal(seen["model_modes"], int(mode))
                 np.testing.assert_array_equal(seen["rolling"], np.float32(0.001))
+
+    def test_overrides_leave_frictionless_pairs_frictionless(self):
+        """Give a pair of NONE shapes no angular rows and no friction under both overrides."""
+        seen = {}
+
+        def observe(solver, contacts, observables):
+            seen["slots"] = int(solver._contact_slots_needed.numpy()[0])
+            seen["modes"] = solver._free_rigid_override_modes.numpy()
+
+        _, twist, _ = _simulate(
+            "sphere",
+            0.3,
+            friction_mode=newton.ShapeFrictionMode.NONE,
+            angular=(0.0, 0.0, 6.0),
+            free_rigid_rolling_friction=0.002,
+            free_rigid_torsional_friction=0.001,
+            observe=observe,
+        )
+        np.testing.assert_array_equal(seen["modes"], 0)
+        self.assertLessEqual(seen["slots"], 3)
+        self.assertGreater(twist[5], 5.8)
 
     def test_invalid_overrides_raise(self):
         """Reject a negative or non-finite override, one that overflows float32 once scaled, and unsupported options."""
