@@ -5188,7 +5188,7 @@ def test_sparse_direct_contact_elim_matches_the_serial_sweep(test, device):
     2 mm (the serial sweep at 64 iterations is 0.5 mm off) and at rest to 0.1 mm. The four feet share the weight
     indeterminately, so only their total impulse is compared (to 2%), and every foot must carry load: every contact
     row of every world is solved, including the first one past the closure rows. At rest the closure rows' impulses
-    (1%) and ``body_parent_f`` (5%) match too: they carry the closure's reaction to the contact impulses.
+    and ``body_parent_f`` (5%) match too: they carry the closure's reaction to the contact impulses.
     """
     _, serial, serial_last = _four_bar_drop(device, {}, iterations=256)
     solver, elim, elim_last = _four_bar_drop(device, _SPARSE_ELIM, iterations=2)
@@ -5203,8 +5203,12 @@ def test_sparse_direct_contact_elim_matches_the_serial_sweep(test, device):
         test.assertAlmostEqual(a.sum(), b.sum(), delta=2.0e-2 * b.sum(), msg=f"world {w}")
     # At rest the feet load the closure: the contact impulses' share on the closure rows must reach their impulses
     # and the parent wrenches (without it the closure impulses are ~1e-4 of the serial ones).
+    # The feet's friction squeezes the loop horizontally by an indeterminate amount, as they share the weight
+    # indeterminately, so the vertical reaction is compared to 1% and the horizontal one to 5%.
     for w, (a, b) in enumerate(zip(elim_last["closure"], serial_last["closure"], strict=True)):
-        test.assertLess(np.linalg.norm(a - b), 1.0e-2 * np.linalg.norm(b), msg=f"world {w}: {a} vs {b}")
+        diff, scale = (a - b).reshape(-1, 3), np.linalg.norm(b)
+        test.assertLess(np.linalg.norm(diff[:, 2]), 1.0e-2 * scale, msg=f"world {w}: {a} vs {b}")
+        test.assertLess(np.linalg.norm(diff[:, :2]), 5.0e-2 * scale, msg=f"world {w}: {a} vs {b}")
     f_elim, f_serial = elim_last["parent_f"], serial_last["parent_f"]
     test.assertLess(np.linalg.norm(f_elim - f_serial), 5.0e-2 * np.linalg.norm(f_serial))
 
