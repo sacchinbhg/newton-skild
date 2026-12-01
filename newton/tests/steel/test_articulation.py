@@ -5040,6 +5040,26 @@ def test_sparse_direct_closure_solve_keeps_folded_scissors_unshifted(test, devic
     test.assertLess(np.linalg.norm(d_gpu - d_ref) / np.linalg.norm(d_ref), 2.0e-2)
 
 
+def test_sparse_direct_closure_solve_rejects_mimic_rows(test, device):
+    """A MuJoCo joint equality or a joint-owned mimic on the closure ladder raises instead of being dropped."""
+    for kind in ("equality", "joint_mimic"):
+        with test.subTest(kind=kind):
+            template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+            _add_closure_ladder(template, units=2)
+            # Joint 0 is the first spine hinge, joint 5 the second one.
+            if kind == "equality":
+                newton.solvers.mujoco.add_equality_joint(template, 5, 0, polycoef=(0.1, 0.75))
+            else:
+                template.set_joint_mimic(5, 0, coeffs=(0.1, 0.75))
+            builder = newton.ModelBuilder()
+            builder.replicate(
+                template, 2, xforms=[wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()) for x in (0.0, 1.0)]
+            )
+            model = builder.finalize(device=device)
+            with kernel_overrides(_SPARSE_DIRECT), test.assertRaisesRegex(NotImplementedError, "mimic rows"):
+                SolverSteel(model, iterations=2, update_mass_matrix_interval=1)
+
+
 class TestSteelRevoluteLoop(unittest.TestCase):
     pass
 
@@ -5078,6 +5098,7 @@ for _name in (
     "test_sparse_direct_closure_solve_keeps_moving_scissors_finite",
     "test_sparse_direct_closure_solve_keeps_folded_scissors_unshifted",
     "test_sparse_direct_closure_solve_sizes_shared_memory_from_the_device",
+    "test_sparse_direct_closure_solve_rejects_mimic_rows",
 ):
     add_function_test(TestSteelSparseDirectClosureSolve, _name, globals()[_name], devices=get_cuda_test_devices())
 for _name, _func in (
