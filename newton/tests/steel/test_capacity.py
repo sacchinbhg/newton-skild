@@ -17,6 +17,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.friction_patches import FrictionPatches
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_FRICTION,
@@ -365,7 +366,9 @@ def test_auto_capacity_counts_joint_rows(test, device):
     test.assertEqual(
         SolverSteel(chain(40), enable_joint_limits=True, drive_mode="rows").articulation_constraint_max, 120
     )
-    test.assertEqual(SolverSteel(chain(300), enable_joint_limits=True).articulation_constraint_max, 600)
+    # The Cholesky mass solve rejects a 300-DOF chain on CUDA, whose triangular solve exceeds shared memory.
+    with kernel_overrides({"mass_solve": "articulated_body"}):
+        test.assertEqual(SolverSteel(chain(300), enable_joint_limits=True).articulation_constraint_max, 600)
     # A velocity-limited DOF can take a lower and an upper row.
     test.assertEqual(SolverSteel(chain(40), enable_joint_velocity_limits=True).articulation_constraint_max, 80)
 
