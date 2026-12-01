@@ -17683,6 +17683,7 @@ def _get_pgs_solve_mf_gs_kernel(
     float previous_velocity[{ELEMS_PER_LANE}];
     bool projected_limit = false;
     bool affine_pending = false;
+    bool rebuild_each_sweep = false;
     float* mom_prev_d = &momentum_scratch.data[{offset64("world", "momentum_scratch.shape[1]")}];
     float* mom_prev_m = mom_prev_d + {M_D};
     float* mom_e_d = mom_prev_m + {M_MF};
@@ -17725,6 +17726,7 @@ def _get_pgs_solve_mf_gs_kernel(
         momentum_init += declarations
         # The retained dense matrix and entry impulses determine the whole velocity
         # while no stateless clamp has acted. Round once, including on fast-spinning bodies.
+        # The repair is not momentum, so the velocity history moves with it and keeps only the sweeps' own motion.
         dense_rebuild = f"""
                 for (int d = lane; d < {D}; d += 32) {{
                     const int dof = world_dof_indices.data[dof_map_base + d];
@@ -17735,18 +17737,24 @@ def _get_pgs_solve_mf_gs_kernel(
                         const double e = (double)s_lam_dense[i] - world_impulses.data[off_dense + i];
                         v += Y_world.data[jy_world_base + i * {D} + d] * e;
                     }}
-                    {{track}}s_v[d] = (float)v;
+                    const float rebuilt = (float)v;
+                    {{track}}previous_velocity[d / 32] = rebuilt - (s_v[d] - previous_velocity[d / 32]);
+                    s_v[d] = rebuilt;
                 }}
                 __syncwarp();
                 affine_pending = false;"""
-        exit_rebuild = dense_rebuild.replace("{track}", "rebuild_moved |= s_v[d] != (float)v;\n                    ")
+        exit_rebuild = dense_rebuild.replace("{track}", "rebuild_moved |= s_v[d] != rebuilt;\n                    ")
         dense_rebuild = dense_rebuild.replace("{track}", "")
-        # A stationary sweep ends the solve only if its velocity is also the rebuilt one.
+        # A stationary sweep ends the solve only if its velocity is also the rebuilt one. If the rebuild moved it,
+        # the sweep stalled on its own rounding, so the remaining sweeps rebuild whenever they extrapolate.
         momentum_exit = f"""
             bool rebuild_moved = false;
             if (affine_pending && !__any_sync(MASK, projected_limit)) {{{exit_rebuild}
             }}
-            if (__any_sync(MASK, rebuild_moved)) continue;"""
+            if (__any_sync(MASK, rebuild_moved)) {{
+                rebuild_each_sweep = true;
+                continue;
+            }}"""
         momentum_sweep = f"""
         if ({inner_guard}) {{
             {update}
@@ -17755,7 +17763,7 @@ def _get_pgs_solve_mf_gs_kernel(
             const bool dense_affine = m_mf == 0 && !__any_sync(MASK, projected_limit);
             const bool reapply = beta != 0.0f && __any_sync(MASK, reapply_impulses);
             affine_pending = dense_affine && (affine_pending || beta != 0.0f);
-            if (affine_pending && (reapply || iter == iterations - 1)) {{{dense_rebuild}
+            if (affine_pending && (reapply || rebuild_each_sweep || iter == iterations - 1)) {{{dense_rebuild}
             }} else if (reapply) {{
                 // Advance the mixed velocity from its stored row increments when rounding
                 // erased an increment or exceeded the last projected correction.
