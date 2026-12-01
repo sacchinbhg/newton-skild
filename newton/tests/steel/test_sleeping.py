@@ -1067,7 +1067,7 @@ def test_gravity_exclusion_edit_wakes_sleeping_bodies(test, device):
     _advance_boxes(pipeline, solver, states, control, 120)
     np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
     model.body_disable_gravity.fill_(True)
-    solver.notify_model_changed(model.get_attribute_update_flags("body_disable_gravity"))
+    solver.notify_model_changed(model.get_attribute_notify_flags("body_disable_gravity"))
     _advance_boxes(pipeline, solver, states, control, 1)
     np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 1])
 
