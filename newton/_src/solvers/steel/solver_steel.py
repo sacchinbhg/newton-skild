@@ -32,7 +32,6 @@ from ...sim import (
     StateFlags,
 )
 from ...sim.articulation import eval_fk, eval_jacobian, eval_mass_matrix
-from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
 from ...utils.deprecation import warn_deprecation
 from ..coupled.interface import CouplingInterface
 from ..coupled.model_view import ModelView
@@ -4216,16 +4215,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Warn once, in one message, for the friction components this configuration leaves as sliding friction."""
         if not model.shape_count or model.shape_material_friction_mode is None:
             return
-        rows = self._free_rigid_angular_rows
-        modes = model.shape_material_friction_mode.numpy()
         torsion_radius = self._contact_torsion_shape_radius
         radii = torsion_radius.numpy() if torsion_radius is not None else np.zeros(model.shape_count)
-        if rows:
-            # Each candidate pair is checked against the rows its contacts get, from either shape's mode.
-            rolling, missing = unsupplied_angular_friction(self, radii)
-        else:
-            missing = np.any(((modes & FRICTION_TORSIONAL_BIT) != 0) & (radii <= 0.0))
-            rolling = np.any((modes & FRICTION_ROLLING_BIT) != 0)
+        # Each candidate pair is checked against the rows its contacts get, from either shape's mode.
+        rolling, missing = unsupplied_angular_friction(self, radii)
         limits = []
         if rolling:
             where = "on articulated contacts" if free_rigid_angular_rows_supported(self) else "in this configuration"
