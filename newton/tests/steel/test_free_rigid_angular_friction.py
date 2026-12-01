@@ -201,6 +201,27 @@ def _simulate(
     return pose, twist, float(np.linalg.norm(pose[:2] - start[:2]))
 
 
+def _sphere_on_plane(hinged: bool, friction_modes, condim):
+    """A sphere resting on a static ground plane, free or on a world hinge; modes and condim are (plane, sphere)."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    SolverSteel.register_custom_attributes(builder)
+    builder.add_ground_plane()
+    pose = wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity())
+    inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+    if hinged:
+        sphere = builder.add_link(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+        joint = builder.add_joint_revolute(-1, sphere, axis=wp.vec3(1.0, 0.0, 0.0), parent_xform=pose)
+        builder.add_articulation([joint])
+    else:
+        sphere = builder.add_body(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+    builder.add_shape_sphere(sphere, radius=_RADIUS, cfg=newton.ModelBuilder.ShapeConfig(density=0.0))
+    model = builder.finalize()
+    model.shape_material_mu_rolling.fill_(0.004)
+    model.shape_material_friction_mode.assign(np.array([int(mode) for mode in friction_modes], dtype=np.int32))
+    model.steel.condim.assign(np.array(condim, dtype=np.int32))
+    return model
+
+
 @unittest.skipUnless(wp.is_cuda_available(), "Steel matrix-free requires CUDA")
 class TestFreeRigidAngularFriction(unittest.TestCase):
     def test_rolling_sphere_stops_at_the_coulomb_distance(self):
@@ -751,6 +772,70 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
             with self.subTest(friction_mode=friction_mode, unsupported=True):
                 with self.assertWarnsRegex(newton.NewtonWarning, message):
                     SolverSteel(model, friction_mode="bisection", friction_anchor_beta=0.0)
+
+    def test_friction_mode_warning_follows_each_contact_pair(self):
+        """Construct without a warning when either shape of the pair enables the rolling rows, at any condim mix."""
+        rolling, sliding = newton.ShapeFrictionMode.SLIDING_ROLLING, newton.ShapeFrictionMode.SLIDING
+        twists = {}
+        for modes, condim in (
+            ((rolling, rolling), (6, 6)),
+            ((rolling, rolling), (3, 6)),
+            ((rolling, rolling), (6, 3)),
+            ((sliding, rolling), (6, 3)),
+            ((rolling, sliding), (3, 6)),
+        ):
+            with self.subTest(modes=modes, condim=condim), warnings.catch_warnings():
+                warnings.simplefilter("error", newton.NewtonWarning)
+                _, twists[modes, condim], _ = _simulate(
+                    "sphere",
+                    0.0,
+                    steps=80,
+                    friction_modes=modes,
+                    condim=condim,
+                    rolling_material=0.004,
+                    torsional_material=0.0,
+                    **_ROLLING,
+                )
+        reference = twists[(rolling, rolling), (6, 6)]
+        self.assertLess(np.linalg.norm(reference[3:6]), 6.0)
+        for key, twist in twists.items():
+            with self.subTest(key=key):
+                np.testing.assert_array_equal(twist, reference)
+        with self.assertWarnsRegex(newton.NewtonWarning, "does not support rolling friction"):
+            _simulate("sphere", 0.0, steps=1, friction_modes=(rolling, rolling), condim=(3, 4))
+
+    def test_friction_mode_warning_counts_articulated_contacts(self):
+        """Warn for rolling on a hinged sphere's contact, which the free-body rows skip, from either shape."""
+        rolling, sliding = newton.ShapeFrictionMode.SLIDING_ROLLING, newton.ShapeFrictionMode.SLIDING
+        for hinged in (True, False):
+            for modes, condim in (
+                ((rolling, sliding), (3, 3)),
+                ((rolling, sliding), (6, 3)),
+                ((sliding, rolling), (6, 6)),
+            ):
+                model = _sphere_on_plane(hinged, modes, condim)
+                with (
+                    self.subTest(hinged=hinged, modes=modes, condim=condim),
+                    warnings.catch_warnings(record=True) as seen,
+                ):
+                    warnings.simplefilter("always", newton.NewtonWarning)
+                    SolverSteel(model, iterations=8)
+                    messages = [str(w.message) for w in seen if issubclass(w.category, newton.NewtonWarning)]
+                    expected = hinged or condim == (3, 3)
+                    self.assertEqual(any("does not support rolling friction" in m for m in messages), expected)
+
+    def test_torsion_warning_counts_a_radius_only_off_the_free_body_route(self):
+        """A plane's torsion radius supplies a hinged sphere's contact but not a free sphere's, which patch torsion skips."""
+        torsional = newton.ShapeFrictionMode.SLIDING_TORSIONAL
+        for hinged in (True, False):
+            model = _sphere_on_plane(hinged, (torsional, torsional), (3, 3))
+            model.steel.min_torsional_patch_radius.assign(np.array([0.01, 0.0], dtype=np.float32))
+            with self.subTest(hinged=hinged), warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter("always", newton.NewtonWarning)
+                # The rolling override turns on the free-body angular rows without a spin row.
+                SolverSteel(model, iterations=8, contact_warmstart=False, free_rigid_rolling_friction=0.004)
+                messages = [str(w.message) for w in seen if issubclass(w.category, newton.NewtonWarning)]
+                self.assertEqual(any("applies torsional friction only" in m for m in messages), not hinged)
 
     def test_inactive_friction_zeroes_both_rows_of_each_pair(self):
         """Hold both rows of a sliding and a rolling pair at zero until friction activates, then solve both."""

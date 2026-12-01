@@ -37,8 +37,8 @@ from ...utils.deprecation import warn_deprecation
 from ..coupled.interface import CouplingInterface
 from ..coupled.model_view import ModelView
 from ..solver import SolverBase
+from . import closure_direct_compact, closure_direct_sparse, latency_fused
 from . import contact_compliance as _contact_compliance
-from . import latency_fused
 from ._testing import current_kernel_overrides
 from .contact_adhesion import (
     allocate_contact_adhesion,
@@ -1483,6 +1483,14 @@ def _estimate_cholesky_shared_memory(n_dofs: int) -> int:
     return 3 * matrix_bytes + vector_bytes
 
 
+def _estimate_trisolve_shared_memory(n_dofs: int, *, tile_threads: int) -> int:
+    """Estimate the complete tiled triangular-solve shared-memory footprint [B].
+
+    The factor and three vectors, plus the kernel's static reservation of four bytes per thread.
+    """
+    return _align_shared_memory(4 * n_dofs * n_dofs) + 3 * _align_shared_memory(4 * n_dofs) + 4 * tile_threads
+
+
 def _estimate_hinv_jt_shared_memory(n_dofs: int, constraint_count: int, *, tile_threads: int) -> int:
     """Estimate the complete tiled H-inverse shared-memory footprint [B]."""
     footprint = _align_shared_memory(4 * n_dofs * n_dofs)
@@ -2391,8 +2399,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                     solve was removed, runs ``"serial"``; each emits a
                     :class:`~newton.NewtonDeprecationWarning`.
             iterations: Number of projected Gauss-Seidel iterations per step.
-            baumgarte: Baumgarte position-correction factor of contact and joint-limit rows,
-                as a fraction of the position error removed per step.
+            baumgarte: Baumgarte position-correction factor of contact, joint-limit, mimic and
+                loop-closure rows, as a fraction of the position error removed per step. On a loop
+                closure it sets how much of the closure gap each step removes: with a steady drift per
+                step, the gap settles near ``drift / baumgarte``.
             cfm: Shift added to the step denominator ``J H^-1 J^T`` of the scalar PGS rows. Drive
                 rows of ``drive_mode="rows"`` use their exact unit response instead, the coupled contact
                 solves of a ``friction_mode`` other than ``"fixed_normal"`` leave it off their contact
@@ -3232,7 +3242,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                     f"{', '.join(incompatible)} requires row_schedule='interleaved', got {self._row_schedule!r}"
                 )
         self._articulated_contact_response = articulated_contact_response
-        self._nesterov_momentum = model.device.is_cuda if nesterov_momentum is None else bool(nesterov_momentum)
+        if nesterov_momentum is None:
+            # The sparse direct solve's compact contact rows run their own plain sweep, so its default is off;
+            # requesting momentum explicitly is rejected at construction.
+            elim = self._kernel_overrides.get("closure_direct_contacts", "off") == "elim"
+            nesterov_momentum = model.device.is_cuda and not elim
+        self._nesterov_momentum = bool(nesterov_momentum)
         for name, value in (("friction_combine", friction_combine), ("restitution_combine", restitution_combine)):
             if value not in _MATERIAL_COMBINE_MODES:
                 raise ValueError(f"{name} must be one of {tuple(_MATERIAL_COMBINE_MODES)}, got {value!r}")
@@ -3262,6 +3277,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise ValueError("SolverSteel supports deterministic=RUN_TO_RUN or NOT_GUARANTEED, not GPU_TO_GPU")
         self._deterministic = deterministic
         self._ordered_rows = deterministic == wp.DeterministicMode.RUN_TO_RUN
+        if self._kernel_overrides.get("closure_direct_contacts", "off") == "elim":
+            # The compact contact rows of the sparse direct solve are reserved in sorted (deterministic) order.
+            self._ordered_rows = True
         self._propagation_same_articulation_rows = bool(propagation_same_articulation_rows)
         self._propagation_cached_response = bool(propagation_cached_response)
         self._propagation_cached_response_body_max = int(propagation_cached_response_body_max)
@@ -3359,6 +3377,35 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._serial_kernel_block_dim != "auto" and self._serial_kernel_block_dim not in _SERIAL_KERNEL_BLOCK_DIMS:
             raise ValueError(f"serial_kernel_block_dim must be 'auto' or one of {_SERIAL_KERNEL_BLOCK_DIMS}")
         self._sm_count = int(getattr(model.device, "sm_count", 0) or 0)
+        # Experimental sparse direct closure solve (closure_direct_sparse.py): one regularized factorization of
+        # K = H + J^T W J per substep in place of the serial sweep over the loop-closure rows.
+        self._closure_direct_factor = self._kernel_overrides.get("closure_direct_factor", None)
+        if self._closure_direct_factor not in (None, "sparse"):
+            raise ValueError("closure_direct_factor must be None or 'sparse'")
+        self._closure_ds_active = self._closure_direct_factor == "sparse"
+        self._closure_direct_eps = float(self._kernel_overrides.get("closure_direct_eps", 1.0e-3))
+        self._closure_direct_pivot_floor = float(self._kernel_overrides.get("closure_direct_pivot_floor", 1.0e-4))
+        self._closure_direct_pivot_shift = float(self._kernel_overrides.get("closure_direct_pivot_shift", 1.0e-3))
+        if not 0.0 <= self._closure_direct_pivot_floor < self._closure_direct_pivot_shift:
+            raise ValueError("closure_direct_pivot_floor and closure_direct_pivot_shift need 0 <= floor < shift")
+        self._closure_direct_bias = self._kernel_overrides.get("closure_direct_bias", "baumgarte")
+        if self._closure_direct_bias not in ("baumgarte", "implicit"):
+            raise ValueError("closure_direct_bias must be one of ['baumgarte', 'implicit']")
+        self._closure_direct_timeconst = float(self._kernel_overrides.get("closure_direct_timeconst", 0.004))
+        self._closure_direct_dampratio = float(self._kernel_overrides.get("closure_direct_dampratio", 1.0))
+        self._closure_direct_sparse = None
+        self._closure_direct_qd0 = None
+        self._closure_direct_dt = 0.0
+        # Contact rows with the sparse direct closure solve: "off" rejects them; "elim" forms their responses
+        # K^-1 J^T through the closure factor and sweeps them after the closure solve (closure_direct_compact.py).
+        self._closure_ds_contacts = self._kernel_overrides.get("closure_direct_contacts", "off")
+        if self._closure_ds_contacts not in ("off", "elim"):
+            raise ValueError("closure_direct_contacts must be one of ['elim', 'off']")
+        if self._closure_ds_contacts != "off" and not self._closure_ds_active:
+            raise ValueError("closure_direct_contacts requires closure_direct_factor='sparse'")
+        self._closure_ds_contact_sweeps = int(self._kernel_overrides.get("closure_direct_contact_sweeps", 16))
+        self._closure_ds_compact = self._closure_ds_contacts == "elim"
+        self._ds_contacts_present = False
         if not model.device.is_cuda:
             # The tiled and native kernels are CUDA-only; CPU runs the scalar Warp kernels.
             self._cholesky_kernel = "loop"
@@ -3494,6 +3541,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._setup_paired_response(model)
         self._keep_dense_factor_groups_on_cholesky()
         self._hinv_jt_diag_sizes -= self._articulated_body_sizes
+        self._check_tiled_trisolve_fits(model)
 
         self._check_index_range(model)
         self._allocate_common_buffers(model)
@@ -3501,6 +3549,27 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._allocate_articulated_body_buffers(model)
         self._allocate_paired_response_buffers(model)
         self._allocate_world_buffers(model)
+        if self._closure_ds_active:
+            if not model.device.is_cuda:
+                raise NotImplementedError("closure_direct_factor='sparse' requires a CUDA device")
+            if (
+                self._has_free_rigid_bodies
+                or self._velocity_iterations > 0
+                or self._sparse_mass_matrix_size is not None
+                or self._preelim_active
+                or self._paired_response_primary_size is not None
+                or self._sparse_diagonal_contact_solve
+                or self._propagation_active
+                or self._contact_warmstart
+                or self._has_drive_rows
+                or self._distance_limit_count
+            ):
+                raise NotImplementedError(
+                    "closure_direct_factor='sparse' supports only articulations with loop-closure rows: no free "
+                    "rigid bodies, velocity_iterations=0, the dense mass solve, no bilateral pre-elimination, "
+                    "immediate contact response, no contact warm start, no PGS drive rows and no distance limits"
+                )
+            self._closure_direct_sparse = closure_direct_sparse.DirectSparseBuffers(self)
         self._allocate_mf_buffers(model)
         self._allocate_sparse_diagonal_buffers(model)
         # Contact rows keep row_parent for their friction/patch load linkage; torsion keeps
@@ -3690,6 +3759,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._status_readback_stream = None
         if self._adhesion_enabled:
             allocate_contact_adhesion(self)
+        if self._closure_ds_compact:
+            self._check_ds_compact_support()
 
     def _refresh_shape_materials(self) -> None:
         """Copy the model's current friction and restitution coefficients into the solver's fixed buffers."""
@@ -5458,6 +5529,10 @@ class SolverSteel(SolverBase, CouplingInterface):
 
             self._reserve_rows(self._connect_world_index, self._slot_counter, launch_connect, ordered=True)
             self._launch_body_relative_poses(state_in)
+            if self._closure_ds_active:
+                # The sparse direct solve builds its rows on their static supports; no dense J exists.
+                closure_direct_sparse.launch_connect_rows(self, state_in, state_aug)
+                return
             for size in self._connect_sizes:
                 wp.launch(
                     populate_connect_J_for_size,
@@ -6534,7 +6609,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         response group has one size and one joint topology, the factor of that topology has
         fewer nonzeros than a dense lower triangle (the tree branches), the articulation has at
         most 64 DOFs, joint velocity-limit and joint friction rows are disabled and the contact options are ones
-        the sparse kernels implement (:meth:`_sparse_supports_contact_options`). Free bodies keep
+        the sparse kernels implement (:meth:`_sparse_supports_contact_options`), and the sparse contact
+        rows of all worlds (worlds x rows x row support) fit their 32-bit indices. Free bodies keep
         their dense 6 x 6 factors. Otherwise the dense factors are kept.
 
         Models with mimic relationships or loop-closing joints, including disabled ones that
@@ -6624,6 +6700,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         # No row has more distinct coordinates than the largest world's response vector.
         max_support = min(max_support, self._max_world_dofs)
         if not max_support:
+            return
+        if self._world_count * self._articulation_constraint_max * max_support > _INT32_INDEX_MAX:
             return
         # The kernels use static shared memory.
         shared_limit = min(48 * 1024, int(getattr(model.device, "max_shared_memory_per_block", 0)))
@@ -7040,8 +7118,21 @@ class SolverSteel(SolverBase, CouplingInterface):
             else:
                 self._H_by_size[size] = wp.zeros((n_arts, size, size), dtype=wp.float32, device=device)
                 self._L_by_size[size] = wp.zeros((n_arts, size, size), dtype=wp.float32, device=device)
-            self._J_by_size[size] = wp.zeros((n_arts, max_constraints, size), dtype=wp.float32, device=device)
-            self._Y_by_size[size] = wp.zeros((n_arts, max_constraints, size), dtype=wp.float32, device=device)
+            if self._closure_ds_active:
+                # The sparse direct solve builds its rows on their supports and forms no response: a zero-stride
+                # view reads as an all-zero J of the full shape for the launches that take it as an argument.
+                self._ds_J_base = wp.zeros(1, dtype=wp.float32, device=device)
+                self._J_by_size[size] = wp.array(
+                    ptr=self._ds_J_base.ptr,
+                    dtype=wp.float32,
+                    shape=(n_arts, max_constraints, size),
+                    strides=(0, 0, 0),
+                    device=device,
+                )
+                self._Y_by_size[size] = wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
+            else:
+                self._J_by_size[size] = wp.zeros((n_arts, max_constraints, size), dtype=wp.float32, device=device)
+                self._Y_by_size[size] = wp.zeros((n_arts, max_constraints, size), dtype=wp.float32, device=device)
             self._diag_by_size[size] = (
                 wp.zeros((n_arts, max_constraints), dtype=wp.float32, device=device)
                 if size in self._hinv_jt_diag_sizes
@@ -7054,7 +7145,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._qdd_by_size[size] = wp.zeros((n_arts, size, 1), dtype=wp.float32, device=device)
         # Double buffering ping-pongs H and J; sparse factors keep their own storage.
         self._double_buffered = bool(
-            self._double_buffer and device.is_cuda and self._size_groups and self._sparse_mass_matrix_size is None
+            self._double_buffer
+            and device.is_cuda
+            and self._size_groups
+            and self._sparse_mass_matrix_size is None
+            and not self._closure_ds_active
         )
         self._H_bufs = None
         self._J_bufs = None
@@ -7721,6 +7816,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         gate = {"friction_start_iteration": friction_start_iteration, "iteration_offset": iteration_offset}
         if self._sparse_diagonal_contact_solve:
             self._launch_sparse_diagonal_solve(rhs, iterations, **gate)
+            return
+        if self._closure_ds_active:
+            closure_direct_sparse.launch_solve(self, rhs, iterations, self._closure_direct_dt)
+            if self._ds_contacts_present and self._closure_ds_contact_sweeps > 0:
+                # The contact rows' responses come from the closure factor; sweep them after the closure solve.
+                closure_direct_compact.launch_sweeps(
+                    self, rhs, self._closure_ds_contact_sweeps, friction_start_iteration
+                )
             return
         if iterations <= 0 or self._pgs_solve_mf_gs_kernel is None:
             return
@@ -9081,7 +9184,13 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _solve_matrix_free(self, state_in: State, state_aug: State, contacts: Contacts | None, dt: float) -> None:
         """Build the matrix-free responses and right-hand sides and run the fused solve into ``v_out``."""
         model = self.model
-        if self._paired_response_primary_size is not None:
+        self._closure_direct_dt = dt
+        self._closure_direct_qd0 = state_in.joint_qd
+        if self._closure_ds_active:
+            # The sparse direct solve forms its own system from the rows on their supports and scales the rows by
+            # its own diagonal: no response H^-1 J^T and no J H^-1 J^T diagonal.
+            self._diag.zero_()
+        elif self._paired_response_primary_size is not None:
             # One kernel writes both components' world rows and the diagonal.
             self._stage4_hinv_jt_paired()
         elif self._sparse_mass_matrix_size is None:
@@ -9272,7 +9381,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._rhs],
                 device=model.device,
             )
-        else:
+        elif self._closure_ds_compact:
+            if contacts is not None:
+                closure_direct_compact.launch_restitution(self, dt)
+        elif not self._closure_ds_active:
+            # Only contact rows carry a rebound; the sparse direct solve's worlds have none without contacts.
             wp.launch(
                 apply_world_contact_restitution,
                 dim=self._world_count * self._articulation_constraint_max,
@@ -9330,7 +9443,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._propagation_active:
                 self._propagation_setup(state_in, state_aug, dt)
             _contact_compliance.prepare_rows(self, contacts, dt)
-        self._pack_mf_meta(self._mf_rhs)
+        if not self._closure_ds_active:
+            # The sparse direct solve has no free-body rows and never reads the packed metadata.
+            self._pack_mf_meta(self._mf_rhs)
         friction_start = self._friction_start_iteration(self._iterations)
         if self._propagation_active:
 
@@ -10056,6 +10171,32 @@ class SolverSteel(SolverBase, CouplingInterface):
                     f"{int(joint_ancestor[unordered[0]])}"
                 )
 
+    def _check_tiled_trisolve_fits(self, model: Model) -> None:
+        """Reject a Cholesky group whose tiled triangular solve cannot fit the device's shared memory.
+
+        The tiled Cholesky factor and ``H^-1 J^T`` fall back to their per-thread kernels past the limit, but the
+        tiled triangular solve has no fallback and would fail at its first launch, so raise at construction.
+        """
+        if not model.device.is_cuda or self._trisolve_kernel == "loop":
+            return
+        available = int(getattr(model.device, "max_shared_memory_per_block", 0))
+        for size in self._size_groups:
+            if (
+                size in (self._sparse_mass_matrix_size, self._sparse_diagonal_response_size)
+                or self._execution_plan.use_diagonal_mass(size)
+                or size in self._articulated_body_sizes
+            ):
+                continue
+            if self._trisolve_kernel == "auto" and size <= self._small_dof_threshold:
+                continue
+            required = _estimate_trisolve_shared_memory(size, tile_threads=self._tile_threads)
+            if required > available:
+                raise ValueError(
+                    f"SolverSteel: the Cholesky mass solve of a {size}-DOF articulation needs {required} bytes of "
+                    f"shared memory for its tiled triangular solve, but {model.device} exposes {available} bytes "
+                    "per block; use mass_solve='articulated_body' (kernel_overrides) for articulations this large."
+                )
+
     def _keep_dense_factor_groups_on_cholesky(self) -> None:
         """Leave the groups whose dense Cholesky factor the paired response or the local solves read on Cholesky.
 
@@ -10124,8 +10265,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._ab_Dinv_by_size[size] = wp.zeros((n_arts, size, 6), dtype=wp.float32, device=device)
             self._ab_diag_by_size[size] = wp.zeros((n_arts, size), dtype=wp.float32, device=device)
             self._ab_rhs_by_size[size] = wp.zeros((n_arts, 1, size), dtype=wp.float32, device=device)
+            # The sparse direct solve forms no row responses; the tau solve uses column 0 only.
+            scratch_cols = 1 if self._closure_ds_active else max_constraints
             self._ab_scratch_by_size[size] = wp.zeros(
-                (n_arts, max_slots, max_constraints), dtype=wp.spatial_vector, device=device
+                (n_arts, max_slots, scratch_cols), dtype=wp.spatial_vector, device=device
             )
             # Threads per articulation of the row solve: enough to fill the GPU (about 512
             # resident per SM), each looping over the world's rows, at most one per row.
@@ -10359,6 +10502,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._H_by_size[size]],
                 device=model.device,
             )
+        if self._closure_direct_sparse is not None:
+            closure_direct_sparse.refresh_mass(self, state_aug)
         self._mass_update_requested.zero_()
 
     def _init_paired_response_kernels(self, model: Model) -> None:
@@ -11196,9 +11341,16 @@ class SolverSteel(SolverBase, CouplingInterface):
             frozen_bodies = sleeping.patch_frozen_bodies
         # Rows are rebuilt every step; clear the grouped Jacobians once before any family writes.
         # Double-buffered Jacobians were cleared on the memset stream after their last use.
-        if sparse_size is None and not self._double_buffered:
+        if sparse_size is None and not self._double_buffered and not self._closure_ds_active:
             for size in self._size_groups:
                 self._J_by_size[size].zero_()
+        if self._closure_ds_active:
+            has_contact_rows = contacts is not None and contacts.rigid_contact_max > 0
+            if has_contact_rows and not self._closure_ds_compact:
+                raise NotImplementedError(
+                    "closure_direct_factor='sparse' builds contact rows only with closure_direct_contacts='elim'"
+                )
+            self._ds_contacts_present = has_contact_rows
 
         if self._has_drive_rows:
             for size in self._size_groups:
@@ -11247,6 +11399,8 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         # Disabled joint limits create no rows (and use no capacity), as in the reference solver.
         limit_sizes = self._joint_limit_sizes if self._enable_joint_limits else frozenset()
+        if self._closure_ds_active and limit_sizes:
+            raise NotImplementedError("closure_direct_factor='sparse' does not build joint-limit rows")
         if self._sparse_diagonal_contact_solve:
             # The diagonal articulation's limits are projected per DOF inside the sparse-diagonal solve.
             limit_sizes = limit_sizes - self._fused_diagonal_joint_limit_sizes
@@ -11544,6 +11698,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
             self._sparse_diagonal_row_dof.fill_(-1)
+        if self._closure_ds_compact:
+            # Compact contact rows are indexed from the first slot past the world's closure rows.
+            wp.launch(
+                snapshot_dense_contact_row_start,
+                dim=self._world_count,
+                inputs=[self._slot_counter, max_constraints],
+                outputs=[self._closure_direct_sparse.cbase],
+                device=model.device,
+            )
 
         if contacts is not None and contacts.rigid_contact_max > 0:
             recovery = contacts._mesh_recovery_contacts
@@ -11745,6 +11908,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                     block_dim=128,
                     device=model.device,
                 )
+            elif self._closure_ds_compact:
+                # The sparse direct solve's compact contact rows: J on each row's support only.
+                closure_direct_compact.launch_rows(self, state_in, state_aug, contacts, contact_build_threads)
             elif self._compact_contact_jacobian or self._sparse_diagonal_contact_solve:
                 # Small articulations: one lane per (row, DOF) of each contact.
                 contact_jacobian_workers = min(contacts.rigid_contact_max, _CONTACT_JACOBIAN_WORKER_CAP)
@@ -13731,6 +13897,33 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._propagation_body_qd, self._propagation_body_impulses, self._v_out],
                 device=model.device,
             )
+
+    def _check_ds_compact_support(self) -> None:
+        """Reject the contact options the sparse direct solve's compact contact rows do not implement.
+
+        Runs at construction, so an unsupported combination never reaches a step (or a CUDA graph capture of one).
+        Mesh recovery contacts need textured SDF meshes, which the model fixes at finalize.
+        """
+        texture_sdfs = self.model._texture_sdf_data
+        unsupported = [
+            name
+            for name, enabled in (
+                ("friction_mode other than 'fixed_normal'", self._friction_mode != "fixed_normal"),
+                ("contact torsion", self._contact_torsion_enabled),
+                ("contact_compliance", self._contact_compliance),
+                ("steel:adhesion", self._adhesion_enabled),
+                ("nesterov_momentum", self._nesterov_momentum),
+                ("joint friction rows", bool(self._joint_friction_warp_kernels)),
+                ("joint velocity limits", self._enable_joint_velocity_limits),
+                (
+                    "mesh recovery contacts (textured SDF meshes)",
+                    texture_sdfs is not None and texture_sdfs.shape[0] > 0,
+                ),
+            )
+            if enabled
+        ]
+        if unsupported:
+            raise NotImplementedError(f"closure_direct_contacts='elim' does not support {', '.join(unsupported)}")
 
     def _launch_mf_gs_phase(
         self,

@@ -191,6 +191,10 @@ class ShapeFrictionMode(IntEnum):
     frictionless when both shapes are ``NONE``. The strength of an enabled
     component combines the coefficients of both shapes by the solver's usual
     rule, also when only one of them enables it.
+    The experimental free-body spin and rolling rows of
+    :class:`~newton.solvers.SolverSteel` differ: ``steel:condim`` or a solver
+    override enables them per shape, a ``NONE`` shape contributes no coefficient
+    to them, and a contact takes the larger contribution of its two shapes.
 
     ``NONE``, ``SLIDING``, ``SLIDING_TORSIONAL``, and ``SLIDING_TORSIONAL_ROLLING``
     correspond to MuJoCo's ``condim`` 1, 3, 4, and 6. ``SLIDING_ROLLING`` has no
