@@ -53,6 +53,7 @@ from .contact_angular_friction import (
     free_rigid_angular_friction_gs_sources,
     free_rigid_angular_rows_supported,
     launch_free_rigid_angular_friction_rows,
+    launch_propagation_free_rigid_angular_friction_rows,
     refresh_free_rigid_angular_friction,
     validate_free_rigid_angular_friction,
     validate_free_rigid_angular_overrides,
@@ -1810,9 +1811,9 @@ class SolverSteel(SolverBase, CouplingInterface):
       a rolling pair bounded by :attr:`~newton.Model.shape_material_mu_rolling` [m]. Each coefficient is
       the larger of the two shapes' values, times ``contact_friction_scale``. Under friction patches,
       contacts share a patch only if their angular coefficients match. A contact with angular rows takes
-      up to 6 free-body rows instead of 3; raise ``free_body_constraint_max`` if
-      :attr:`constraint_overflow` reports dropped rows. The rows need a CUDA device,
-      ``solve_mode="serial"`` with ``articulated_contact_response="immediate"``,
+      up to 6 rows instead of 3, free-body rows under the ``"immediate"`` response and propagation rows
+      under ``"propagation"``; raise that capacity if :attr:`constraint_overflow` reports dropped rows.
+      The rows run with every solve mode and articulated contact response and need a CUDA device,
       ``row_schedule="interleaved"``, ``friction_mode="fixed_normal"`` and no contact compliance; otherwise
       free-body contacts keep sliding friction. Construction warns about rolling friction on shapes that
       get no rolling pair: all of them under unsupported options, else those on articulated bodies. The
@@ -13208,6 +13209,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             ],
             device=model.device,
         )
+        if self._free_rigid_angular_rows:
+            launch_propagation_free_rigid_angular_friction_rows(self, state_aug, contacts, contact_build_threads)
         wp.launch(
             finalize_mf_constraint_counts,
             dim=self._world_count,

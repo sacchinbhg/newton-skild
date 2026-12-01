@@ -23,6 +23,7 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     accumulate_free_rigid_angular_wrenches_from_impulses,
     build_mf_angular_friction_rows,
+    build_propagation_free_rigid_angular_rows,
     clamp_free_rigid_angular_coefficients,
     override_free_rigid_angular_coefficients,
 )
@@ -53,9 +54,8 @@ def configure_free_rigid_angular_friction(solver, model) -> None:
     if not free_rigid_angular_rows_supported(solver):
         if overridden:
             raise NotImplementedError(
-                "free_rigid_*_friction overrides require CUDA, solve_mode='serial', "
-                "articulated_contact_response='immediate', row_schedule='interleaved', friction_mode='fixed_normal' "
-                "and no contact compliance"
+                "free_rigid_*_friction overrides require CUDA, row_schedule='interleaved', "
+                "friction_mode='fixed_normal' and no contact compliance"
             )
         return
     _check_coefficients(model, values, solver._contact_friction_scale)
@@ -78,8 +78,6 @@ def free_rigid_angular_rows_supported(solver) -> bool:
     """Return whether the solver's device and options support the free-body angular rows."""
     return (
         solver.model.device.is_cuda
-        and solver._solve_mode == "serial"
-        and solver._articulated_contact_response == "immediate"
         and solver._row_schedule == "interleaved"
         and solver._friction_mode == "fixed_normal"
         and not solver._contact_compliance
@@ -169,6 +167,48 @@ def launch_free_rigid_angular_friction_rows(solver, state_aug, contacts, threads
     )
 
 
+def launch_propagation_free_rigid_angular_friction_rows(solver, state_aug, contacts, threads: int) -> None:
+    """Write the rolling and spin rows that follow each free-body propagation contact's sliding pair."""
+    wp.launch(
+        build_propagation_free_rigid_angular_rows,
+        dim=threads,
+        inputs=[
+            contacts.rigid_contact_count,
+            threads,
+            contacts.rigid_contact_normal,
+            contacts.rigid_contact_shape0,
+            contacts.rigid_contact_shape1,
+            solver._contact_world,
+            solver._contact_slot,
+            solver._contact_path,
+            solver._contact_slots_needed,
+            solver._contact_art_a,
+            solver._contact_art_b,
+            solver._articulation_response_dof_count,
+            solver._is_free_rigid,
+            solver.model.shape_body,
+            state_aug._body_v_s,
+            solver._prescribed_articulation,
+            solver._free_rigid_friction_mode,
+            solver._free_rigid_mu_torsional,
+            solver._free_rigid_mu_rolling,
+        ],
+        outputs=[
+            solver._propagation_body_a,
+            solver._propagation_body_b,
+            solver._propagation_J_a,
+            solver._propagation_J_b,
+            solver._propagation_row_type,
+            solver._propagation_row_parent,
+            solver._propagation_row_mu,
+            solver._propagation_phi,
+            solver._propagation_target_velocity,
+            solver._propagation_row_rebound_velocity,
+        ],
+        device=solver.model.device,
+    )
+
+
 def accumulate_free_rigid_angular_wrenches(solver, contacts, rigid_contact_max: int, inv_dt: float, wrench) -> None:
     """Add the solved rolling and spin torques of free-body contacts to the ``BODY_PARENT_F`` contact wrenches."""
     wp.launch(
@@ -188,6 +228,10 @@ def accumulate_free_rigid_angular_wrenches(solver, contacts, rigid_contact_max: 
             solver._mf_constraint_count,
             solver._mf_row_type,
             solver._mf_impulses,
+            solver._propagation_constraint_count,
+            # Contacts take path 2 only under an active propagation response, which allocates its row types.
+            solver._propagation_row_type if solver._propagation_active else solver._mf_row_type,
+            solver._propagation_impulses,
             inv_dt,
         ],
         outputs=[wrench],
