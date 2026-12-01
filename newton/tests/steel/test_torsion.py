@@ -54,6 +54,7 @@ from newton.tests.steel._fixtures import (
     _loop_anchor_gap,
     _patch_fixture,
     fixture,
+    free_body_torsion_ignored,
     printf_capture_is_reliable,
     set_torsion_radius,
     synthetic_fixture,
@@ -2525,13 +2526,14 @@ def test_propagation_free_body_contacts_reserve_no_spare(test, device):
     b.add_shape_box(body, hx=0.01, hy=0.01, hz=0.01)
     model = b.finalize(device=device)
     set_torsion_radius(model, 0.01)
-    solver = SolverSteel(
-        model,
-        friction_anchor_beta=0.0,
-        velocity_iterations=0,
-        iterations=8,
-        **_PROPAGATION_TORSION,
-    )
+    with free_body_torsion_ignored():
+        solver = SolverSteel(
+            model,
+            friction_anchor_beta=0.0,
+            velocity_iterations=0,
+            iterations=8,
+            **_PROPAGATION_TORSION,
+        )
     pipeline = newton.CollisionPipeline(model)
     contacts = pipeline.contacts()
     state = model.state()

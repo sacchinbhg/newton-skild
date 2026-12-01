@@ -736,9 +736,9 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         torsional = newton.ShapeFrictionMode.SLIDING_TORSIONAL
         # The rolling override turns on the free-body angular rows without a spin row; without it there are none.
         for options in ({"free_rigid_rolling_friction": 0.004}, {}):
-            for hinged in (True, False):
+            for hinged, radii in ((True, (0.01, 0.0)), (False, (0.01, 0.0)), (False, (0.01, 0.01))):
                 model = _sphere_on_plane(hinged, (torsional, torsional), (3, 3))
-                model.steel.min_torsional_patch_radius.assign(np.array([0.01, 0.0], dtype=np.float32))
+                model.steel.min_torsional_patch_radius.assign(np.array(radii, dtype=np.float32))
                 with self.subTest(options=options, hinged=hinged), warnings.catch_warnings(record=True) as seen:
                     warnings.simplefilter("always", newton.NewtonWarning)
                     SolverSteel(model, iterations=8, contact_warmstart=False, **options)

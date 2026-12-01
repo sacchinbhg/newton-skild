@@ -108,8 +108,9 @@ def unsupplied_angular_friction(solver, torsion_radius: np.ndarray) -> tuple[boo
 
     Each candidate contact pair is checked: it gets free-body angular rows when both bodies are on the free-body route
     and either shape enables the row (condim or override, mode not ``NONE``); off that route torsional friction comes
-    from a positive ``torsion_radius`` [m] on either shape when contact torsion supports both geometries. Without the rows, a free-body pair and a shape with no
-    candidate pair need a radius on each requesting shape.
+    from a positive ``torsion_radius`` [m] on either shape when contact torsion supports both geometries. Without the
+    rows, a free-body pair and a shape with no candidate pair need a radius on each requesting shape, and a radius that
+    no candidate pair can use counts as unsupplied.
     """
     model = solver.model
     modes = model.shape_material_friction_mode.numpy()
@@ -369,7 +370,8 @@ def _has_unsupplied_pair(
     """Whether a candidate pair has a request that neither its rows nor a torsion radius supply.
 
     A radius supplies a pair off the free-body route whose shapes both have supported torsion ``geometry``. Without
-    free-body rows a free-body pair, and a shape with no candidate pair, need the requesting shape's own radius.
+    free-body rows a free-body pair, and a shape with no candidate pair, need the requesting shape's own radius, and
+    a requesting shape whose radius no candidate pair can use also counts.
     """
     if not np.any(requested):
         return False
@@ -386,6 +388,8 @@ def _has_unsupplied_pair(
         unsupplied = np.where(routed, ((a & 9) == 1) | ((b & 9) == 1), req & ~patch)
     weights = unsupplied.astype(np.int64).reshape(32, 32)
     lone = requested & ~radius
+    # A free-body shape's radius that no candidate pair can use: every pair it is in is on the free-body route.
+    stranded = requested & radius & on_route
     authored, pairs = _shape_contact_pair_override(model)
     if authored:
         pairs = np.empty((0, 2), dtype=np.int32) if pairs is None else pairs.numpy().reshape((-1, 2))
@@ -395,16 +399,19 @@ def _has_unsupplied_pair(
         topology = _shape_contact_pair_topology(model)
         if topology.count_pairs(categories=categories, weights=weights).any():
             return True
-        if rows_enabled or not np.any(lone):
+        if rows_enabled or not np.any(lone | stranded):
             return False
-        # Enumerate only the worlds of the shapes that may have no candidate pair.
+        # Enumerate only the worlds of the shapes the pair count cannot settle.
         world = topology.shape_world
-        pairs = topology.build_pairs(np.isin(world, np.unique(world[lone])) | (world < 0))
+        pairs = topology.build_pairs(np.isin(world, np.unique(world[lone | stranded])) | (world < 0))
     if rows_enabled:
         return False
     paired = np.zeros(len(requested), dtype=bool)
     paired[pairs.ravel()] = True
-    return bool(np.any(lone & ~paired))
+    usable = np.zeros(len(requested), dtype=bool)
+    off = ~(on_route[pairs[:, 0]] & on_route[pairs[:, 1]]) & geometry[pairs[:, 0]] & geometry[pairs[:, 1]]
+    usable[pairs[off].ravel()] = True
+    return bool(np.any(lone & ~paired) or np.any(stranded & paired & ~usable))
 
 
 def _route_body_mask(solver) -> np.ndarray:

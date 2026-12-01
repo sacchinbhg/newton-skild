@@ -3,6 +3,7 @@
 
 """Scenes, solver settings and helpers shared by the SolverSteel test modules."""
 
+import contextlib
 import sys
 import warnings
 from types import SimpleNamespace
@@ -350,6 +351,14 @@ def select_colored_variant(test, solver, variant):
     test.assertEqual("_fra" in kernel.key, solver._free_rigid_angular_rows, kernel.key)
     mode = solver._friction_mode
     test.assertEqual(kernel.key.endswith(mode), mode != "fixed_normal", kernel.key)
+
+
+@contextlib.contextmanager
+def free_body_torsion_ignored():
+    """Ignore Steel's warning that free-body contacts get no patch torsion, for scenes with a radius on every shape."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "SolverSteel applies torsional friction only", newton.NewtonWarning)
+        yield
 
 
 def set_torsion_radius(model, radius, shapes=None):
