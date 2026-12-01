@@ -609,6 +609,23 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                 _simulate("sphere", 0.0, steps=1, friction_modes=modes, observe=observe, **_rows(0.004, 0.002))
                 self.assertEqual(seen["slots"], expected)
 
+    def test_notified_friction_mode_edit_matches_a_fresh_solver(self):
+        """Gain the angular rows when NONE shapes turn SLIDING, and lose them when they turn NONE, on notification."""
+        none, sliding = newton.ShapeFrictionMode.NONE, newton.ShapeFrictionMode.SLIDING
+        for start, end in ((none, sliding), (sliding, none)):
+
+            def edit(solver, end=end):
+                modes = np.full(solver.model.shape_count, int(end), dtype=np.int32)
+                solver.model.shape_material_friction_mode.assign(modes)
+                solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+
+            options = {"steps": 80, **_ROLLING, **_rows(rolling=0.004, torsional=0.002)}
+            with self.subTest(start=start, end=end):
+                edited = _trajectory("sphere", 0.0, friction_modes=(start, start), on_solver=edit, **options)
+                fresh = _trajectory("sphere", 0.0, friction_modes=(end, end), **options)
+                np.testing.assert_array_equal(edited[0], fresh[0])
+                np.testing.assert_array_equal(edited[1], fresh[1])
+
     def test_friction_mode_warning_counts_the_angular_rows(self):
         """Construct without a NewtonWarning when the rows supply the modes' rolling and torsional friction."""
         mode = newton.ShapeFrictionMode

@@ -45,8 +45,8 @@ def configure_free_rigid_angular_friction(solver, model, torsional: float | None
     overridden = torsional is not None or rolling is not None
     # Kernel argument for a model without steel:condim or friction modes; the gate kernel ignores it.
     solver._free_rigid_condim_placeholder = wp.zeros(1, dtype=wp.int32, device=model.device)
-    gated = values is not None and np.any((values >= 4) & _friction_enabled(model))
-    solver._free_rigid_angular_rows = bool(overridden or gated)
+    # Capability follows condim and the overrides; refreshes gate each shape's coefficients by its current mode.
+    solver._free_rigid_angular_rows = bool(overridden or (values is not None and np.any(values >= 4)))
     if not solver._free_rigid_angular_rows:
         return
     if values is not None:
