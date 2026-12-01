@@ -16,6 +16,8 @@ import numpy as np
 import warp as wp
 
 from ...sim import ShapeFrictionMode
+from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
+from ...sim.shape_contact_pairs import _shape_contact_pair_override, _shape_contact_pair_topology
 from .kernels import (
     MF_META_ROW_TYPE_BITS,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
@@ -100,24 +102,30 @@ def validate_free_rigid_angular_friction(solver) -> None:
         _check_gated_coefficients(solver.model, values)
 
 
-def free_rigid_angular_shapes(solver) -> tuple[np.ndarray, np.ndarray]:
-    """Mark the shapes whose free-body contacts get spin rows and rolling rows, as the gate kernel and allocator do.
+def unsupplied_angular_friction(solver, torsion_radius: np.ndarray) -> tuple[bool, bool]:
+    """Return whether a shape requests rolling, or torsional, friction that no row supplies.
 
-    Needs :func:`free_rigid_route_bodies` to have run.
+    With free-body angular rows each candidate contact pair is checked: it gets them when both bodies are on the
+    free-body route and either shape enables the row (condim or override, mode not ``NONE``), and torsional friction
+    also comes from a positive ``torsion_radius`` [m] on either shape. Needs :func:`free_rigid_route_bodies`.
     """
     model = solver.model
-    none = np.zeros(model.shape_count, dtype=bool)
-    if not solver._free_rigid_angular_rows or not model.shape_count:
-        return none, none
+    modes = model.shape_material_friction_mode.numpy()
+    rolling_requested = modes & FRICTION_ROLLING_BIT != 0
+    torsional_requested = modes & FRICTION_TORSIONAL_BIT != 0
+    if not solver._free_rigid_angular_rows:
+        return bool(np.any(rolling_requested)), bool(np.any(torsional_requested & (torsion_radius <= 0.0)))
     condim = solver._namespaced_attribute("condim")
     values = condim.numpy() if condim is not None else np.full(model.shape_count, 3)
     shape_body = model.shape_body.numpy()
     route = solver._free_rigid_route_body.numpy()
     on_route = (shape_body < 0) | (route[np.maximum(shape_body, 0)] != 0)
-    active = on_route & _friction_enabled(model)
-    spin = active & ((solver._free_rigid_torsional_friction is not None) | (values >= 4))
-    rolling = active & ((solver._free_rigid_rolling_friction is not None) | (values >= 6))
-    return spin, rolling
+    enabled = _friction_enabled(model)
+    spin_rows = enabled & ((solver._free_rigid_torsional_friction is not None) | (values >= 4))
+    rolling_rows = enabled & ((solver._free_rigid_rolling_friction is not None) | (values >= 6))
+    rolling = _has_unsupplied_pair(model, rolling_requested, on_route, rolling_rows, np.zeros_like(on_route))
+    torsional = _has_unsupplied_pair(model, torsional_requested, on_route, spin_rows, torsion_radius > 0.0)
+    return rolling, torsional
 
 
 def free_rigid_route_bodies(solver) -> wp.array | None:
@@ -348,3 +356,25 @@ def _check_gated_coefficients(model, condim: np.ndarray) -> None:
         values = array.numpy()[(condim >= gate) & enabled]
         if not np.all(np.isfinite(values)) or np.any(values < 0.0):
             raise ValueError(f"{name} must be finite and non-negative on shapes with steel:condim {gate} or above")
+
+
+def _has_unsupplied_pair(
+    model, requested: np.ndarray, on_route: np.ndarray, rows: np.ndarray, radius: np.ndarray
+) -> bool:
+    """Whether a candidate pair has a requesting shape but neither the free-body rows nor a torsion radius."""
+    if not np.any(requested):
+        return False
+    # Category bits per shape: requested, on route, enables the row, has a torsion radius.
+    categories = (requested * 1 + on_route * 2 + rows * 4 + radius * 8).astype(np.int32)
+    a, b = np.divmod(np.arange(256), 16)
+    req = ((a | b) & 1) != 0
+    routed = ((a & b) & 2) != 0
+    supplied = (routed & (((a | b) & 4) != 0)) | (((a | b) & 8) != 0)
+    weights = (req & ~supplied).astype(np.int64).reshape(16, 16)
+    authored, pairs = _shape_contact_pair_override(model)
+    if not authored:
+        return bool(_shape_contact_pair_topology(model).count_pairs(categories=categories, weights=weights).any())
+    if pairs is None:
+        return False
+    pairs = pairs.numpy().reshape((-1, 2))
+    return bool(np.any(weights[categories[pairs[:, 0]], categories[pairs[:, 1]]]))

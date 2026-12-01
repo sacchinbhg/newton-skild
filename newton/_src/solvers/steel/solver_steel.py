@@ -32,7 +32,6 @@ from ...sim import (
     StateFlags,
 )
 from ...sim.articulation import eval_fk, eval_jacobian, eval_mass_matrix
-from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
 from ...utils.deprecation import warn_deprecation
 from ..coupled.interface import CouplingInterface
 from ..coupled.model_view import ModelView
@@ -51,11 +50,11 @@ from .contact_angular_friction import (
     accumulate_free_rigid_angular_wrenches,
     configure_free_rigid_angular_friction,
     free_rigid_angular_friction_gs_sources,
-    free_rigid_angular_shapes,
     free_rigid_route_bodies,
     launch_free_rigid_angular_friction_rows,
     launch_propagation_free_rigid_angular_friction_rows,
     refresh_free_rigid_angular_friction,
+    unsupplied_angular_friction,
     validate_free_rigid_angular_friction,
 )
 from .contact_torsion import (
@@ -3644,15 +3643,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._validate_shape_friction()
         self._free_rigid_route_body = free_rigid_route_bodies(self)
         if model.shape_count and model.shape_material_friction_mode is not None:
-            # The free-body spin and rolling rows supply the components their shapes' modes enable.
-            modes = model.shape_material_friction_mode.numpy()
+            # Each candidate pair is checked against the rows its contacts would get.
             torsion_radius = self._contact_torsion_shape_radius
             radii = torsion_radius.numpy() if torsion_radius is not None else np.zeros(model.shape_count)
-            spin, rolling = free_rigid_angular_shapes(self)
+            rolling, torsional = unsupplied_angular_friction(self, radii)
             limits = []
-            if np.any((modes & FRICTION_ROLLING_BIT != 0) & ~rolling):
+            if rolling:
                 limits.append("does not support rolling friction")
-            if np.any((modes & FRICTION_TORSIONAL_BIT != 0) & (radii <= 0.0) & ~spin):
+            if torsional:
                 limits.append(
                     "applies torsional friction only to contacts of shapes with a positive "
                     "steel:min_torsional_patch_radius"
