@@ -610,9 +610,9 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                 self.assertEqual(seen["slots"], expected)
 
     def test_notified_friction_mode_edit_matches_a_fresh_solver(self):
-        """Gain the angular rows when NONE shapes turn SLIDING, and lose them when they turn NONE, on notification."""
-        none, sliding = newton.ShapeFrictionMode.NONE, newton.ShapeFrictionMode.SLIDING
-        for start, end in ((none, sliding), (sliding, none)):
+        """Gain the angular rows when NONE shapes turn SLIDING_ROLLING, and lose them on the reverse notified edit."""
+        none, rolling = newton.ShapeFrictionMode.NONE, newton.ShapeFrictionMode.SLIDING_ROLLING
+        for start, end in ((none, rolling), (rolling, none)):
 
             def edit(solver, end=end):
                 modes = np.full(solver.model.shape_count, int(end), dtype=np.int32)
