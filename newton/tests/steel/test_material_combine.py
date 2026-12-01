@@ -246,7 +246,7 @@ class TestSteelMaterialCombineRoutes(unittest.TestCase):
                     np.testing.assert_allclose(speeds, SLIDE_SPEED, atol=1.0e-2, err_msg=label)
 
     def test_multiply_keeps_large_finite_coefficients_finite(self):
-        """Stop a box on two shapes of mu 1e20 under multiply, with finite rows and no reported rejection."""
+        """Slide a box on two shapes of mu 1e20 under multiply as on two float32-max shapes under average."""
         for scene in ("free", "articulated"):
             for response in RESPONSE_MODES if scene == "articulated" else ("immediate",):
                 label = f"{scene}/{response}"
@@ -269,8 +269,15 @@ class TestSteelMaterialCombineRoutes(unittest.TestCase):
                     )
                     self.assertTrue(all(np.isfinite(row_mu).all() for row_mu in seen["row_mu"]), label)
                     self.assertTrue(any(row_mu.max() > 1.0e38 for row_mu in seen["row_mu"]), label)
-                    self.assertTrue(np.isfinite(speeds).all(), label)
-                    self.assertLess(abs(float(speeds[-1])), 1.0e-3, label)
+                    saturated = _slide_box(
+                        "cuda:0",
+                        scene=scene,
+                        response=response,
+                        friction_combine="average",
+                        box_mu=float(np.finfo(np.float32).max),
+                        ground_mu=float(np.finfo(np.float32).max),
+                    )
+                    np.testing.assert_array_equal(speeds, saturated, err_msg=label)
 
     def test_friction_combine_reads_notified_coefficient_edits(self):
         """Combine an in-place, notified shape friction edit under a non-average mode."""

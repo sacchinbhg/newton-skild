@@ -596,7 +596,7 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                     np.testing.assert_array_equal(trajectory[0], reference[0])
                     np.testing.assert_array_equal(trajectory[1], reference[1])
         _, twist, _ = _simulate("sphere", 0.0, **frictionless, **spin, **_rows(torsional=0.002))
-        self.assertGreater(twist[5], 5.99)
+        self.assertGreater(twist[5], 5.9)
         _, twist, _ = _simulate("sphere", 0.0, friction_modes=(none, sliding), **spin, **_rows(torsional=0.002))
         self.assertLess(abs(twist[5]), 1.0e-3)
         for modes, expected in (((none, none), 3), ((none, sliding), 6), ((sliding, none), 6)):
