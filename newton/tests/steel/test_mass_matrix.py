@@ -1798,6 +1798,44 @@ def test_articulated_body_solve_rejects_joints_before_their_parent(test, device)
             SolverSteel(model)
 
 
+def test_articulated_body_solve_follows_the_refresh_interval(test, device):
+    """Match the Cholesky solve with a refresh interval above one, and captured replay with eager stepping.
+
+    Between scheduled refreshes the articulated-body factor reads the inertias the masked refresh writes.
+    """
+    model = _build_mixed_floating_tree(device)
+    _, expected = _run_mass_solve(model, "cholesky", 60, 1.0 / 240.0, update_mass_matrix_interval=3)
+    solver, result = _run_mass_solve(model, "articulated_body", 60, 1.0 / 240.0, update_mass_matrix_interval=3)
+    test.assertTrue(solver._articulated_body_sizes)
+    np.testing.assert_allclose(result.joint_q.numpy(), expected.joint_q.numpy(), rtol=0.0, atol=2.0e-4)
+    np.testing.assert_allclose(result.joint_qd.numpy(), expected.joint_qd.numpy(), rtol=0.0, atol=2.0e-3)
+    if not wp.get_device(device).is_cuda:
+        return
+    runs = []
+    for _ in range(2):
+        with kernel_overrides({"mass_solve": "articulated_body"}):
+            run_solver = SolverSteel(model, update_mass_matrix_interval=2)
+        state_in, state_out = model.state(), model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
+        runs.append((run_solver, state_in, state_out, model.control()))
+
+    def advance(run):
+        run_solver, state_in, state_out, control = run
+        run_solver.step(state_in, state_out, control, None, 1.0 / 240.0)
+        for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+            wp.copy(getattr(state_in, name), getattr(state_out, name))
+
+    advance(runs[0])
+    advance(runs[1])
+    with wp.ScopedCapture(device) as capture:
+        advance(runs[0])
+    for _ in range(9):
+        wp.capture_launch(capture.graph)
+        advance(runs[1])
+    for name in ("joint_q", "joint_qd"):
+        np.testing.assert_array_equal(getattr(runs[0][1], name).numpy(), getattr(runs[1][1], name).numpy())
+
+
 class TestSteelArticulatedBodySolve(unittest.TestCase):
     pass
 
@@ -1805,6 +1843,7 @@ class TestSteelArticulatedBodySolve(unittest.TestCase):
 for _func in (
     test_articulated_body_solve_matches_cholesky_on_a_mixed_tree,
     test_articulated_body_solve_matches_cholesky_on_a_four_bar,
+    test_articulated_body_solve_follows_the_refresh_interval,
     test_articulated_body_solve_matches_cholesky_on_a_branched_ball_tree,
     test_articulated_body_solve_is_stable_on_a_long_ball_chain,
     test_articulated_body_solve_keeps_free_bodies_on_cholesky,
