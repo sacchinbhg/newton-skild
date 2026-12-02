@@ -4245,7 +4245,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Each candidate pair is checked against the rows its contacts get, from either shape's mode. Patch torsion
         # is fixed at construction, so a radius set on a solver built without it supplies nothing.
         effective_radii = radii if self._contact_torsion_enabled else np.zeros_like(radii)
-        rolling, missing, rolling_routed = unsupplied_angular_friction(self, modes, effective_radii)
+        rolling, missing, rolling_routed, torsional_routed = unsupplied_angular_friction(self, modes, effective_radii)
         limits = []
         if rolling:
             if not free_rigid_angular_rows_supported(self):
@@ -4257,7 +4257,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
             else:
                 limits.append("does not support rolling friction on articulated contacts")
-        if missing:
+        if missing and torsional_routed and free_rigid_angular_rows_supported(self):
+            limits.append(
+                "builds free-body spin rows only for the friction modes it was constructed with; "
+                "construct a new solver for the edited modes"
+            )
+        elif missing:
             limit = (
                 "applies torsional friction to articulated contacts only for shapes with a positive "
                 "steel:min_torsional_patch_radius"

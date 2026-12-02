@@ -1599,6 +1599,78 @@ class TestFreeRigidAngularFrictionOverrides(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"shape_material_mu_rolling \* contact_friction_scale"):
             SolverSteel(model, contact_friction_scale=1.0e10)
 
+    def test_angular_coefficients_are_validated_per_world(self):
+        """Check a rolling coefficient only in worlds where a mode enables rolling, or anywhere for a global shape."""
+        for global_plane in (False, True):
+            builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+            if global_plane:
+                builder.add_ground_plane()
+            for world_mode in (_ROLLING_ONLY, newton.ShapeFrictionMode.SLIDING):
+                builder.begin_world()
+                if not global_plane:
+                    builder.add_ground_plane()
+                body = builder.add_body(
+                    xform=wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity()), mass=_MASS, inertia=inertia
+                )
+                builder.add_shape_sphere(
+                    body, radius=_RADIUS, cfg=newton.ModelBuilder.ShapeConfig(density=0.0, friction_mode=world_mode)
+                )
+                builder.end_world()
+            model = builder.finalize()
+            world = model.shape_world.numpy()
+            # World 1's shapes, and a global plane, take a rolling coefficient that overflows at scale 4.
+            values = np.full(model.shape_count, 4.0e-3, dtype=np.float32)
+            values[(world == 1) | (world < 0)] = 1.0e38
+            with self.subTest(global_plane=global_plane):
+                model.shape_material_mu_rolling.assign(values)
+                if global_plane:
+                    with self.assertRaisesRegex(ValueError, "shape_material_mu_rolling"):
+                        SolverSteel(model, contact_friction_scale=4.0)
+                    continue
+                SolverSteel(model, contact_friction_scale=4.0)
+                model.shape_material_mu_rolling.fill_(4.0e-3)
+                solver = SolverSteel(model, contact_friction_scale=4.0)
+                with wp.ScopedCapture(model.device) as capture:
+                    solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+                model.shape_material_mu_rolling.assign(values)
+                wp.capture_launch(capture.graph)
+                solver.check_constraint_capacity()
+                solver.snapshot_constraint_status()
+                solver.check_constraint_capacity(snapshot=True)
+
+    def test_negative_angular_coefficient_is_rejected_at_zero_scale(self):
+        """Reject a negative rolling coefficient at contact_friction_scale=0, eagerly and from a captured refresh."""
+        model, _ = _scene("sphere")
+        model.shape_material_friction_mode.fill_(int(_ROLLING_ONLY))
+        model.shape_material_mu_rolling.fill_(4.0e-3)
+        solver = SolverSteel(model, contact_friction_scale=0.0)
+        model.shape_material_mu_rolling.fill_(-0.5)
+        with self.assertRaisesRegex(ValueError, "shape_material_mu_rolling"):
+            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        model.shape_material_mu_rolling.fill_(4.0e-3)
+        solver = SolverSteel(model, contact_friction_scale=0.0)
+        with wp.ScopedCapture(model.device) as capture:
+            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        model.shape_material_mu_rolling.fill_(-0.5)
+        wp.capture_launch(capture.graph)
+        with self.assertRaisesRegex(RuntimeError, "enabled torsional or rolling coefficient"):
+            solver.check_constraint_capacity()
+        solver.snapshot_constraint_status()
+        with self.assertRaisesRegex(RuntimeError, "enabled torsional or rolling coefficient"):
+            solver.check_constraint_capacity(snapshot=True)
+
+    def test_free_body_torsion_edit_asks_for_a_new_solver(self):
+        """A notified torsional mode on a free sphere built without the rows says to construct a new solver."""
+        model, _ = _scene("sphere")
+        model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING))
+        solver = SolverSteel(model)
+        self.assertFalse(solver._free_rigid_angular_rows)
+        model.shape_material_friction_mode.fill_(int(_TORSIONAL))
+        with self.assertWarnsRegex(NewtonWarning, "spin rows only for the friction modes it was constructed with"):
+            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        self.assertTrue(SolverSteel(model)._free_rigid_angular_rows)
+
     def test_captured_angular_coefficient_overflow_is_reported(self):
         """Report a captured notification's overflowing torsional or rolling coefficient, as for sliding friction."""
         pattern = "enabled torsional or rolling coefficient"
@@ -2663,6 +2735,26 @@ def _first_contact_slots(builder: newton.ModelBuilder) -> tuple[int, bool]:
     return int(solver._contact_slots_needed.numpy()[0]), solver._free_rigid_angular_rows
 
 
+def _usd_sphere_on_ground():
+    """A USD stage with a ground box and a free 3 cm sphere resting on it; returns the stage and the sphere prim."""
+    from pxr import Usd, UsdGeom, UsdPhysics
+
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    UsdPhysics.Scene.Define(stage, "/physicsScene")
+    ground = UsdGeom.Cube.Define(stage, "/World/Ground")
+    ground.AddTranslateOp().Set((0.0, 0.0, -1.0))
+    UsdPhysics.CollisionAPI.Apply(ground.GetPrim())
+    body = UsdGeom.Xform.Define(stage, "/World/Ball")
+    body.AddTranslateOp().Set((0.0, 0.0, 0.0299))
+    UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+    sphere = UsdGeom.Sphere.Define(stage, "/World/Ball/Collider")
+    sphere.GetRadiusAttr().Set(0.03)
+    UsdPhysics.CollisionAPI.Apply(sphere.GetPrim())
+    return stage, sphere.GetPrim()
+
+
 @unittest.skipUnless(wp.is_cuda_available(), "Steel matrix-free requires CUDA")
 class TestFreeRigidAngularFrictionImport(unittest.TestCase):
     def test_mjcf_condim_selects_the_rows(self):
@@ -2714,32 +2806,51 @@ class TestFreeRigidAngularFrictionImport(unittest.TestCase):
                 self.assertEqual(rows, condim > 3)
 
     @requires("pxr.Usd")
-    def test_usd_legacy_steel_condim_selects_the_rows(self):
-        """Read a USD sphere's legacy ``newton:steel:condim`` as its friction mode, with a deprecation warning."""
-        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+    def test_usd_condim_keys_on_the_default_steel_import(self):
+        """With Steel's attributes registered, read mjc:condim, else the deprecated newton:steel:condim, as the mode."""
+        from pxr import Sdf
 
-        for condim, expected in _CONDIM_SLOTS.items():
-            with self.subTest(condim=condim):
-                stage = Usd.Stage.CreateInMemory()
-                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
-                UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-                UsdPhysics.Scene.Define(stage, "/physicsScene")
-                ground = UsdGeom.Cube.Define(stage, "/World/Ground")
-                ground.AddTranslateOp().Set((0.0, 0.0, -1.0))
-                UsdPhysics.CollisionAPI.Apply(ground.GetPrim())
-                body = UsdGeom.Xform.Define(stage, "/World/Ball")
-                body.AddTranslateOp().Set((0.0, 0.0, 0.0299))
-                UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
-                sphere = UsdGeom.Sphere.Define(stage, "/World/Ball/Collider")
-                sphere.GetRadiusAttr().Set(0.03)
-                UsdPhysics.CollisionAPI.Apply(sphere.GetPrim())
-                sphere.GetPrim().CreateAttribute("newton:steel:condim", Sdf.ValueTypeNames.Int).Set(condim)
-                builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-                with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "newton:steel:condim"):
-                    builder.add_usd(stage)
-                slots, rows = _first_contact_slots(builder)
-                self.assertEqual(slots, expected)
-                self.assertEqual(rows, condim > 3)
+        from newton._src.usd.schemas import SchemaResolverMjc, SchemaResolverNewton  # noqa: PLC0415
+
+        for keys, resolvers, expected, deprecated in (
+            ({"newton:steel:condim": 6}, None, 6, True),
+            ({"mjc:condim": 6}, None, 6, False),
+            ({"newton:steel:condim": 6, "mjc:condim": 3}, None, 3, False),
+            ({"mjc:condim": 6}, [SchemaResolverNewton(), SchemaResolverMjc()], 6, False),
+        ):
+            for condim in _CONDIM_SLOTS if len(keys) == 1 and "newton:steel:condim" in keys else (None,):
+                authored = {name: condim or value for name, value in keys.items()}
+                with self.subTest(keys=authored, resolvers=resolvers is not None):
+                    stage, sphere = _usd_sphere_on_ground()
+                    for name, value in authored.items():
+                        sphere.CreateAttribute(name, Sdf.ValueTypeNames.Int).Set(value)
+                    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+                    SolverSteel.register_custom_attributes(builder)
+                    options = {} if resolvers is None else {"schema_resolvers": resolvers}
+                    with warnings.catch_warnings(record=True) as seen:
+                        warnings.simplefilter("always")
+                        builder.add_usd(stage, **options)
+                    legacy = [w for w in seen if "newton:steel:condim" in str(w.message)]
+                    self.assertEqual(bool(legacy), deprecated)
+                    if legacy:
+                        self.assertTrue(issubclass(legacy[0].category, newton.NewtonDeprecationWarning))
+                    slots, rows = _first_contact_slots(builder)
+                    want = condim or expected
+                    self.assertEqual(slots, _CONDIM_SLOTS[want])
+                    self.assertEqual(rows, want > 3)
+
+    @requires("pxr.Usd")
+    def test_usd_legacy_steel_condim_needs_steel_registration(self):
+        """Leave a MuJoCo-only import of a legacy newton:steel:condim asset at the default sliding mode."""
+        from pxr import Sdf
+
+        stage, sphere = _usd_sphere_on_ground()
+        sphere.CreateAttribute("newton:steel:condim", Sdf.ValueTypeNames.Int).Set(6)
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_usd(stage)
+        model = builder.finalize()
+        np.testing.assert_array_equal(model.shape_material_friction_mode.numpy(), int(newton.ShapeFrictionMode.SLIDING))
 
 
 if __name__ == "__main__":
