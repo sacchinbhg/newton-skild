@@ -26,7 +26,7 @@ from newton._src.solvers.steel.kernels import (
     crba_fill_par_dof,
 )
 from newton.solvers import SolverSteel
-from newton.tests.steel._fixtures import _build_four_bar, printf_capture_is_reliable
+from newton.tests.steel._fixtures import _build_four_bar, free_body_torsion_ignored, printf_capture_is_reliable
 from newton.tests.unittest_utils import (
     StdOutCapture,
     add_function_test,
@@ -295,7 +295,8 @@ def _make_pipeline(model, options):
 
 def _run_hashes(model, options, steps, graph=False):
     """Simulate with deterministic collision and solver; return (hash, finite) per step or per graph replay."""
-    solver = SolverSteel(model, deterministic=RUN_TO_RUN, **options)
+    with free_body_torsion_ignored():
+        solver = SolverSteel(model, deterministic=RUN_TO_RUN, **options)
     pipeline = _make_pipeline(model, options)
     contacts = pipeline.contacts()
     state_0, state_1, control = model.state(), model.state(), model.control()
@@ -575,7 +576,8 @@ def _check_launches_replay(test, configurations):
     """Rerun every solver launch of 12 steps three times from a snapshot and require identical outputs."""
     for name, scene, options in configurations:
         with test.subTest(name):
-            solver = SolverSteel(scene, deterministic=RUN_TO_RUN, **options)
+            with free_body_torsion_ignored():
+                solver = SolverSteel(scene, deterministic=RUN_TO_RUN, **options)
             test.assertEqual(solver._sparse_mass_matrix_size is not None, name == "sparse")
             pipeline = _make_pipeline(scene, options)
             contacts = pipeline.contacts()

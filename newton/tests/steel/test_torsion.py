@@ -2742,18 +2742,19 @@ def test_propagation_prescribed_spin_turns_a_resting_sphere(test, device):
 def test_propagation_mixed_families_and_contact_lifecycle(test, device):
     """Solve dense and propagation torsion rows and free-body rows in one step, through contact loss and recovery."""
     model, spinner_q = _mixed_scene(device)
-    solver = SolverSteel(
-        model,
-        iterations=32,
-        velocity_iterations=0,
-        baumgarte=0.05,
-        cfm=0.0,
-        friction_anchor_beta=0.0,
-        articulation_constraint_max=64,
-        free_body_constraint_max=16,
-        propagation_same_articulation_rows=False,
-        **_PROPAGATION_TORSION,
-    )
+    with free_body_torsion_ignored():
+        solver = SolverSteel(
+            model,
+            iterations=32,
+            velocity_iterations=0,
+            baumgarte=0.05,
+            cfm=0.0,
+            friction_anchor_beta=0.0,
+            articulation_constraint_max=64,
+            free_body_constraint_max=16,
+            propagation_same_articulation_rows=False,
+            **_PROPAGATION_TORSION,
+        )
     pipeline = newton.CollisionPipeline(model, reduce_contacts=False, broad_phase="nxn", rigid_contact_max=256)
     contacts = pipeline.contacts()
     state, output = model.state(), model.state()
@@ -3286,18 +3287,19 @@ def test_colored_mixed_families_track_plain_through_the_contact_lifecycle(test, 
     runs = {}
     for response in ("propagation", "colored"):
         model, spinner_q = _mixed_scene(device)
-        solver = SolverSteel(
-            model,
-            iterations=32,
-            velocity_iterations=0,
-            baumgarte=0.05,
-            cfm=0.0,
-            friction_anchor_beta=0.0,
-            articulation_constraint_max=64,
-            free_body_constraint_max=16,
-            **_response(response),
-            contact_torsion_device=True,
-        )
+        with free_body_torsion_ignored():
+            solver = SolverSteel(
+                model,
+                iterations=32,
+                velocity_iterations=0,
+                baumgarte=0.05,
+                cfm=0.0,
+                friction_anchor_beta=0.0,
+                articulation_constraint_max=64,
+                free_body_constraint_max=16,
+                **_response(response),
+                contact_torsion_device=True,
+            )
         pipeline = newton.CollisionPipeline(model, reduce_contacts=False, broad_phase="nxn", rigid_contact_max=256)
         contacts = pipeline.contacts()
         state, output = model.state(), model.state()

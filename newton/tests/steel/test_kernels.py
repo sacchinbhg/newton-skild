@@ -33,6 +33,7 @@ from newton.tests.steel._fixtures import (
     _set_box_velocities,
     _trajectory,
     _tree,
+    free_body_torsion_ignored,
     set_torsion_radius,
     steel_mode_options,
 )
@@ -1976,7 +1977,8 @@ def test_torsion_rollback_drops_the_carried_kinematics(test, device):
     names = ("joint_q", "joint_qd", "body_q", "body_qd")
 
     def replays(reuse):
-        solver = SolverSteel(model, reuse_kinematics=reuse, contact_torsion_device=True)
+        with free_body_torsion_ignored():
+            solver = SolverSteel(model, reuse_kinematics=reuse, contact_torsion_device=True)
         test.assertEqual(solver.reuse_kinematics, reuse)
         states = [model.state(), model.state()]
         newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
@@ -2100,14 +2102,15 @@ def _build_chains_on_boxes(device):
 
 def _row_phase_rollout(model, *, reference=None, capture=False, **options):
     options = {"enable_joint_limits": True, "drive_mode": "rows", "articulation_constraint_max": _ROWS, **options}
-    solver = SolverSteel(
-        model,
-        solve_mode="serial",
-        iterations=12,
-        free_body_constraint_max=_ROWS,
-        deterministic=wp.DeterministicMode.RUN_TO_RUN,
-        **options,
-    )
+    with free_body_torsion_ignored():
+        solver = SolverSteel(
+            model,
+            solve_mode="serial",
+            iterations=12,
+            free_body_constraint_max=_ROWS,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            **options,
+        )
     prebuilt = set(solver._pgs_solve_mf_gs_kernels)
     if reference is not None:
         # Every launch takes one kernel built with these options, which reads the phase argument.
