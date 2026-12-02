@@ -774,6 +774,33 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                 messages = [str(w.message) for w in seen if issubclass(w.category, newton.NewtonWarning)]
                 self.assertEqual(any("applies torsional friction only" in m for m in messages), expected)
 
+    def test_torsion_warning_takes_a_world_partner_of_a_global_plane(self):
+        """A global plane without a radius is supplied by a hinged sphere's radius in world 0, and warns alone."""
+        torsional = newton.ShapeFrictionMode.SLIDING_TORSIONAL
+        inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+        pose = wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity())
+        for partner in (True, False):
+            builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            SolverSteel.register_custom_attributes(builder)
+            builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(friction_mode=torsional))
+            builder.begin_world()
+            sphere = builder.add_link(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+            joint = builder.add_joint_revolute(-1, sphere, axis=wp.vec3(1.0, 0.0, 0.0), parent_xform=pose)
+            builder.add_articulation([joint])
+            builder.add_shape_sphere(
+                sphere,
+                radius=_RADIUS,
+                cfg=newton.ModelBuilder.ShapeConfig(density=0.0, friction_mode=torsional, has_shape_collision=partner),
+                custom_attributes={"steel:min_torsional_patch_radius": 0.01},
+            )
+            builder.end_world()
+            model = builder.finalize()
+            with self.subTest(partner=partner), warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter("always", newton.NewtonWarning)
+                SolverSteel(model, iterations=8, contact_warmstart=False)
+                messages = [str(w.message) for w in seen if issubclass(w.category, newton.NewtonWarning)]
+                self.assertEqual(any("applies torsional friction only" in m for m in messages), not partner)
+
     def test_torsion_warning_needs_supported_geometry_on_both_shapes(self):
         """A hinged sphere's radius supplies its contact with a box floor but not with a triangle-mesh floor."""
         torsional = newton.ShapeFrictionMode.SLIDING_TORSIONAL

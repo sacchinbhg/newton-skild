@@ -397,9 +397,10 @@ def _has_unsupplied_pair(
             return True
         if rows_enabled or not np.any(lone):
             return False
-        # Enumerate only the worlds of the shapes that may have no candidate pair.
+        # Enumerate only the worlds of the shapes that may have no candidate pair; a global shape pairs with every world.
         world = topology.shape_world
-        pairs = topology.build_pairs(np.isin(world, np.unique(world[lone])) | (world < 0))
+        mask = None if np.any(world[lone] < 0) else np.isin(world, np.unique(world[lone])) | (world < 0)
+        pairs = topology.build_pairs(mask)
     if rows_enabled:
         return False
     paired = np.zeros(len(requested), dtype=bool)
