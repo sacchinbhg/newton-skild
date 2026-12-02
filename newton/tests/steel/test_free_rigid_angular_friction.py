@@ -1660,6 +1660,36 @@ class TestFreeRigidAngularFrictionOverrides(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "enabled torsional or rolling coefficient"):
             solver.check_constraint_capacity(snapshot=True)
 
+    def test_angular_validation_follows_generated_and_custom_contacts(self):
+        """Reject an invalid rolling material wherever a generated or caller-supplied contact uses it."""
+        model, _ = _scene("sphere")
+        model.shape_material_friction_mode.fill_(int(_ROLLING_ONLY))
+        model.shape_contact_pairs = wp.empty(0, dtype=wp.vec2i, device=model.device)
+        pairs = wp.array([[0, 1]], dtype=wp.vec2i, device=model.device)
+        for broad_phase in ("nxn", "sap", "explicit"):
+            with self.subTest(broad_phase=broad_phase):
+                model.shape_collision_group.assign([1, 2] if broad_phase == "explicit" else [1, 1])
+                model.shape_material_mu_rolling.fill_(0.002)
+                solver = SolverSteel(model, contact_friction_scale=4.0)
+                options = {"shape_pairs_filtered": pairs} if broad_phase == "explicit" else {}
+                pipeline = newton.CollisionPipeline(model, broad_phase=broad_phase, **options)
+                state, result, contacts = model.state(), model.state(), pipeline.contacts()
+                pipeline.collide(state, contacts)
+                self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+                with wp.ScopedCapture(model.device) as capture:
+                    solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+                model.shape_material_mu_rolling.fill_(1.0e38)
+                wp.capture_launch(capture.graph)
+                if broad_phase == "explicit":
+                    # Only the caller's pair list joins these groups. The first step consumes its coefficient.
+                    solver.check_constraint_capacity()
+                    solver.step(state, result, model.control(), contacts, 1.0 / 120.0)
+                else:
+                    with self.assertRaisesRegex(ValueError, "shape_material_mu_rolling"):
+                        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+                with self.assertRaisesRegex(RuntimeError, "enabled torsional or rolling coefficient"):
+                    solver.check_constraint_capacity()
+
     def test_free_body_torsion_edit_asks_for_a_new_solver(self):
         """A notified torsional mode on a free sphere built without the rows says to construct a new solver."""
         model, _ = _scene("sphere")
@@ -1883,14 +1913,22 @@ class TestFreeRigidAngularFrictionOverrides(unittest.TestCase):
         for name, mode in (("shape_material_mu_rolling", _ROLLING_ONLY), ("shape_material_mu_torsional", _TORSIONAL)):
             with self.subTest(name=name):
                 builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-                plane = builder.add_ground_plane()
-                for world_mode in (mode, newton.ShapeFrictionMode.SLIDING):
+                # Exercise both a shared floor with a local mode and a global mode limited by collision groups.
+                grouped = mode == _ROLLING_ONLY
+                plane = builder.add_ground_plane(
+                    cfg=builder.ShapeConfig(friction_mode=mode if grouped else newton.ShapeFrictionMode.SLIDING)
+                )
+                for world, world_mode in enumerate((mode, newton.ShapeFrictionMode.SLIDING)):
                     builder.begin_world()
                     body = builder.add_body(
                         xform=wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity()), mass=_MASS, inertia=inertia
                     )
                     builder.add_shape_sphere(
-                        body, radius=_RADIUS, cfg=newton.ModelBuilder.ShapeConfig(density=0.0, friction_mode=world_mode)
+                        body,
+                        radius=_RADIUS,
+                        cfg=newton.ModelBuilder.ShapeConfig(
+                            density=0.0, friction_mode=world_mode, collision_group=2 if grouped and world == 1 else 1
+                        ),
                     )
                     builder.end_world()
                 model = builder.finalize()
@@ -1906,6 +1944,24 @@ class TestFreeRigidAngularFrictionOverrides(unittest.TestCase):
                     solver.check_constraint_capacity()
                 np.testing.assert_array_equal(solver._shape_mu_invalid_world.numpy(), [True, False, True])
                 np.testing.assert_array_equal(solver._shape_friction_rejected.numpy(), [True, False, True])
+
+    def test_global_free_body_rejection_uses_its_solve_world(self):
+        """A global rolling body has one solve world even when it can touch planes in two model worlds."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity()))
+        shape = builder.add_shape_sphere(body, radius=_RADIUS, cfg=builder.ShapeConfig(friction_mode=_ROLLING_ONLY))
+        for _ in range(2):
+            builder.begin_world()
+            builder.add_ground_plane()
+            builder.end_world()
+        model = builder.finalize()
+        solver = SolverSteel(model, contact_friction_scale=4.0)
+        values = model.shape_material_mu_rolling.numpy()
+        values[shape] = 1.0e38
+        model.shape_material_mu_rolling.assign(values)
+        with self.assertRaisesRegex(ValueError, "shape_material_mu_rolling"):
+            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        np.testing.assert_array_equal(solver._shape_friction_rejected.numpy(), [True, False, True])
 
     def test_mode_warning_names_each_remedy_for_free_body_and_articulated_torsion(self):
         """A torsional edit on a free sphere and on a hinged sphere without a patch radius names both remedies."""

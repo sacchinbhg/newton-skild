@@ -3740,7 +3740,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._shape_mu_invalid_world = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=model.device)
         self._shape_friction_rejected = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=model.device)
         # First shape whose enabled torsional or rolling coefficient, scaled, is negative or not finite.
-        self._angular_mu_invalid = wp.full(1, _NO_INVALID_SHAPE, dtype=wp.int32, device=model.device)
+        self._angular_mu_invalid = wp.full(2, _NO_INVALID_SHAPE, dtype=wp.int32, device=model.device)
+        if self._free_rigid_angular_rows:
+            self._angular_status.invalid_components = wp.zeros(model.shape_count, dtype=wp.int32, device=model.device)
+            self._angular_status.shape_world = model.shape_world
+            self._angular_status.first_shape = self._angular_mu_invalid
+            self._angular_status.current_worlds = self._shape_mu_invalid_world
+            self._angular_status.rejected_worlds = self._shape_friction_rejected
         self._shape_restitution = wp.zeros(max(model.shape_count, 1), dtype=wp.float32, device=model.device)
         # Free-rigid angular coefficients, clamped; the kernels read them only when the rows are enabled.
         self._free_rigid_mu_torsional = wp.zeros(max(model.shape_count, 1), dtype=wp.float32, device=model.device)
@@ -3866,6 +3872,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         shape = int(self._shape_mu_invalid.numpy()[0])
         if shape != _NO_INVALID_SHAPE:
             raise ValueError(f"Steel: shape_material_mu * contact_friction_scale is not finite for shape {shape}")
+
+        if self._free_rigid_angular_rows:
+            for component, shape in zip(("torsional", "rolling"), self._angular_mu_invalid.numpy(), strict=True):
+                if shape != _NO_INVALID_SHAPE:
+                    raise ValueError(
+                        f"shape_material_mu_{component} * contact_friction_scale must be finite in float32 "
+                        f"and its coefficient non-negative for shape {shape}"
+                    )
 
     @property
     def _rebound_velocity_threshold(self) -> float:
@@ -9692,10 +9706,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         finite in float32, and for the worlds of such a shape until their :meth:`reset`, even after a
         later notification with finite coefficients. A global shape's ``shape_material_mu`` flags every world; its
         torsional or rolling coefficient flags the global entry and the worlds whose contacts take that component.
-        Such a notification
-        raises at once unless it was captured. The solver uses zero as the coefficient of each flagged shape
-        until a notification with finite coefficients, so discard the output of the flagged worlds since the
-        notification, repair the coefficients and :meth:`reset` those worlds. With
+        An eager notification raises as soon as a model collision pair can use an invalid coefficient. For custom
+        contacts that bypass those filters, the solver flags the affected worlds when it allocates the angular rows.
+        The solver uses zero for each flagged coefficient until a notification with finite coefficients. Discard
+        the output of the flagged worlds since the notification, repair the coefficients and :meth:`reset` those
+        worlds. With
         ``contact_torsion_device``, also raises if contact torsion rejected its input since
         the last :meth:`reset`; a failing captured step restored its output motion arrays to the
         input, while a failing eager step raised from :meth:`step`. Torsion rows dropped for
@@ -9763,7 +9778,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         shape = int(arrays["shape_friction_invalid"].numpy()[0])
         if shape != _NO_INVALID_SHAPE:
             raise RuntimeError(f"Steel: shape_material_mu * contact_friction_scale is not finite for shape {shape}.")
-        shape = int(arrays["angular_friction_invalid"].numpy()[0])
+        shape = int(arrays["angular_friction_invalid"].numpy().min())
         if shape != _NO_INVALID_SHAPE:
             raise RuntimeError(
                 f"Steel: an enabled torsional or rolling coefficient times contact_friction_scale is negative or not "
@@ -11917,7 +11932,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._contact_gap_limit,
                     self._friction_gap,
                     self._friction_patches.view,
-                    int(self._free_rigid_angular_rows),
+                    self._angular_status,
                     free_rigid_friction_modes(self),
                     self._free_rigid_mu_torsional,
                     self._free_rigid_mu_rolling,

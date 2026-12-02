@@ -7,6 +7,8 @@ from functools import cache
 import warp as wp
 
 from ...core.types import MAXVAL
+from ...geometry.broad_phase_common import is_pair_excluded, test_group_pair
+from ...geometry.flags import ShapeFlags
 from ...geometry.sdf_planar_recovery import MeshRecoveryData, active_recovery_contact, recovery_step_depth
 from ...sim import BodyFlags, JointType, ShapeFrictionMode
 from ...sim.articulation import (
@@ -5685,6 +5687,32 @@ def _has_torsion_radius(shape_a: int, shape_b: int, shape_torsion_radius: wp.arr
     return radius > 0.0
 
 
+@wp.struct
+class AngularFrictionStatus:
+    """Invalid material components and the worlds that could consume them."""
+
+    invalid_components: wp.array[int]
+    shape_world: wp.array[int]
+    first_shape: wp.array[int]
+    current_worlds: wp.array[wp.bool]
+    rejected_worlds: wp.array[wp.bool]
+
+
+@wp.func
+def _reject_angular_friction(status: AngularFrictionStatus, shape: int, components: int, world: int):
+    if components & FRICTION_TORSIONAL_BIT:
+        wp.atomic_min(status.first_shape, 0, shape)
+    if components & FRICTION_ROLLING_BIT:
+        wp.atomic_min(status.first_shape, 1, shape)
+    global_slot = status.current_worlds.shape[0] - 1
+    if status.shape_world[shape] < 0:
+        status.current_worlds[global_slot] = True
+        status.rejected_worlds[global_slot] = True
+    if world >= 0:
+        status.current_worlds[world] = True
+        status.rejected_worlds[world] = True
+
+
 @wp.func
 def _allocate_world_contact_slot(
     c: int,
@@ -5714,7 +5742,7 @@ def _allocate_world_contact_slot(
     contact_gap_limit: float,
     contact_friction_gap_limit: float,
     friction_patches: FrictionPatches,
-    free_rigid_angular: int,
+    angular_status: AngularFrictionStatus,
     shape_material_friction_mode: wp.array[wp.int32],
     free_rigid_mu_torsional: wp.array[float],
     free_rigid_mu_rolling: wp.array[float],
@@ -5751,7 +5779,7 @@ def _allocate_world_contact_slot(
 
     A contact reserves one normal row, plus two adjacent friction rows when its gap
     is within the friction gap threshold and, with friction patches, when it is one
-    of its region's friction anchors. With ``free_rigid_angular``, a free-body contact with
+    of its region's friction anchors. With free-body angular rows enabled, a free-body contact with
     friction also reserves a rolling pair and a spin row for its positive pair coefficients,
     on the first anchor of its patch, also when it routes to the propagation rows. With ``torsion_spares``,
     a propagation contact that is not
@@ -5882,10 +5910,19 @@ def _allocate_world_contact_slot(
         slots_needed = 3
         # A friction patch carries one set of angular rows, on its first anchor, with the patch's whole budget.
         if (
-            free_rigid_angular != 0
+            angular_status.invalid_components
             and free_body_pair
             and (friction_patches.enabled == 0 or _first_patch_anchor(friction_patches, c))
         ):
+            # A caller can supply contacts outside the model's broad-phase filters.
+            for side in range(2):
+                shape = shape_a if side == 0 else shape_b
+                if shape >= 0 and angular_status.invalid_components[shape] != 0:
+                    invalid = angular_status.invalid_components[shape] & contact_friction_mode(
+                        shape_material_friction_mode, shape_a, shape_b
+                    )
+                    if invalid != 0:
+                        _reject_angular_friction(angular_status, shape, invalid, world)
             torsional, rolling = free_rigid_angular_friction_coefficients(
                 contact_shape0[c],
                 contact_shape1[c],
@@ -5983,7 +6020,7 @@ def allocate_world_contact_slots(
     contact_gap_limit: float,
     contact_friction_gap_limit: float,
     friction_patches: FrictionPatches,
-    free_rigid_angular: int,
+    angular_status: AngularFrictionStatus,
     shape_material_friction_mode: wp.array[wp.int32],
     free_rigid_mu_torsional: wp.array[float],
     free_rigid_mu_rolling: wp.array[float],
@@ -6059,7 +6096,7 @@ def allocate_world_contact_slots(
             contact_gap_limit,
             contact_friction_gap_limit,
             friction_patches,
-            free_rigid_angular,
+            angular_status,
             shape_material_friction_mode,
             free_rigid_mu_torsional,
             free_rigid_mu_rolling,
@@ -8016,118 +8053,92 @@ def build_mf_contact_rows(
 
 
 @wp.kernel
-def mark_free_rigid_angular_components(
-    shape_material_friction_mode: wp.array[wp.int32],
-    has_friction_mode: int,
-    shape_world: wp.array[wp.int32],
-    world_count: int,
-    shape_on_route: wp.array[wp.int32],
-    shape_flags: wp.array[wp.int32],
-    shape_variant_row: wp.array[wp.bool],
-    has_variant_rows: int,
-    collide_flags: int,
-    # outputs
-    enabled: wp.array2d[wp.int32],
-    shape_active: wp.array[wp.int32],
-):
-    """Mark per world the components a shape's mode enables: ``enabled[world, 0]`` torsional, ``[world, 1]`` rolling.
-
-    Only shapes that can touch a free-body row count (``shape_active``): on the free-body route and, in a body-variant
-    row, colliding. Row ``world_count`` holds the global shapes' modes; row ``world_count + 1`` is set when any does.
-    """
-    shape = wp.tid()
-    active = shape_on_route[shape] != 0
-    if active and has_variant_rows != 0 and shape_variant_row[shape]:
-        active = (shape_flags[shape] & collide_flags) != 0
-    shape_active[shape] = int(active)
-    if not active:
-        return
-    mode = int(ShapeFrictionMode.SLIDING)
-    if has_friction_mode != 0:
-        mode = shape_material_friction_mode[shape]
-    world = shape_world[shape]
-    if world < 0:
-        world = world_count
-    for component in range(2):
-        bit = FRICTION_TORSIONAL_BIT
-        if component == 1:
-            bit = FRICTION_ROLLING_BIT
-        if (mode & bit) != 0:
-            wp.atomic_max(enabled, world, component, 1)
-            wp.atomic_max(enabled, world_count + 1, component, 1)
-
-
-@wp.kernel
 def clamp_free_rigid_angular_coefficients(
     shape_mu_torsional: wp.array[float],
     shape_mu_rolling: wp.array[float],
     scale: float,
-    enabled: wp.array2d[wp.int32],
-    shape_active: wp.array[wp.int32],
     torsional_overridden: int,
     rolling_overridden: int,
-    shape_world: wp.array[wp.int32],
-    world_count: int,
-    # outputs
+    modes: wp.array[int],
+    body_on_route: wp.array[int],
+    body_has_response: wp.array[int],
+    body_world: wp.array[int],
+    body_flags: wp.array[int],
+    flags: wp.array[int],
+    body: wp.array[int],
+    groups: wp.array[int],
+    world_start: wp.array[int],
+    excluded: wp.array[wp.vec2i],
+    status: AngularFrictionStatus,
     free_rigid_mu_torsional: wp.array[float],
     free_rigid_mu_rolling: wp.array[float],
-    angular_mu_invalid: wp.array[wp.int32],
-    shape_mu_invalid_world: wp.array[wp.bool],
-    shape_friction_rejected: wp.array[wp.bool],
 ):
-    """Write each shape's torsional and rolling coefficients [m] times ``scale``, zero if negative or non-finite.
-
-    A coefficient that is negative, or not finite once scaled, is flagged on an active shape when no override replaces
-    it and a mode enables its component in the shape's world or on a global shape; a global shape flags the worlds
-    where its component is enabled, all of them when a global shape enables it.
-    """
+    """Scale the material. Only invalid inputs need a search for contacts that could use them."""
     shape = wp.tid()
-    world = shape_world[shape]
-    torsional_raw = shape_mu_torsional[shape]
-    rolling_raw = shape_mu_rolling[shape]
-    torsional = torsional_raw * scale
-    rolling = rolling_raw * scale
-    rejected = False
-    rejected_components = wp.vec2i(0, 0)
-    for component in range(2):
-        raw = torsional_raw
-        value = torsional
-        overridden = torsional_overridden
-        if component == 1:
-            raw = rolling_raw
-            value = rolling
-            overridden = rolling_overridden
-        if not wp.isfinite(value) or raw < 0.0 or value < 0.0:
-            active = enabled[world_count, component] != 0
-            if world >= 0:
-                active = active or enabled[world, component] != 0
-            else:
-                active = enabled[world_count + 1, component] != 0
-            if active and overridden == 0 and shape_active[shape] != 0:
-                rejected = True
-                rejected_components[component] = 1
-            if component == 0:
-                torsional = 0.0
-            else:
-                rolling = 0.0
-    if rejected:
-        wp.atomic_min(angular_mu_invalid, 0, shape)
-        if world >= 0:
-            shape_mu_invalid_world[world] = True
-            shape_friction_rejected[world] = True
-        else:
-            # A global shape reaches the worlds whose contacts take its rejected component.
-            for entry in range(world_count + 1):
-                reached = entry == world_count
-                for component in range(2):
-                    if rejected_components[component] != 0:
-                        if enabled[world_count, component] != 0 or enabled[entry, component] != 0:
-                            reached = True
-                if reached:
-                    shape_mu_invalid_world[entry] = True
-                    shape_friction_rejected[entry] = True
+    torsional = shape_mu_torsional[shape] * scale
+    rolling = shape_mu_rolling[shape] * scale
+    invalid = int(0)
+    if not wp.isfinite(torsional) or shape_mu_torsional[shape] < 0.0:
+        torsional = 0.0
+        if not torsional_overridden:
+            invalid = invalid | FRICTION_TORSIONAL_BIT
+    if not wp.isfinite(rolling) or shape_mu_rolling[shape] < 0.0:
+        rolling = 0.0
+        if not rolling_overridden:
+            invalid = invalid | FRICTION_ROLLING_BIT
     free_rigid_mu_torsional[shape] = torsional
     free_rigid_mu_rolling[shape] = rolling
+    status.invalid_components[shape] = invalid
+    if invalid == 0 or (flags[shape] & ShapeFlags.COLLIDE_SHAPES) == 0:
+        return
+    owner = body[shape]
+    if owner >= 0 and body_on_route[owner] == 0:
+        return
+    owner_world = int(-1)
+    if owner >= 0 and body_has_response[owner] != 0:
+        owner_world = wp.max(0, body_world[owner])
+    responds = owner_world >= 0 and (body_flags[owner] & BodyFlags.KINEMATIC) == 0
+
+    # Local shapes can meet their own world and the globals at either end of the shape array.
+    world = status.shape_world[shape]
+    for segment in range(3):
+        start = int(0)
+        end = flags.shape[0]
+        if world < 0:
+            if segment != 0:
+                break
+        elif segment == 0:
+            start = world_start[world]
+            end = world_start[world + 1]
+        elif segment == 1:
+            end = world_start[0]
+        else:
+            start = world_start[world_start.shape[0] - 2]
+        for partner in range(start, end):
+            other = body[partner]
+            if (
+                owner == other
+                or (other >= 0 and body_on_route[other] == 0)
+                or (flags[partner] & ShapeFlags.COLLIDE_SHAPES) == 0
+                or not test_group_pair(groups[shape], groups[partner])
+            ):
+                continue
+            partner_world = int(-1)
+            if other >= 0 and body_has_response[other] != 0:
+                partner_world = wp.max(0, body_world[other])
+            if not responds and (partner_world < 0 or (body_flags[other] & BodyFlags.KINEMATIC) != 0):
+                continue
+            # Two bodies with response DOFs in different solve worlds cannot allocate a contact row.
+            if owner_world >= 0 and partner_world >= 0 and owner_world != partner_world:
+                continue
+            used = invalid & contact_friction_mode(modes, shape, partner)
+            if used != 0:
+                pair = wp.vec2i(wp.min(shape, partner), wp.max(shape, partner))
+                if not is_pair_excluded(pair, excluded, excluded.shape[0]):
+                    solve_world = wp.max(owner_world, partner_world)
+                    _reject_angular_friction(status, shape, used, solve_world)
+                    if world >= 0 and owner_world >= 0 and used == invalid:
+                        return
 
 
 @wp.kernel
