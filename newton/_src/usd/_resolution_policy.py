@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from ..exceptions import NewtonWarning
 from ..sim.enums import FRICTION_TORSIONAL_BIT, JointTargetMode, ShapeFrictionMode, friction_mode_from_condim
 from ..solvers.mujoco.constants import SOLREF_MODE_FORCE_SPACE, SOLREF_MODE_MJCF_DEFAULT, SOLREF_MODE_RAW
+from ..utils.deprecation import warn_deprecation
 from . import utils as usd
 from .schema_resolver import PrimType, SchemaResolver, SchemaResolverManager
 
@@ -428,6 +429,15 @@ def _resolve_shape_friction_mode(
     condim = shape_custom_attrs.get("mujoco:condim")
     if mode is None and condim is not None:
         mode = friction_mode_from_condim(int(condim))
+    if mode is None:
+        # SolverSteel's former per-shape selector names the same components as MuJoCo's condim.
+        legacy = prim.GetAttribute("newton:steel:condim")
+        if legacy and legacy.HasAuthoredValue():
+            mode = friction_mode_from_condim(int(legacy.Get()))
+            warn_deprecation(
+                f"newton:steel:condim on {prim.GetPath()} is deprecated and read as the shape's friction mode; "
+                "author mjc:condim instead."
+            )
     mode = int(defaults.friction_mode) if mode is None else int(mode)
     # MuJoCo colliders select friction components by mjc:condim alone; converters
     # author MuJoCo's friction coefficients on their materials regardless.
