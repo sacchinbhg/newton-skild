@@ -397,10 +397,8 @@ def _has_unsupplied_pair(
             return True
         if rows_enabled or not np.any(lone):
             return False
-        # Enumerate only the worlds of the shapes that may have no candidate pair; a global shape pairs with every world.
-        world = topology.shape_world
-        mask = None if np.any(world[lone] < 0) else np.isin(world, np.unique(world[lone])) | (world < 0)
-        pairs = topology.build_pairs(mask)
+        shapes = np.flatnonzero(lone)
+        return bool(np.any(_candidate_partner_counts(topology, shapes) == 0))
     if rows_enabled:
         return False
     paired = np.zeros(len(requested), dtype=bool)
@@ -419,3 +417,75 @@ def _route_body_mask(solver) -> np.ndarray:
         safe = np.maximum(body_art, 0)
         route[: model.body_count] = (body_art < 0) | (response[safe] == 0) | (free[safe] != 0)
     return route
+
+
+def _candidate_partner_counts(topology, shapes: np.ndarray) -> np.ndarray:
+    """Count the candidate pair partners of ``shapes`` from per-world, group and body counts, without building pairs.
+
+    Follows the topology's pair rules: both shapes collide, different bodies, compatible worlds and groups, no filter.
+    """
+    active = topology._active()
+    world, group, body = topology.shape_world, topology.shape_group, topology.shape_body
+    population = np.flatnonzero(active)
+    queries = shapes[active[shapes]]
+    counts = np.zeros(len(shapes), dtype=np.int64)
+    if not len(queries):
+        return counts
+    # Every candidate in compatible worlds and groups, minus those on the query's own body (which include itself).
+    everywhere = np.zeros(len(body), dtype=np.int64)
+    own_body = body.astype(np.int64) + 2
+    compatible = _compatible_counts(world, group, everywhere, population, queries)
+    compatible -= _compatible_counts(world, group, own_body, population, queries)
+    first, second = topology._active_filters(active)
+    filtered = np.bincount(np.concatenate((first, second)), minlength=len(body))
+    counts[active[shapes]] = compatible - filtered[queries]
+    return counts
+
+
+def _compatible_counts(world, group, scope, population, queries) -> np.ndarray:
+    """Count the ``population`` shapes in each query's ``scope`` whose world and collision group pair with it.
+
+    A global shape (world -1) pairs with every world; a positive group pairs with itself and the negative groups, a
+    negative group with every group but itself.
+    """
+    if not len(population):
+        return np.zeros(len(queries), dtype=np.int64)
+    groups = np.unique(group[np.concatenate((population, queries))])
+    # World slots: world w at w + 1 (globals at 0), and one more slot that sums every world.
+    every = int(world.max()) + 2
+    slots = every + 1
+    # Rows: each group, then all negative groups, then every shape.
+    negative, total = len(groups), len(groups) + 1
+    rows = len(groups) + 2
+
+    def code(shapes, slot, row):
+        return (scope[shapes].astype(np.int64) * slots + slot) * rows + row
+
+    member = np.searchsorted(groups, group[population])
+    is_negative = group[population] < 0
+    keys = []
+    for slot in (world[population] + 1, np.full(len(population), every)):
+        keys += [
+            code(population, slot, member),
+            code(population[is_negative], slot[is_negative], negative),
+            code(population, slot, total),
+        ]
+    values, sizes = np.unique(np.concatenate(keys), return_counts=True)
+
+    def count(slot, row):
+        target = code(queries, slot, row)
+        index = np.minimum(np.searchsorted(values, target), len(values) - 1)
+        return np.where(values[index] == target, sizes[index], 0)
+
+    query_member = np.searchsorted(groups, group[queries])
+    positive = group[queries] > 0
+    query_world = world[queries]
+    counts = np.zeros(len(queries), dtype=np.int64)
+    # A local query pairs with its own world and the globals; a global query with every world.
+    for slot, used in (
+        (np.where(query_world < 0, every, query_world + 1), True),
+        (np.zeros_like(query_world), query_world >= 0),
+    ):
+        same = count(slot, query_member)
+        counts += np.where(used, np.where(positive, same + count(slot, negative), count(slot, total) - same), 0)
+    return counts

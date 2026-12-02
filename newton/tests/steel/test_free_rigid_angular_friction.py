@@ -13,8 +13,11 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.geometry.flags import ShapeFlags
+from newton._src.sim.shape_contact_pairs import _ShapeContactPairs
 from newton._src.solvers.steel import solver_steel
 from newton._src.solvers.steel._testing import kernel_overrides
+from newton._src.solvers.steel.contact_angular_friction import _candidate_partner_counts
 from newton._src.solvers.steel.friction_patches import FrictionPatches
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -800,6 +803,39 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                 SolverSteel(model, iterations=8, contact_warmstart=False)
                 messages = [str(w.message) for w in seen if issubclass(w.category, newton.NewtonWarning)]
                 self.assertEqual(any("applies torsional friction only" in m for m in messages), not partner)
+
+    def test_torsion_warning_finds_a_partner_without_building_pairs(self):
+        """A global plane's one partner among many unrelated shapes is found without building the candidate pairs."""
+        torsional = newton.ShapeFrictionMode.SLIDING_TORSIONAL
+        inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+        pose = wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity())
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverSteel.register_custom_attributes(builder)
+        builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(friction_mode=torsional))
+        sphere = builder.add_link(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+        joint = builder.add_joint_revolute(-1, sphere, axis=wp.vec3(1.0, 0.0, 0.0), parent_xform=pose)
+        builder.add_articulation([joint])
+        builder.add_shape_sphere(
+            sphere,
+            radius=_RADIUS,
+            cfg=newton.ModelBuilder.ShapeConfig(density=0.0, friction_mode=torsional),
+            custom_attributes={"steel:min_torsional_patch_radius": 0.01},
+        )
+        # Two compounds in another collision group: their cross pairs grow quadratically and do not involve the plane.
+        other = newton.ModelBuilder.ShapeConfig(collision_group=2)
+        for x in (2.0, 4.0):
+            body = builder.add_body(xform=wp.transform((x, 0.0, 1.0), wp.quat_identity()))
+            for k in range(300):
+                builder.add_shape_sphere(
+                    body, xform=wp.transform((0.0, 0.0, 0.01 * k), wp.quat_identity()), radius=0.05, cfg=other
+                )
+        model = builder.finalize()
+        with (
+            mock.patch.object(_ShapeContactPairs, "build_pairs", side_effect=AssertionError("built the pairs")),
+            warnings.catch_warnings(),
+        ):
+            warnings.simplefilter("error", newton.NewtonWarning)
+            SolverSteel(model, iterations=8, contact_warmstart=False)
 
     def test_torsion_warning_needs_supported_geometry_on_both_shapes(self):
         """A hinged sphere's radius supplies its contact with a box floor but not with a triangle-mesh floor."""
@@ -1982,6 +2018,30 @@ def test_parent_wrench_reads_only_the_contact_row_family(test, device):
         np.testing.assert_allclose(
             wrench.numpy()[0], [0.0, 0.0, 0.0, 0.0, 0.0, -1.0], atol=1e-6, err_msg=f"path {path}"
         )
+
+
+class TestCandidatePartnerCounts(unittest.TestCase):
+    def test_counts_match_the_built_pairs(self):
+        """Count each shape's candidate partners as the built pairs do, over random worlds, groups, bodies and filters."""
+        rng = np.random.default_rng(7)
+        for trial in range(200):
+            count, worlds = int(rng.integers(1, 40)), int(rng.integers(1, 4))
+            filters = set()
+            for _ in range(int(rng.integers(0, 6))):
+                a, b = sorted(int(v) for v in rng.integers(0, count, 2))
+                if a != b:
+                    filters.add((a << 32) | b)
+            topology = _ShapeContactPairs(
+                rng.integers(-1, 8, count),
+                rng.integers(-1, worlds, count),
+                rng.choice([-2, -1, 0, 1, 2, 3], count),
+                np.where(rng.random(count) < 0.85, int(ShapeFlags.COLLIDE_SHAPES), 0),
+                np.array(sorted(filters), dtype=np.int64),
+                worlds,
+            )
+            expected = np.bincount(topology.build_pairs().ravel(), minlength=count)
+            with self.subTest(trial=trial):
+                np.testing.assert_array_equal(_candidate_partner_counts(topology, np.arange(count)), expected)
 
 
 class TestFreeRigidAngularRowBuilder(unittest.TestCase):
