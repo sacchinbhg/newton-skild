@@ -423,7 +423,7 @@ def _resolve_shape_friction_mode(
     """Select the shape's friction mode, raised by authored torsion radii and material coefficients.
 
     With SolverSteel's attributes registered, ``mjc:condim`` selects the mode without the MuJoCo resolver, and the
-    deprecated ``newton:steel:condim`` selects it when ``mjc:condim`` is not authored.
+    deprecated ``newton:steel:condim`` selects it when ``mjc:condim`` has no default-time value.
 
     A positive torsional patch radius ``r`` [m] also sets ``shape_contact["mu_torsional"]``
     to ``mu * r`` unless the material authors a Newton torsional coefficient.
@@ -435,12 +435,13 @@ def _resolve_shape_friction_mode(
         mode = friction_mode_from_condim(int(condim))
     if mode is None and steel_registered:
         # SolverSteel reads mjc:condim itself, and its former per-shape selector names the same components.
-        canonical = prim.GetAttribute("mjc:condim")
-        legacy = prim.GetAttribute("newton:steel:condim")
-        if canonical and canonical.HasAuthoredValue():
-            mode = friction_mode_from_condim(int(canonical.Get()))
-        elif legacy and legacy.HasAuthoredValue():
-            mode = friction_mode_from_condim(int(legacy.Get()))
+        # A key with only time samples has no value at the default time and reads as absent, as in the resolvers.
+        canonical = usd.get_attribute(prim, "mjc:condim")
+        legacy = usd.get_attribute(prim, "newton:steel:condim")
+        if canonical is not None:
+            mode = friction_mode_from_condim(int(canonical))
+        elif legacy is not None:
+            mode = friction_mode_from_condim(int(legacy))
             warn_deprecation(
                 f"newton:steel:condim on {prim.GetPath()} is deprecated and read as the shape's friction mode; "
                 "author mjc:condim with the same value instead."

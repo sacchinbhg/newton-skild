@@ -2840,6 +2840,30 @@ class TestFreeRigidAngularFrictionImport(unittest.TestCase):
                     self.assertEqual(rows, want > 3)
 
     @requires("pxr.Usd")
+    def test_usd_condim_without_a_default_value_reads_as_absent(self):
+        """A time-sampled mjc:condim without a default value is absent; a static legacy key then selects the mode."""
+        from pxr import Sdf, Usd
+
+        from newton._src.usd.schemas import SchemaResolverMjc, SchemaResolverNewton  # noqa: PLC0415
+
+        for legacy, resolvers in itertools.product((None, 6), (None, [SchemaResolverNewton(), SchemaResolverMjc()])):
+            with self.subTest(legacy=legacy, resolvers=resolvers is not None):
+                stage, sphere = _usd_sphere_on_ground()
+                sphere.CreateAttribute("mjc:condim", Sdf.ValueTypeNames.Int).Set(6, Usd.TimeCode(1))
+                if legacy is not None:
+                    sphere.CreateAttribute("newton:steel:condim", Sdf.ValueTypeNames.Int).Set(legacy)
+                builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+                SolverSteel.register_custom_attributes(builder)
+                options = {} if resolvers is None else {"schema_resolvers": resolvers}
+                with warnings.catch_warnings(record=True) as seen:
+                    warnings.simplefilter("always")
+                    builder.add_usd(stage, **options)
+                self.assertEqual(any("newton:steel:condim" in str(w.message) for w in seen), legacy is not None)
+                modes = builder.finalize().shape_material_friction_mode.numpy()
+                want = _SLIDING if legacy is None else _ROLLING_MODE
+                self.assertEqual(int(modes.max()), int(want))
+
+    @requires("pxr.Usd")
     def test_usd_legacy_steel_condim_needs_steel_registration(self):
         """Leave a MuJoCo-only import of a legacy newton:steel:condim asset at the default sliding mode."""
         from pxr import Sdf
