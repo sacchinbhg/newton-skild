@@ -737,12 +737,13 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                 fresh = _trajectory("sphere", 0.0, friction_mode=end, **options)
                 np.testing.assert_array_equal(edited[0], fresh[0])
                 np.testing.assert_array_equal(edited[1], fresh[1])
-        # A solver built without the rows keeps sliding friction after the same edit.
+        # A solver built without the rows keeps sliding friction after the same edit, and warns about it.
         model, _ = _scene("sphere")
         model.shape_material_friction_mode.fill_(int(none))
         solver = SolverSteel(model)
         model.shape_material_friction_mode.fill_(int(rolling))
-        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        with self.assertWarnsRegex(NewtonWarning, "does not support rolling friction"):
+            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
         self.assertFalse(solver._free_rigid_angular_rows)
 
     def test_friction_mode_warning_counts_the_angular_rows(self):
@@ -938,7 +939,7 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
             warnings.simplefilter("error", newton.NewtonWarning)
             solver = SolverSteel(model, iterations=8, contact_warmstart=False)
         flags = model.select_body_variants(wp.array([1], dtype=wp.int32, device=model.device))
-        with self.assertWarnsRegex(newton.NewtonWarning, "applies torsional friction only"):
+        with self.assertWarnsRegex(newton.NewtonWarning, "applies torsional friction"):
             solver.notify_model_changed(flags)
 
     def test_torsion_warning_needs_supported_geometry_on_both_shapes(self):
@@ -1257,12 +1258,13 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         model.shape_material_mu_rolling.fill_(-1.0)
         SolverSteel(model)
         model.shape_material_mu_rolling.fill_(0.0)
-        # A solver built without the rows ignores later mode edits.
+        # A solver built without the rows ignores later mode edits, and the notification warns about them.
         model.shape_material_friction_mode.fill_(int(_SLIDING))
         solver = SolverSteel(model)
-        for mode in (4, int(_ROLLING_MODE)):
+        for mode, message in ((4, "applies torsional friction"), (int(_ROLLING_MODE), "does not support rolling")):
             model.shape_material_friction_mode.fill_(mode)
-            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+            with self.assertWarnsRegex(NewtonWarning, message):
+                solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
         self.assertFalse(solver._free_rigid_angular_rows)
 
     def test_contact_friction_scale_scales_both_angular_coefficients(self):
