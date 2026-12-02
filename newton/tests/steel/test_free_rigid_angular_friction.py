@@ -941,6 +941,11 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         flags = model.select_body_variants(wp.array([1], dtype=wp.int32, device=model.device))
         with self.assertWarnsRegex(newton.NewtonWarning, "applies torsional friction"):
             solver.notify_model_changed(flags)
+        # Switching back to the primitive restores the torsion row and stays quiet.
+        flags = model.select_body_variants(wp.array([0], dtype=wp.int32, device=model.device))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            solver.notify_model_changed(flags)
 
     def test_torsion_warning_needs_supported_geometry_on_both_shapes(self):
         """A hinged sphere's radius supplies its contact with a box floor but not with a triangle-mesh floor."""
@@ -1501,6 +1506,61 @@ class TestFreeRigidAngularFrictionOverrides(unittest.TestCase):
         solver = SolverSteel(model, free_rigid_rolling_friction=1.0e-3)
         self.assertEqual(solver.free_rigid_rolling_friction, 1.0e-3)
         self.assertIsNone(solver.free_rigid_torsional_friction)
+
+    def test_explicit_overrides_are_checked_without_free_bodies(self):
+        """Check an override's float32 range and its options on a model whose only body is a hinged link."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        builder.add_ground_plane()
+        pose = wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity())
+        inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+        link = builder.add_link(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+        joint = builder.add_joint_revolute(-1, link, axis=wp.vec3(1.0, 0.0, 0.0), parent_xform=pose)
+        builder.add_articulation([joint])
+        builder.add_shape_sphere(link, radius=_RADIUS, cfg=newton.ModelBuilder.ShapeConfig(density=0.0))
+        model = builder.finalize()
+        with self.assertRaisesRegex(NotImplementedError, "require CUDA"):
+            SolverSteel(model, free_rigid_rolling_friction=0.01, friction_mode="bisection", friction_anchor_beta=0.0)
+        with self.assertRaisesRegex(ValueError, r"free_rigid_rolling_friction \* contact"):
+            SolverSteel(model, contact_friction_scale=1.0e9, free_rigid_rolling_friction=1.0e32)
+        self.assertFalse(SolverSteel(model, free_rigid_rolling_friction=0.01)._free_rigid_angular_rows)
+
+    def test_override_replaces_an_overflowing_material_coefficient(self):
+        """Accept a material coefficient that overflows once scaled when an override replaces it."""
+        model, _ = _scene("sphere")
+        model.shape_material_friction_mode.fill_(int(_ROLLING_ONLY))
+        model.shape_material_mu_rolling.fill_(1.0e30)
+        solver = SolverSteel(model, contact_friction_scale=1.0e10, free_rigid_rolling_friction=2.0e-13)
+        np.testing.assert_allclose(solver._free_rigid_mu_rolling.numpy()[: model.shape_count], 2.0e-3, rtol=1.0e-6)
+        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        solver.check_constraint_capacity()
+        with self.assertRaisesRegex(ValueError, r"shape_material_mu_rolling \* contact_friction_scale"):
+            SolverSteel(model, contact_friction_scale=1.0e10)
+
+    def test_captured_angular_coefficient_overflow_is_reported(self):
+        """Report a captured notification's overflowing torsional or rolling coefficient, as for sliding friction."""
+        pattern = "enabled torsional or rolling coefficient"
+        for name in ("shape_material_mu_torsional", "shape_material_mu_rolling"):
+            with self.subTest(name=name):
+                model, _ = _scene("sphere")
+                model.shape_material_friction_mode.fill_(int(_ROLLING_MODE))
+                model.shape_material_mu_torsional.fill_(2.0e-3)
+                model.shape_material_mu_rolling.fill_(4.0e-3)
+                solver = SolverSteel(model, contact_friction_scale=1.0e10)
+                with wp.ScopedCapture(model.device) as capture:
+                    solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+                getattr(model, name).fill_(1.0e30)
+                wp.capture_launch(capture.graph)
+                with self.assertRaisesRegex(RuntimeError, pattern):
+                    solver.check_constraint_capacity()
+                solver.snapshot_constraint_status()
+                with self.assertRaisesRegex(RuntimeError, pattern):
+                    solver.check_constraint_capacity(snapshot=True)
+                getattr(model, name).fill_(2.0e-3)
+                wp.capture_launch(capture.graph)
+                with self.assertRaisesRegex(RuntimeError, "scaled shape friction was not finite in worlds"):
+                    solver.check_constraint_capacity()
+                solver.reset(model.state())
+                solver.check_constraint_capacity()
 
 
 _PROPAGATION = {"articulated_contact_response": "propagation"}
@@ -2586,6 +2646,34 @@ class TestFreeRigidAngularFrictionImport(unittest.TestCase):
                 sphere.GetPrim().CreateAttribute("mjc:condim", Sdf.ValueTypeNames.Int).Set(condim)
                 builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
                 builder.add_usd(stage, schema_resolvers=[SchemaResolverNewton(), SchemaResolverMjc()])
+                slots, rows = _first_contact_slots(builder)
+                self.assertEqual(slots, expected)
+                self.assertEqual(rows, condim > 3)
+
+    @requires("pxr.Usd")
+    def test_usd_legacy_steel_condim_selects_the_rows(self):
+        """Read a USD sphere's legacy ``newton:steel:condim`` as its friction mode, with a deprecation warning."""
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        for condim, expected in _CONDIM_SLOTS.items():
+            with self.subTest(condim=condim):
+                stage = Usd.Stage.CreateInMemory()
+                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+                UsdPhysics.Scene.Define(stage, "/physicsScene")
+                ground = UsdGeom.Cube.Define(stage, "/World/Ground")
+                ground.AddTranslateOp().Set((0.0, 0.0, -1.0))
+                UsdPhysics.CollisionAPI.Apply(ground.GetPrim())
+                body = UsdGeom.Xform.Define(stage, "/World/Ball")
+                body.AddTranslateOp().Set((0.0, 0.0, 0.0299))
+                UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                sphere = UsdGeom.Sphere.Define(stage, "/World/Ball/Collider")
+                sphere.GetRadiusAttr().Set(0.03)
+                UsdPhysics.CollisionAPI.Apply(sphere.GetPrim())
+                sphere.GetPrim().CreateAttribute("newton:steel:condim", Sdf.ValueTypeNames.Int).Set(condim)
+                builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+                with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "newton:steel:condim"):
+                    builder.add_usd(stage)
                 slots, rows = _first_contact_slots(builder)
                 self.assertEqual(slots, expected)
                 self.assertEqual(rows, condim > 3)

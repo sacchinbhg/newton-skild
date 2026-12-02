@@ -3736,6 +3736,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Worlds of the shapes the last refresh flagged, and of those flagged since each world's reset.
         self._shape_mu_invalid_world = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=model.device)
         self._shape_friction_rejected = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=model.device)
+        # First shape whose enabled torsional or rolling coefficient, scaled, is negative or not finite.
+        self._angular_mu_invalid = wp.full(1, _NO_INVALID_SHAPE, dtype=wp.int32, device=model.device)
         self._shape_restitution = wp.zeros(max(model.shape_count, 1), dtype=wp.float32, device=model.device)
         # Free-rigid angular coefficients, clamped; the kernels read them only when the rows are enabled.
         self._free_rigid_mu_torsional = wp.zeros(max(model.shape_count, 1), dtype=wp.float32, device=model.device)
@@ -3834,6 +3836,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if model.shape_material_restitution is not None and model.shape_count:
             wp.copy(self._shape_restitution, model.shape_material_restitution, count=model.shape_count)
         self._shape_mu_invalid.fill_(_NO_INVALID_SHAPE)
+        self._angular_mu_invalid.fill_(_NO_INVALID_SHAPE)
         self._shape_mu_invalid_world.zero_()
         if model.shape_material_mu is not None and model.shape_count:
             wp.launch(
@@ -9721,6 +9724,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         shape = int(arrays["shape_friction_invalid"].numpy()[0])
         if shape != _NO_INVALID_SHAPE:
             raise RuntimeError(f"Steel: shape_material_mu * contact_friction_scale is not finite for shape {shape}.")
+        shape = int(arrays["angular_friction_invalid"].numpy()[0])
+        if shape != _NO_INVALID_SHAPE:
+            raise RuntimeError(
+                f"Steel: an enabled torsional or rolling coefficient times contact_friction_scale is negative or not "
+                f"finite for shape {shape}."
+            )
         rejected = np.flatnonzero(arrays["shape_friction_rejected"].numpy())
         if rejected.size:
             worlds = np.where(rejected == self.model.world_count, -1, rejected)
@@ -9805,6 +9814,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             "joint_friction_invalid": self._joint_friction_invalid,
             "shape_friction_invalid": self._shape_mu_invalid,
             "shape_friction_rejected": self._shape_friction_rejected,
+            "angular_friction_invalid": self._angular_mu_invalid,
             "constraint_overflow": self.constraint_overflow,
             "overflow_causes": self._overflow_causes,
         }
@@ -18205,11 +18215,6 @@ def _get_pgs_solve_mf_gs_kernel(
         mf_friction_radius = ""
         dense_friction_denominator_guard = ""
         mf_friction_denominator_guard = ""
-
-    mf_angular_skip, mf_angular_radius, mf_angular_update = "", "", ""
-    if free_rigid_angular_friction:
-        mf_angular_skip, mf_angular_radius, mf_angular_update = free_rigid_angular_friction_gs_sources()
-        mf_friction_denominator_guard += f" && mf_rt != {int(PGS_CONSTRAINT_TYPE_CONTACT_ROLLING)}"
 
     # The pair solve at a contact's first friction row also writes the second, so the sweep skips that row.
     dense_second_friction_skip = (

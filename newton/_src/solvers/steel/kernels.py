@@ -8016,22 +8016,66 @@ def build_mf_contact_rows(
 
 
 @wp.kernel
+def mark_free_rigid_angular_components(
+    shape_material_friction_mode: wp.array[wp.int32],
+    has_friction_mode: int,
+    # outputs
+    enabled: wp.array[wp.int32],
+):
+    """Set ``enabled[0]`` when any shape's mode enables torsional friction and ``enabled[1]`` for rolling friction."""
+    shape = wp.tid()
+    mode = int(ShapeFrictionMode.SLIDING)
+    if has_friction_mode != 0:
+        mode = shape_material_friction_mode[shape]
+    if (mode & FRICTION_TORSIONAL_BIT) != 0:
+        wp.atomic_max(enabled, 0, 1)
+    if (mode & FRICTION_ROLLING_BIT) != 0:
+        wp.atomic_max(enabled, 1, 1)
+
+
+@wp.kernel
 def clamp_free_rigid_angular_coefficients(
     shape_mu_torsional: wp.array[float],
     shape_mu_rolling: wp.array[float],
     scale: float,
+    enabled: wp.array[wp.int32],
+    torsional_overridden: int,
+    rolling_overridden: int,
+    shape_world: wp.array[wp.int32],
+    world_count: int,
     # outputs
     free_rigid_mu_torsional: wp.array[float],
     free_rigid_mu_rolling: wp.array[float],
+    angular_mu_invalid: wp.array[wp.int32],
+    shape_mu_invalid_world: wp.array[wp.bool],
+    shape_friction_rejected: wp.array[wp.bool],
 ):
-    """Write each shape's torsional and rolling coefficients [m] times ``scale``, zero if negative or non-finite."""
+    """Write each shape's torsional and rolling coefficients [m] times ``scale``, zero if negative or non-finite.
+
+    A coefficient that a mode enables and no override replaces is flagged when its product is not finite, as
+    :func:`scale_shape_friction` flags sliding friction.
+    """
     shape = wp.tid()
     torsional = shape_mu_torsional[shape] * scale
     rolling = shape_mu_rolling[shape] * scale
+    rejected = False
     if not wp.isfinite(torsional) or torsional < 0.0:
+        rejected = rejected or (enabled[0] != 0 and torsional_overridden == 0)
         torsional = 0.0
     if not wp.isfinite(rolling) or rolling < 0.0:
+        rejected = rejected or (enabled[1] != 0 and rolling_overridden == 0)
         rolling = 0.0
+    if rejected:
+        wp.atomic_min(angular_mu_invalid, 0, shape)
+        world = shape_world[shape]
+        if world >= 0:
+            shape_mu_invalid_world[world] = True
+            shape_friction_rejected[world] = True
+        else:
+            # A global shape collides with every world.
+            for entry in range(world_count + 1):
+                shape_mu_invalid_world[entry] = True
+                shape_friction_rejected[entry] = True
     free_rigid_mu_torsional[shape] = torsional
     free_rigid_mu_rolling[shape] = rolling
 
