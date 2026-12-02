@@ -33,8 +33,6 @@ from newton.tests.steel._fixtures import (
     _set_box_velocities,
     _trajectory,
     _tree,
-    expect_free_body_torsion_warning,
-    has_torsion_radius,
     set_torsion_radius,
     steel_mode_options,
 )
@@ -1632,7 +1630,6 @@ def test_split_kinematics_match_the_fused_fk_id_kernel(test, device):
     for materialize_inertia, materialize_terms in ((1, 1), (0, 0), (1, 0)):
         with test.subTest(inertia=materialize_inertia, terms=materialize_terms):
             fused, split = fresh(), fresh()
-            materialize_all = wp.array([materialize_inertia], dtype=wp.int32, device=device)
             common = [
                 model.articulation_start,
                 solver._articulation_joint_end,
@@ -1658,7 +1655,7 @@ def test_split_kinematics_match_the_fused_fk_id_kernel(test, device):
                     model.body_mass,
                     model.body_inertia,
                     solver._is_free_rigid,
-                    materialize_all,
+                    materialize_inertia,
                     materialize_terms,
                     model.body_world,
                     model.gravity,
@@ -1724,7 +1721,7 @@ def test_split_kinematics_match_the_fused_fk_id_kernel(test, device):
                     model.body_inertia,
                     solver._is_free_rigid,
                     split["origin"],
-                    materialize_all,
+                    materialize_inertia,
                     materialize_terms,
                     model.body_world,
                     model.gravity,
@@ -1978,8 +1975,7 @@ def test_torsion_rollback_drops_the_carried_kinematics(test, device):
     names = ("joint_q", "joint_qd", "body_q", "body_qd")
 
     def replays(reuse):
-        with expect_free_body_torsion_warning():
-            solver = SolverSteel(model, reuse_kinematics=reuse, contact_torsion_device=True)
+        solver = SolverSteel(model, reuse_kinematics=reuse, contact_torsion_device=True)
         test.assertEqual(solver.reuse_kinematics, reuse)
         states = [model.state(), model.state()]
         newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
@@ -2103,15 +2099,14 @@ def _build_chains_on_boxes(device):
 
 def _row_phase_rollout(model, *, reference=None, capture=False, **options):
     options = {"enable_joint_limits": True, "drive_mode": "rows", "articulation_constraint_max": _ROWS, **options}
-    with expect_free_body_torsion_warning(has_torsion_radius(model)):
-        solver = SolverSteel(
-            model,
-            solve_mode="serial",
-            iterations=12,
-            free_body_constraint_max=_ROWS,
-            deterministic=wp.DeterministicMode.RUN_TO_RUN,
-            **options,
-        )
+    solver = SolverSteel(
+        model,
+        solve_mode="serial",
+        iterations=12,
+        free_body_constraint_max=_ROWS,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        **options,
+    )
     prebuilt = set(solver._pgs_solve_mf_gs_kernels)
     if reference is not None:
         # Every launch takes one kernel built with these options, which reads the phase argument.

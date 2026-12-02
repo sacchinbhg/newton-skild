@@ -774,10 +774,18 @@ without enumerating pairs. The explicit pair array,
 :attr:`Model.shape_contact_pairs`, is constructed and cached on first
 access, normally when creating an explicit collision pipeline. SAP and NxN do
 not request this array. Hydroelastic setup uses the pipeline's explicit pairs
-when supplied; otherwise, it constructs only its hydroelastic subset.
+when supplied; otherwise, it constructs only the hydroelastic subset of the
+pairs SAP and NxN can emit.
 Default pairs and counts use the collision topology captured during finalization;
 editing model arrays does not change them. Assigning ``None`` to
-``model.shape_contact_pairs`` disables the model's shape-contact pairs.
+``model.shape_contact_pairs`` disables the model's shape-contact pairs for
+explicit pipelines.
+
+SAP and NxN pipelines do not read an assigned ``model.shape_contact_pairs``:
+they still generate contacts, including hydroelastic contacts, for every pair
+that collision groups and filter pairs allow. Automatic ``rigid_contact_max``
+estimates do follow the assigned array, so pass ``rigid_contact_max`` explicitly
+when combining an assigned array with SAP or NxN.
 When using the pair array directly in CUDA graph capture, access it once before
 capture to initialize its storage.
 
@@ -1240,6 +1248,27 @@ Entries are content-addressed by mesh data and build parameters; changing any of
 produces a fresh entry automatically. ``shape_margin`` is applied at sample time and is
 not part of the cache key. The on-disk format is internal and may change between Newton
 versions — caches are invalidated and re-cooked transparently.
+
+**Saving and loading an SDF.** To reuse an SDF without rebuilding it, or to attach the SDF
+of a detailed mesh to a simpler collider, save it to a file and load it back. Like building
+a texture SDF, loading one requires a CUDA device; pass ``device`` when the current Warp
+device is not a CUDA device:
+
+.. code-block:: python
+
+    sdf = newton.SDF.create_from_mesh(detailed_mesh, max_resolution=64)
+    sdf.save("detailed_sdf.npz")
+
+    sdf = newton.SDF.create_from_file("detailed_sdf.npz")  # exactly as saved, nothing rebuilt
+    collider = newton.Mesh(vertices, indices, sdf=sdf)
+
+The loaded SDF samples exactly like the saved one. The file format has its own version,
+independent of the ``cache_dir`` cache, so saved files stay loadable when the cache format
+changes. The collider must use the frame and scale the SDF was built for. Broad-phase bounds
+come from the collider's vertices, so the collider must enclose the SDF surface; contacts on
+parts of the surface outside those bounds can be missed. SDF-based mesh-mesh contacts and
+hydroelastic contacts use the attached SDF; mesh-plane contacts, for example, use the
+collider's own vertices.
 
 .. note::
    **Watertight meshes are preferred.** An SDF works best on a closed
@@ -2041,10 +2070,13 @@ and is consumed by the solver :meth:`~solvers.SolverBase.step` method for contac
 
    :class:`~solvers.SolverSteel` with sleeping and ``sleep_skip_constraints=True`` skips
    the rows of sleeping islands and reports each of their contacts' force from the
-   previous solver step. Across a collision pass the force follows contact matching
-   (``contact_matching="latest"``); a step on the unchanged contact set carries it
-   without matching. Every solver step must request ``CONTACT_F``; otherwise those
-   contacts report zero until their island wakes. With ``sleep_skip_constraints=False``
+   previous solver step. The force carries only on the same contacts buffer, when every
+   solver step requests ``CONTACT_F`` and the contact set is either unchanged since the
+   preceding solver step or comes from one collision pass matched to that step's recorded
+   contact set (``contact_matching="latest"``). Each step records the forces it reports,
+   carried ones included, so the force carries across consecutive sleeping steps. A second
+   collision pass between solver steps or a new contacts buffer drops those contacts to zero
+   until their island wakes. With ``sleep_skip_constraints=False``
    the rows are solved and the forces are reported directly. See
    :ref:`steel_sleep_observable`.
 
@@ -2540,9 +2572,11 @@ resistance but no torsional friction, whatever the ground's ``mu_torsional``
 (for :class:`~newton.solvers.SolverMuJoCo`, see :ref:`mujoco-friction-modes`).
 A rigid contact is only frictionless
 when both shapes are ``NONE``. The experimental free-body spin and rolling rows
-of :class:`~newton.solvers.SolverSteel` differ: ``steel:condim`` or a solver
-override enables them per shape, a ``NONE`` shape contributes no coefficient to
-them, and a contact takes the larger contribution of its two shapes. Particles have no mode and count as ``NONE``,
+of :class:`~newton.solvers.SolverSteel` follow the modes the same way but take
+the larger coefficient of the two shapes, whatever its ``friction_combine``; its
+``free_rigid_torsional_friction`` and ``free_rigid_rolling_friction`` overrides
+also enable their component on every shape that is not ``NONE``.
+Particles have no mode and count as ``NONE``,
 so particle contacts follow the shape's mode, and torsional and rolling
 friction do not act on them because particles do not rotate
 (:class:`~newton.solvers.SolverMuJoCo` flexes keep sliding friction, see

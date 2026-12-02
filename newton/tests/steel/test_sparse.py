@@ -11,6 +11,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton import NewtonWarning
 from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.friction import friction_pair_candidate
 from newton._src.solvers.steel.friction_patches import FrictionPatches
@@ -2107,9 +2108,16 @@ def _build_chain(device, *, links=6):
 
 
 def _build_model(
-    *, free_count=0, free_first=False, robot_count=1, prescribed=False, heterogeneous=False, boxes=False, condim=None
+    *,
+    free_count=0,
+    free_first=False,
+    robot_count=1,
+    prescribed=False,
+    heterogeneous=False,
+    boxes=False,
+    friction_mode=None,
 ):
-    """Replicate a contacting tripod, optionally surrounded by separate free bodies with a ``steel:condim``.
+    """Replicate a contacting tripod, optionally surrounded by separate free bodies, all with a friction mode.
 
     With ``boxes`` the feet and the free bodies are boxes, whose resting contacts form patch regions of
     several contacts each (spheres touch the ground at one point).
@@ -2177,8 +2185,6 @@ def _build_model(
     if not free_first:
         add_objects()
     builder = newton.ModelBuilder()
-    if condim is not None:
-        SolverSteel.register_custom_attributes(builder)
     if heterogeneous:
         builder.add_world(env)
         free_world = newton.ModelBuilder()
@@ -2190,8 +2196,8 @@ def _build_model(
     if not prescribed:
         builder.add_ground_plane()
     model = builder.finalize(device="cuda:0")
-    if condim is not None:
-        model.steel.condim.fill_(condim)
+    if friction_mode is not None:
+        model.shape_material_friction_mode.fill_(int(friction_mode))
     return model
 
 
@@ -2691,9 +2697,11 @@ class TestSteelSparseSolver(unittest.TestCase):
             self.assertTrue(np.all(np.isfinite(getattr(dense[2], name).numpy())), name)
 
     def test_free_body_angular_rows_keep_dense_factors(self):
-        """Keep dense factors, and solve the angular rows, when a free body has ``steel:condim`` 6."""
-        model = _build_model(free_count=1, condim=6)
-        solver = SolverSteel(model, friction_anchor_beta=0.0)
+        """Keep dense factors, and solve the angular rows, when a free body has the rolling friction mode."""
+        model = _build_model(free_count=1, friction_mode=newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING)
+        # The tripod's rolling shapes have no torsion radius, which leaves their contacts with sliding friction.
+        with self.assertWarnsRegex(NewtonWarning, "articulated contacts"):
+            solver = SolverSteel(model, friction_anchor_beta=0.0)
         self.assertTrue(solver._free_rigid_angular_rows)
         self.assertIsNone(solver._sparse_mass_matrix_size)
         pipeline = newton.CollisionPipeline(model)

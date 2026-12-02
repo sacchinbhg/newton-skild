@@ -35,12 +35,14 @@ from newton._src.solvers.steel.contact_torsion_device import (
 from newton._src.solvers.steel.friction_patches import link_patch_rows
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
+    PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
     PGS_CONSTRAINT_TYPE_JOINT_TARGET,
     PGS_CONSTRAINT_TYPE_TORSION,
 )
 from newton._src.solvers.steel.solver_steel import (
+    _MFGS_TILE_SHARED_STORAGE_BYTES,
     _get_pgs_solve_mf_gs_kernel,
     _use_mfgs_pair_cache,
     _use_mfgs_torsion_links,
@@ -53,7 +55,6 @@ from newton.tests.steel._fixtures import (
     _build_four_bar,
     _loop_anchor_gap,
     _patch_fixture,
-    expect_free_body_torsion_warning,
     fixture,
     printf_capture_is_reliable,
     set_torsion_radius,
@@ -439,15 +440,16 @@ def test_invalid_input_and_unsupported_modes(test, device):
         model.shape_material_friction_mode.fill_(int(friction_mode))
         with test.assertRaisesRegex(ValueError, "Model.shape_material_friction_mode"):
             SolverSteel(model)
-    # One warning names every friction component the solver leaves out.
+    # One warning names every friction component the solver leaves out; bisection friction has no free-body
+    # angular rows.
     model.steel.min_torsional_patch_radius.zero_()
     model.shape_material_friction_mode.fill_(int(mode.SLIDING_TORSIONAL_ROLLING))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        SolverSteel(model)
+        SolverSteel(model, friction_mode="bisection", friction_anchor_beta=0.0)
     messages = [str(w.message) for w in caught if issubclass(w.category, newton.NewtonWarning)]
     test.assertEqual(len(messages), 1, messages)
-    test.assertRegex(messages[0], "rolling friction and applies torsional friction only")
+    test.assertRegex(messages[0], "rolling friction in this configuration and applies torsional friction")
 
 
 def test_capture_is_explicitly_rejected(test, device):
@@ -1688,7 +1690,6 @@ def test_cuda_cold_capture_reports_errors_until_reset(test, device):
     _, solver, model, state, contacts = fixture(
         0.01, device=device, contact_torsion_device=True, iterations=16, step=False
     )
-    test.assertEqual(solver._step, 0)
     output = model.state()
     with wp.ScopedCapture(device=model.device) as capture:
         solver.step(state, output, model.control(), contacts, 0.0025)
@@ -2519,21 +2520,20 @@ def test_propagation_rows_host_groups_in_spares(test, device):
 
 
 def test_propagation_free_body_contacts_reserve_no_spare(test, device):
-    """Give free-body contacts, which immediate solves without torsion, no spare and no torsion row."""
+    """Give free-body contacts no torsion spare: their spin friction is the free-body spin row."""
     b = newton.ModelBuilder()
     b.add_ground_plane()
     body = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0099), wp.quat_identity()))
     b.add_shape_box(body, hx=0.01, hy=0.01, hz=0.01)
     model = b.finalize(device=device)
     set_torsion_radius(model, 0.01)
-    with expect_free_body_torsion_warning():
-        solver = SolverSteel(
-            model,
-            friction_anchor_beta=0.0,
-            velocity_iterations=0,
-            iterations=8,
-            **_PROPAGATION_TORSION,
-        )
+    solver = SolverSteel(
+        model,
+        friction_anchor_beta=0.0,
+        velocity_iterations=0,
+        iterations=8,
+        **_PROPAGATION_TORSION,
+    )
     pipeline = newton.CollisionPipeline(model)
     contacts = pipeline.contacts()
     state = model.state()
@@ -2542,7 +2542,9 @@ def test_propagation_free_body_contacts_reserve_no_spare(test, device):
     count = int(contacts.rigid_contact_count.numpy()[0])
     test.assertGreater(count, 0)
     test.assertTrue(np.all(solver._contact_path.numpy()[:count] == 2))
-    test.assertTrue(np.all(solver._contact_slots_needed.numpy()[:count] == 3))
+    test.assertTrue(np.all(solver._contact_slots_needed.numpy()[:count] == 4))
+    slots = solver._contact_slot.numpy()[:count]
+    np.testing.assert_array_equal(solver._propagation_row_type.numpy()[0, slots + 3], PGS_CONSTRAINT_TYPE_CONTACT_SPIN)
     test.assertEqual(int(solver._propagation_torsion_head.numpy()[0]), -1)
 
 
@@ -2742,19 +2744,18 @@ def test_propagation_prescribed_spin_turns_a_resting_sphere(test, device):
 def test_propagation_mixed_families_and_contact_lifecycle(test, device):
     """Solve dense and propagation torsion rows and free-body rows in one step, through contact loss and recovery."""
     model, spinner_q = _mixed_scene(device)
-    with expect_free_body_torsion_warning():
-        solver = SolverSteel(
-            model,
-            iterations=32,
-            velocity_iterations=0,
-            baumgarte=0.05,
-            cfm=0.0,
-            friction_anchor_beta=0.0,
-            articulation_constraint_max=64,
-            free_body_constraint_max=16,
-            propagation_same_articulation_rows=False,
-            **_PROPAGATION_TORSION,
-        )
+    solver = SolverSteel(
+        model,
+        iterations=32,
+        velocity_iterations=0,
+        baumgarte=0.05,
+        cfm=0.0,
+        friction_anchor_beta=0.0,
+        articulation_constraint_max=64,
+        free_body_constraint_max=16,
+        propagation_same_articulation_rows=False,
+        **_PROPAGATION_TORSION,
+    )
     pipeline = newton.CollisionPipeline(model, reduce_contacts=False, broad_phase="nxn", rigid_contact_max=256)
     contacts = pipeline.contacts()
     state, output = model.state(), model.state()
@@ -3287,19 +3288,18 @@ def test_colored_mixed_families_track_plain_through_the_contact_lifecycle(test, 
     runs = {}
     for response in ("propagation", "colored"):
         model, spinner_q = _mixed_scene(device)
-        with expect_free_body_torsion_warning():
-            solver = SolverSteel(
-                model,
-                iterations=32,
-                velocity_iterations=0,
-                baumgarte=0.05,
-                cfm=0.0,
-                friction_anchor_beta=0.0,
-                articulation_constraint_max=64,
-                free_body_constraint_max=16,
-                **_response(response),
-                contact_torsion_device=True,
-            )
+        solver = SolverSteel(
+            model,
+            iterations=32,
+            velocity_iterations=0,
+            baumgarte=0.05,
+            cfm=0.0,
+            friction_anchor_beta=0.0,
+            articulation_constraint_max=64,
+            free_body_constraint_max=16,
+            **_response(response),
+            contact_torsion_device=True,
+        )
         pipeline = newton.CollisionPipeline(model, reduce_contacts=False, broad_phase="nxn", rigid_contact_max=256)
         contacts = pipeline.contacts()
         state, output = model.state(), model.state()
@@ -3801,13 +3801,22 @@ def _family_census(solver, contacts):
     free = [c for c in range(count) if slot[c] >= 0 and free_pair(c)]
     dense_count = solver._constraint_count.numpy()
     dense_type = solver._row_type.numpy()
+    world = solver._contact_world.numpy()[:count]
+    propagation_type = solver._propagation_row_type.numpy()
+
+    def free_rows(c):
+        # A torsional free body's fourth row is its free-body spin row, never a torsion spare.
+        if needed[c] == 4:
+            return propagation_type[world[c], slot[c] + 3] == PGS_CONSTRAINT_TYPE_CONTACT_SPIN
+        return needed[c] in (1, 3)
+
     return {
         "propagation_groups": [len(_propagation_torsion_rows(solver, w)) for w in range(solver._world_count)],
         "dense_torsion": [
             int(np.count_nonzero(dense_type[w, : dense_count[w]] == PGS_CONSTRAINT_TYPE_TORSION))
             for w in range(solver._world_count)
         ],
-        "free_body_rows": bool(free) and all(path[c] == 2 and needed[c] in (1, 3) for c in free),
+        "free_body_rows": bool(free) and all(path[c] == 2 and free_rows(c) for c in free),
     }
 
 
@@ -3921,8 +3930,13 @@ class TestTorsionLinkSharedMemory(unittest.TestCase):
             _use_mfgs_torsion_links(8192, 512, 32, device_limit, shared_metadata=False, pair_cache=False, **options)
         )
         self.assertFalse(_use_mfgs_torsion_links(64, 16, 12, 0, shared_metadata=False, pair_cache=False, **options))
-        # 128 + 4 * (16 + 8 + rows) + 4 * rows is 48 KiB at rows = 6116.
-        for rows, limit, admitted in ((6116, device_limit, True), (6117, device_limit, False), (6116, 49151, False)):
+        # tile storage + 4 * (16 + 8 + rows) + 4 * rows is 48 KiB at 6116 rows with Warp 1.19's 128 B, 6132 without.
+        largest = (48 * 1024 - _MFGS_TILE_SHARED_STORAGE_BYTES - 4 * (16 + 8)) // 8
+        for rows, limit, admitted in (
+            (largest, device_limit, True),
+            (largest + 1, device_limit, False),
+            (largest, 49151, False),
+        ):
             with self.subTest(rows=rows, limit=limit):
                 self.assertEqual(
                     _use_mfgs_torsion_links(rows, 8, 16, limit, shared_metadata=False, pair_cache=False, **options),
@@ -3940,8 +3954,8 @@ class TestTorsionLinkSharedMemory(unittest.TestCase):
         self.assertFalse(
             _use_mfgs_torsion_links(2500, 0, 16, device_limit, shared_metadata=False, pair_cache=True, **options)
         )
-        # The lists cut the pair cache's resident blocks per SM from 6 to 4.
-        residency = {"shared_metadata": False, "world_count": 500, "sm_count": 100, **options}
+        # The lists cut the pair cache's resident blocks per SM from 6 to 4, or 5 without Warp 1.19's tile storage.
+        residency = {"shared_metadata": False, "world_count": 600, "sm_count": 100, **options}
         self.assertTrue(_use_mfgs_pair_cache(1024, 0, 16, device_limit, **residency))
         self.assertFalse(_use_mfgs_pair_cache(1024, 0, 16, device_limit, **residency, torsion_links=True))
 

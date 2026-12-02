@@ -248,8 +248,9 @@ repository examples spend tuning effort, not a shared solver API.
        ``joint_limit_activation_gap``, ``enable_joint_friction``,
        ``enable_joint_velocity_limits``, ``velocity_limit_activation_fraction``,
        ``articulation_constraint_max``, ``free_body_constraint_max``,
-       ``propagation_constraint_max``, ``warn_constraint_overflow``, ``drive_mode``,
-       ``drive_stiffness_theta``, ``fuse_joint_velocity_limits``, ``enable_bilateral_preelimination``,
+       ``propagation_constraint_max``, ``warn_constraint_overflow``,
+       ``drive_mode``, ``drive_stiffness_theta``,
+       ``fuse_joint_velocity_limits``, ``enable_bilateral_preelimination``,
        ``bilateral_preelimination_include_mimics``, ``friction_anchor_beta``,
        ``reuse_kinematics``,
        ``contact_regularization``, ``velocity_iterations``,
@@ -293,7 +294,12 @@ repository examples spend tuning effort, not a shared solver API.
        constraints solved by projected Gauss-Seidel, so contact ``ke`` / ``kd``
        are not used; more ``iterations`` reduce residual penetration and
        slip, and ``baumgarte`` sets how much position error is corrected per
-       step. Friction acts through persistent patches by
+       step. A per-body ``steel:rigid_body_max_depenetration_velocity`` [m/s]
+       bounds that correction velocity only for penetrating non-compliant
+       contacts on free bodies and articulation links; joint limits and
+       compliant contacts remain unbounded. A contact takes the smaller
+       positive value of its two bodies; zero sets no bound, so a contact is
+       unbounded when neither body has a positive value. Friction acts through persistent patches by
        default (``friction_anchor_beta``), which hold static loads without creep;
        ``friction_anchor_beta=0`` selects point friction. A small
        ``contact_regularization`` (for example ``0.02``) makes the
@@ -332,10 +338,9 @@ repository examples spend tuning effort, not a shared solver API.
        only a linear surface velocity per point, so the torsion rows treat a
        spinning surface as still and resist bodies co-rotating with it.
        Free-body contacts get experimental spin and rolling friction rows
-       from shapes whose ``steel:condim`` is 4 (spin, bounded by
-       ``mu_torsional`` times the normal load) or 6 (also rolling, bounded by
-       ``mu_rolling`` times the normal load), under every
-       ``articulated_contact_response``.
+       when either shape's ``ShapeFrictionMode`` enables torsional friction
+       (spin, bounded by ``mu_torsional`` times the normal load) or rolling
+       friction (bounded by ``mu_rolling`` times the normal load).
        The experimental ``contact_compliance`` option solves hydroelastic
        contacts with positive stiffness as implicit spring-dampers instead, with
        the ``"immediate"`` articulated contact response or ``solve_mode="colored"``; it
@@ -355,13 +360,27 @@ repository examples spend tuning effort, not a shared solver API.
        values of at least ``0.5`` are unconditionally stable, and values below
        ``0.5`` need ``w * dt < 2 / sqrt(1 - 2 * theta)``. ``drive_mode="rows"`` solves
        them as PGS rows together with contacts and limits instead, and each
-       driven DOF then uses one row of ``articulation_constraint_max``. Rows beyond ``articulation_constraint_max``
-       (articulated bodies), ``free_body_constraint_max`` (free bodies) or
+       driven DOF then uses one row of ``articulation_constraint_max``. By default
+       ``articulation_constraint_max`` is sized from the model: the joint rows of the
+       busiest world plus three rows (four with contact torsion) per contact of the
+       collision pipeline's per-world estimate for the contacts that stay dense
+       (each contact counts toward the world that solves it: its articulation's world,
+       world 0 for a global articulation, whatever the worlds of its shapes),
+       between 32 and 256 rows unless the joint rows alone need more. With the
+       ``"immediate"`` response these are the contacts of articulated bodies. With
+       ``"propagation"`` only contacts between two links of the same articulation stay
+       dense, and contacts between different articulations use propagation rows; the
+       estimate counts every contact between two articulated bodies, an upper bound
+       when a world holds several articulations, and none when
+       ``propagation_same_articulation_rows`` is set. Rows beyond
+       ``articulation_constraint_max`` (articulated bodies),
+       ``free_body_constraint_max`` (free bodies) or
        ``propagation_constraint_max`` (propagation rows, see below) per world
        are dropped and flagged in ``constraint_overflow`` (one entry per world
        and a final entry for global articulations); call
        ``check_constraint_capacity()`` at an observation boundary, and raise the
-       capacity and reset the world when it reports a world. To check a step
+       capacity and reset the world when it reports a world; the error names
+       the capacity to raise. To check a step
        without waiting for the steps queued after it, call
        ``snapshot_constraint_status()`` after that step and
        ``check_constraint_capacity(snapshot=True)`` later; check the last

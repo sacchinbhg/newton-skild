@@ -249,7 +249,14 @@ def _parse_colliders(
                         mesh_properties["approximation"] = usd.get_attribute(prim, "physics:approximation", None)
                     contact = _resolve_shape_contact(prim, R, material, builder.default_shape_cfg, verbose=verbose)
                     friction_mode = _resolve_shape_friction_mode(
-                        prim, R, material, builder.default_shape_cfg, contact, shape_custom_attrs, verbose=verbose
+                        prim,
+                        R,
+                        material,
+                        builder.default_shape_cfg,
+                        contact,
+                        shape_custom_attrs,
+                        verbose=verbose,
+                        steel_registered=builder.has_custom_attribute("steel:min_torsional_patch_radius"),
                     )
                     collider_properties = _ColliderProperties(
                         enabled=_is_enabled_collider(prim),
