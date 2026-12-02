@@ -17443,9 +17443,10 @@ def _get_pgs_solve_local_owned_kernel(
 # Velocity change, in float32 epsilons of the world's largest velocity, at or below which a momentum sweep is at the
 # rounding floor.
 _MOMENTUM_FLOOR_EPSILONS = 1
-# Dense rows times DOFs at or below which a world rebuilds its momentum velocity on every accelerated sweep: there a
-# rebuild costs little against a sweep, and it lets short solves stop on an exact fixed point.
-_MOMENTUM_EAGER_REBUILD_ENTRIES = 64
+# Keep the exact eager update when a warp can cover the rows or every row's response.
+_MOMENTUM_WARP_WIDTH = 32
+# Bound the number of sweeps for which the extrapolated velocity can drift from the stored impulses.
+_MOMENTUM_REBUILD_INTERVAL = 32
 
 
 @cache
@@ -18077,10 +18078,7 @@ def _get_pgs_solve_mf_gs_kernel(
     bool projected_limit = false;
     bool affine_pending = false;
     bool rebuild_each_sweep = false;
-    int world_dofs = 0;
-    for (int d = lane; d < {D}; d += 32) world_dofs += world_dof_indices.data[dof_map_base + d] >= 0;
-    for (int o = 16; o; o >>= 1) world_dofs += __shfl_xor_sync(MASK, world_dofs, o);
-    const bool eager_rebuild = m_dense * world_dofs <= {_MOMENTUM_EAGER_REBUILD_ENTRIES};
+    bool eager_rebuild = true;
     float* mom_prev_d = &momentum_scratch.data[{offset64("world", "momentum_scratch.shape[1]")}];
     float* mom_prev_m = mom_prev_d + {M_D};
     float* mom_e_d = mom_prev_m + {M_MF};
@@ -18121,10 +18119,20 @@ def _get_pgs_solve_mf_gs_kernel(
             restart="global_iter == friction_start_iteration",
         )
         momentum_init += declarations
+        # Padded DOFs and disjoint small mechanisms do not make a dense response. During the first sweep the row
+        # coefficients are already in registers. One row spanning more than a warp makes the dense pass worth deferring.
+        if D > _MOMENTUM_WARP_WIDTH and M_D > _MOMENTUM_WARP_WIDTH:
+            count_response = lanes(f"                    if ({{d}} < {D}) support += cur_dY_{{k}} != 0.0f;")
+            dense_consume += f"""
+                if (iter == 0 && m_dense > {_MOMENTUM_WARP_WIDTH} && m_mf == 0 && eager_rebuild) {{
+                    int support = 0;
+{count_response}
+                    for (int o = 16; o; o >>= 1) support += __shfl_xor_sync(MASK, support, o);
+                    eager_rebuild = support <= {_MOMENTUM_WARP_WIDTH};
+                }}"""
         # The retained dense matrix and entry impulses determine the whole velocity
         # while no stateless clamp has acted. Round once, including on fast-spinning bodies.
-        # In larger worlds the repair is not momentum, so the velocity history moves with it and keeps only the sweeps'
-        # own motion.
+        # When deferring, shift the velocity history by the rebuild correction so only sweep motion is extrapolated.
         dense_rebuild = f"""
                 for (int d = lane; d < {D}; d += 32) {{
                     const int dof = world_dof_indices.data[dof_map_base + d];
@@ -18171,9 +18179,8 @@ def _get_pgs_solve_mf_gs_kernel(
                 rebuild_each_sweep = change <= {_MOMENTUM_FLOOR_EPSILONS}.0f * 1.1920929e-7f * scale;
             }}
             {update}
-            // Small worlds rebuild on every accelerated sweep. In larger ones the rebuild costs a pass over every dense
-            // row, so it runs only when rounding erased or overshot an increment, on every sweep at the rounding floor,
-            // and before the solve ends so the final impulses see a consistent velocity.
+            // Short and sparse systems keep the eager cadence. For wide responses, periodic residual replacement
+            // bounds drift even when no single projected increment triggers the roundoff check.
             const bool dense_affine = m_mf == 0 && !__any_sync(MASK, projected_limit);
             bool rebuild, reapply;
             if (eager_rebuild) {{
@@ -18182,7 +18189,8 @@ def _get_pgs_solve_mf_gs_kernel(
             }} else {{
                 reapply = beta != 0.0f && __any_sync(MASK, reapply_impulses);
                 affine_pending = dense_affine && (affine_pending || beta != 0.0f);
-                rebuild = dense_affine && (rebuild_each_sweep || (affine_pending && (reapply || iter == iterations - 1)));
+                const bool refresh = reapply || iter % {_MOMENTUM_REBUILD_INTERVAL} == 0 || iter == iterations - 1;
+                rebuild = dense_affine && (rebuild_each_sweep || (affine_pending && refresh));
             }}
             if (rebuild) {{{dense_rebuild}
             }} else if (reapply) {{
