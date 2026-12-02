@@ -33,6 +33,8 @@ from newton.tests.steel._fixtures import (
     _set_box_velocities,
     _trajectory,
     _tree,
+    expect_free_body_torsion_warning,
+    has_torsion_radius,
     set_torsion_radius,
     steel_mode_options,
 )
@@ -445,10 +447,9 @@ def test_unconverted_equality_constraints_raise(test, device):
     """Reject an enabled MuJoCo equality row instead of letting the body fall through it."""
     with test.assertRaisesRegex(NotImplementedError, r"equality_constraint rows \[0\]"):
         SolverSteel(_build_box_with_equality(device, enabled=True))
-    # A link to a projected entity that does not exist does not make the row enforced.
-    for target_kind in (1, 2):
-        with test.assertRaisesRegex(NotImplementedError, "equality"):
-            SolverSteel(_build_box_with_equality(device, enabled=True, target_kind=target_kind, target=7))
+    # A link to a projected joint that does not exist does not make the row enforced.
+    with test.assertRaisesRegex(NotImplementedError, "equality"):
+        SolverSteel(_build_box_with_equality(device, enabled=True, target_kind=1, target=7))
 
     # Imported equalities are converted to Newton loop joints by default; those rows are
     # enforced through the loop joint (see the loop-closure tests). Unconverted, they raise.
@@ -553,8 +554,8 @@ def test_equality_link_must_name_the_projected_constraint(test, device):
             with test.assertRaisesRegex(NotImplementedError, "loop-closing"):
                 SolverSteel(build_pendulum_with_connect(eq_type, joint_kind, False, torquescale))
 
-    # A JOINT row linking a mimic between other joints is likewise unenforced; the importer's
-    # own projection is enforced through its mimic constraint.
+    # A JOINT row between two scalar joints of one articulation is enforced directly; one that
+    # omits joint2 is not.
     mjcf = """
     <mujoco>
       <worldbody>
@@ -564,32 +565,29 @@ def test_equality_link_must_name_the_projected_constraint(test, device):
           <body name="b" pos="0.3 0 0">
             <joint name="jb" type="hinge" axis="0 1 0"/>
             <geom type="box" size="0.1 0.1 0.1"/>
-            <body name="c" pos="0.3 0 0">
-              <joint name="jc" type="hinge" axis="0 1 0"/>
-              <geom type="box" size="0.1 0.1 0.1"/>
-            </body>
           </body>
         </body>
       </worldbody>
-      <equality><joint joint1="jb" joint2="ja"/></equality>
+      <equality><joint joint1="jb"{joint2}/></equality>
     </mujoco>
     """
-    for swap in (False, True):
-        with test.subTest(mimic_joints_swapped=swap):
+    for joint2, supported in ((' joint2="ja"', True), (' joint2="ja" polycoef="0 1 0.5"', True), ("", False)):
+        with test.subTest(joint2=joint2):
             builder = newton.ModelBuilder()
-            builder.add_mjcf(mjcf)
+            builder.add_mjcf(mjcf.format(joint2=joint2))
             model = builder.finalize(device=device)
-            test.assertEqual(int(model.mujoco.equality_constraint_target_kind.numpy()[0]), 2)
-            if swap:
-                joint0 = model.constraint_mimic_joint0.numpy()
-                joint1 = model.constraint_mimic_joint1.numpy()
-                model.constraint_mimic_joint0.assign(joint1)
-                model.constraint_mimic_joint1.assign(joint0)
-            if swap:
+            if "polycoef" in joint2:
+                with test.assertWarnsRegex(newton.NewtonWarning, "higher-order polycoef"):
+                    SolverSteel(model, solve_mode="serial")
+            elif supported:
+                test.assertEqual(SolverSteel(model, solve_mode="serial")._mimic_count, 1)
+                # A DoF selector that names another joint's DoF is not honored, so the row is rejected.
+                model.mujoco.equality_constraint_joint1_dof.fill_(0)
                 with test.assertRaisesRegex(NotImplementedError, "equality"):
                     SolverSteel(model, solve_mode="serial")
             else:
-                SolverSteel(model, solve_mode="serial")
+                with test.assertRaisesRegex(NotImplementedError, "equality"):
+                    SolverSteel(model, solve_mode="serial")
 
 
 def test_enabling_equality_constraint_at_runtime_raises(test, device):
@@ -782,6 +780,23 @@ class TestSteelLaunchConfig(unittest.TestCase):
         for n_dofs, max_constraints, shared_memory, expected in cases:
             with self.subTest(n_dofs=n_dofs, max_constraints=max_constraints, shared_memory=shared_memory):
                 self.assertEqual(_select_hinv_jt_chunk_size(n_dofs, max_constraints, shared_memory, 64), expected)
+
+    def test_hinv_execution_plan_budgets_the_fused_diagonal(self):
+        """Keep the plain 32-row tile and shrink the fused tile to fit its product and reduction."""
+        for budget, expected_fused in ((101376, 16), (107776, 16), (108032, 32)):
+            for compute_diag, expected in ((False, 32), (True, expected_fused)):
+                with self.subTest(budget=budget, compute_diag=compute_diag):
+                    plan = _SteelExecutionPlan.build(
+                        [112],
+                        max_constraints=1024,
+                        max_shared_memory=budget,
+                        cholesky_kernel="auto",
+                        hinv_jt_kernel="auto",
+                        small_dof_threshold=12,
+                        tile_threads=64,
+                        compute_diag=compute_diag,
+                    )
+                    self.assertEqual(plan.hinv_jt_chunk_size(112), expected)
 
     def test_hinv_chunk_selection_accounts_for_tile_threads(self):
         """Include tile scratch space when selecting response chunks."""
@@ -1963,7 +1978,8 @@ def test_torsion_rollback_drops_the_carried_kinematics(test, device):
     names = ("joint_q", "joint_qd", "body_q", "body_qd")
 
     def replays(reuse):
-        solver = SolverSteel(model, reuse_kinematics=reuse, contact_torsion_device=True)
+        with expect_free_body_torsion_warning():
+            solver = SolverSteel(model, reuse_kinematics=reuse, contact_torsion_device=True)
         test.assertEqual(solver.reuse_kinematics, reuse)
         states = [model.state(), model.state()]
         newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
@@ -2087,14 +2103,15 @@ def _build_chains_on_boxes(device):
 
 def _row_phase_rollout(model, *, reference=None, capture=False, **options):
     options = {"enable_joint_limits": True, "drive_mode": "rows", "articulation_constraint_max": _ROWS, **options}
-    solver = SolverSteel(
-        model,
-        solve_mode="serial",
-        iterations=12,
-        free_body_constraint_max=_ROWS,
-        deterministic=wp.DeterministicMode.RUN_TO_RUN,
-        **options,
-    )
+    with expect_free_body_torsion_warning(has_torsion_radius(model)):
+        solver = SolverSteel(
+            model,
+            solve_mode="serial",
+            iterations=12,
+            free_body_constraint_max=_ROWS,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            **options,
+        )
     prebuilt = set(solver._pgs_solve_mf_gs_kernels)
     if reference is not None:
         # Every launch takes one kernel built with these options, which reads the phase argument.

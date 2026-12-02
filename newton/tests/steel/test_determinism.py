@@ -9,7 +9,6 @@ import re
 import subprocess
 import sys
 import unittest
-import warnings
 from unittest import mock
 
 import numpy as np
@@ -27,7 +26,12 @@ from newton._src.solvers.steel.kernels import (
     crba_fill_par_dof,
 )
 from newton.solvers import SolverSteel
-from newton.tests.steel._fixtures import _build_four_bar, printf_capture_is_reliable
+from newton.tests.steel._fixtures import (
+    _build_four_bar,
+    expect_free_body_torsion_warning,
+    has_torsion_radius,
+    printf_capture_is_reliable,
+)
 from newton.tests.unittest_utils import (
     StdOutCapture,
     add_function_test,
@@ -229,6 +233,7 @@ def _build_contact_scene(
     model.joint_velocity_limit.fill_(8.0)
     if torsion_radius > 0.0:
         model.steel.min_torsional_patch_radius.fill_(torsion_radius)
+        model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
     if joint_friction > 0.0:
         jointed = np.repeat(model.joint_type.numpy(), np.diff(model.joint_qd_start.numpy())) != newton.JointType.FREE
         model.joint_friction.assign(np.where(jointed, joint_friction, 0.0).astype(np.float32))
@@ -295,7 +300,8 @@ def _make_pipeline(model, options):
 
 def _run_hashes(model, options, steps, graph=False):
     """Simulate with deterministic collision and solver; return (hash, finite) per step or per graph replay."""
-    solver = SolverSteel(model, deterministic=RUN_TO_RUN, **options)
+    with expect_free_body_torsion_warning(has_torsion_radius(model)):
+        solver = SolverSteel(model, deterministic=RUN_TO_RUN, **options)
     pipeline = _make_pipeline(model, options)
     contacts = pipeline.contacts()
     state_0, state_1, control = model.state(), model.state(), model.control()
@@ -575,7 +581,8 @@ def _check_launches_replay(test, configurations):
     """Rerun every solver launch of 12 steps three times from a snapshot and require identical outputs."""
     for name, scene, options in configurations:
         with test.subTest(name):
-            solver = SolverSteel(scene, deterministic=RUN_TO_RUN, **options)
+            with expect_free_body_torsion_warning(has_torsion_radius(scene)):
+                solver = SolverSteel(scene, deterministic=RUN_TO_RUN, **options)
             test.assertEqual(solver._sparse_mass_matrix_size is not None, name == "sparse")
             pipeline = _make_pipeline(scene, options)
             contacts = pipeline.contacts()
@@ -790,11 +797,9 @@ def test_bilateral_rows_follow_element_order(test, device):
     """Give a world's mimic rows, then its loop-closure rows, their slots in element order in every mode."""
     mimic_count = 512
     builder = _build_four_bar()
-    # Many rows on one follower need the deprecated API; joint-owned mimics allow one per joint.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        for _ in range(mimic_count):
-            builder.add_constraint_mimic(joint0=1, joint1=0, coef0=0.0, coef1=1.0)
+    # Many rows on one follower need joint equalities; joint-owned mimics allow one per joint.
+    for _ in range(mimic_count):
+        newton.solvers.mujoco.add_equality_joint(builder, 1, 0)
     model = builder.finalize(device=device)
     for mode in (RUN_TO_RUN, wp.DeterministicMode.NOT_GUARANTEED):
         with test.subTest(deterministic=mode):
