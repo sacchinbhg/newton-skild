@@ -326,17 +326,20 @@ _CONTACT_CONFIGURATIONS = {
 }
 
 
-def _settled_wrench(test, model, ids, configuration, steps, *, joint_f=None, capture=False):
-    """Average the published wrenches over the last 30 of ``steps`` steps."""
+def _settled_wrench(test, model, ids, configuration, steps, *, joint_f=None, capture=False, free_body_torsion=False):
+    """Average the published wrenches over the last 30 of ``steps`` steps.
+
+    ``free_body_torsion`` marks a scene whose free load gets no patch torsion from a configured radius.
+    """
     options = dict(_CONTACT_CONFIGURATIONS[configuration])
     torsion_radius = options.pop("torsion_radius", 0.0)
     set_torsion_radius(model, torsion_radius)
     if options.get("contact_shared_anchor"):
         with test.assertWarnsRegex(NewtonWarning, "Patch friction selects"):
-            with expect_free_body_torsion_warning(torsion_radius > 0.0):
+            with expect_free_body_torsion_warning(free_body_torsion and torsion_radius > 0.0):
                 solver = SolverSteel(model, **options)
     else:
-        with expect_free_body_torsion_warning(torsion_radius > 0.0):
+        with expect_free_body_torsion_warning(free_body_torsion and torsion_radius > 0.0):
             solver = SolverSteel(model, **options)
     solver._rigid_body_angular_damping.zero_()
     pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, contact_matching="sticky")
@@ -379,7 +382,7 @@ def test_parent_wrench_carries_a_load_resting_on_the_gripper(test, device):
     model, ids = _gripper_scene(device, load_box_x=box_x)
     for configuration in _CONTACT_CONFIGURATIONS:
         with test.subTest(configuration=configuration):
-            wrench = _settled_wrench(test, model, ids, configuration, 480)
+            wrench = _settled_wrench(test, model, ids, configuration, 480, free_body_torsion=True)
             expected = [0.0, 0.0, (M_GRIP + M_BOX) * G, 0.0, -box_x * M_BOX * G, 0.0]
             np.testing.assert_allclose(wrench[ids["grip"]], expected, atol=2.0e-3)
             np.testing.assert_allclose(wrench[ids["box"]], 0.0, atol=2.0e-3)
@@ -420,7 +423,9 @@ def test_parent_wrench_includes_spin_rows(test, device):
     model, ids = _gripper_scene(device, flange_drive=False, load_box_x=0.0)
     for configuration in ("patch_spin_sleep", "propagation_spin"):
         with test.subTest(configuration=configuration):
-            wrench = _settled_wrench(test, model, ids, configuration, 240, joint_f={"flange": 0.3})
+            wrench = _settled_wrench(
+                test, model, ids, configuration, 240, joint_f={"flange": 0.3}, free_body_torsion=True
+            )
             np.testing.assert_allclose(wrench[ids["box"]], 0.0, atol=1.0e-3)
             test.assertAlmostEqual(wrench[ids["grip"], 5], 0.3, delta=1.0e-3)
 
