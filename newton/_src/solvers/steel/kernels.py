@@ -9591,8 +9591,8 @@ def build_distance_limit_rows(
     different directions. With an offset COM or descendant bodies, the impulse also changes the anchor's transverse
     velocity. A zero maximum distance bounds each axis of ``p`` at zero with two opposing rows, which are always active,
     and the minimum is ignored. What the rows leave past a bound (an offset COM, descendant bodies, that crossing step,
-    or a velocity change from contacts in the same step) :func:`project_distance_limits` removes after integration. A
-    kinematic root follows its prescribed motion and gets no rows.
+    or a velocity change from contacts in the same step) :func:`project_distance_limits` moves back onto it after
+    integration. A kinematic root follows its prescribed motion and gets no rows.
     """
     group_idx = wp.tid()
     art = group_to_art[group_idx]
@@ -9691,7 +9691,9 @@ def build_distance_limit_rows(
 @wp.kernel
 def project_distance_limits(
     distance_joint: wp.array[int],
-    distance_projected: wp.array[int],
+    distance_closure_start: wp.array[int],
+    distance_closure_joint: wp.array[int],
+    joint_enabled: wp.array[bool],
     joint_articulation: wp.array[int],
     articulation_active: wp.array[int],
     kinematic_joint_mask: wp.array[int],
@@ -9705,17 +9707,17 @@ def project_distance_limits(
 ):
     """Translate the articulation of a root DISTANCE joint so that its integrated anchor is back on a bound it passed.
 
-    Orientation, joint velocities and descendant coordinates are unchanged, and so is the kinetic energy; the next
-    step's rows remove the rate out of the bound.
+    Orientation, joint velocities and descendant coordinates are unchanged, and so is the kinetic energy. The rate out
+    of the bound is left to the next step's rows, which need not remove it, so the move can recur every step.
     """
     tid = wp.tid()
     joint = distance_joint[tid]
-    if (
-        distance_projected[tid] == 0
-        or articulation_active[joint_articulation[joint]] == 0
-        or kinematic_joint_mask[joint] != 0
-    ):
+    if articulation_active[joint_articulation[joint]] == 0 or kinematic_joint_mask[joint] != 0:
         return
+    for k in range(distance_closure_start[tid], distance_closure_start[tid + 1]):
+        # The move would open an enabled closure to the world or a kinematic body.
+        if joint_enabled[distance_closure_joint[k]]:
+            return
     dof = joint_qd_start[joint]
     lower = joint_limit_lower[dof]
     upper = joint_limit_upper[dof]
