@@ -2467,14 +2467,35 @@ def test_momentum_accuracy_holds_as_the_budget_grows(test, device):
             test.assertLess(np.abs(v[:3] - v_impulses).max(), 2.0e-6)
 
 
+def test_momentum_stall_stop_needs_measured_rows(test, device):
+    """Stop a solve at the rounding floor only when every dense row takes the measured row update.
+
+    The chain stops before sweep 30 on its own; one velocity-limit row, which the stop does not measure, keeps it sweeping.
+    """
+    inverse_mass = np.array([2.0, 2.0, 0.5])
+    v_in = np.array([5.0, 0.0, 6.0])
+    vlim = steel_kernels.PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
+    for inert_row_type, stops in ((None, True), (vlim, False)):
+        v_short, _ = _solve_momentum_chain(device, inverse_mass, v_in, 30, inert_row_type=inert_row_type)
+        v, impulses = _solve_momentum_chain(device, inverse_mass, v_in, 60, inert_row_type=inert_row_type)
+        with test.subTest(inert_row_type=inert_row_type):
+            test.assertEqual(np.array_equal(v_short, v), stops)
+            test.assertLess(np.abs(_CHAIN_J @ v[:3]).max(), 2.0e-6)
+            v_impulses = v_in + (_CHAIN_J * inverse_mass).T @ impulses
+            test.assertLess(np.abs(v[:3] - v_impulses).max(), 2.0e-6)
+
+
 # Two bilateral rows that make the adjacent velocities of a three-DOF chain agree.
 _CHAIN_J = np.array([[1.0, -1.0, 0.0], [0.0, 1.0, -1.0]])
 
 
-def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=False):
-    """Run one serial momentum sweep launch on the chain from zero impulses and return its velocity and impulses."""
+def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=False, inert_row_type=None):
+    """Run one serial momentum sweep launch on the chain from zero impulses and return its velocity and impulses.
+
+    ``inert_row_type`` appends a dense row of that type with a zero Jacobian.
+    """
     connect, contact = steel_kernels.PGS_CONSTRAINT_TYPE_CONNECT, steel_kernels.PGS_CONSTRAINT_TYPE_CONTACT
-    rows, dofs = 2, 9
+    rows, dofs = 2 + (inert_row_type is not None), 9
 
     def arr(value, dtype=float):
         return wp.array(np.asarray(value), dtype=dtype, device=device)
@@ -2492,7 +2513,10 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
         nesterov_momentum=True,
     )
     world_J, world_Y = np.zeros((1, rows, dofs)), np.zeros((1, rows, dofs))
-    world_J[0, :, :3], world_Y[0, :, :3] = _CHAIN_J, _CHAIN_J * inverse_mass
+    world_J[0, :2, :3], world_Y[0, :2, :3] = _CHAIN_J, _CHAIN_J * inverse_mass
+    row_types = np.full((1, rows), connect, np.int32)
+    if inert_row_type is not None:
+        row_types[0, 2] = inert_row_type
     velocity = np.zeros(dofs)
     velocity[:3] = v_in
     dof_indices = np.full((1, dofs), -1, np.int32)
@@ -2516,7 +2540,7 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
             impulses,
             arr(world_J.astype(np.float32)),
             arr(world_Y.astype(np.float32)),
-            arr(np.full((1, rows), connect, np.int32), int),
+            arr(row_types, int),
             arr(np.full((1, rows), -1, np.int32), int),
             zeros((1, rows)),
             *(zeros((1, rows)) for _ in range(5)),
@@ -2551,7 +2575,7 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
         block_dim=32,
         device=device,
     )
-    return v_out.numpy().astype(np.float64), impulses.numpy()[0].astype(np.float64)
+    return v_out.numpy().astype(np.float64), impulses.numpy()[0, :2].astype(np.float64)
 
 
 class TestSteelMatrixFreeMomentumExit(unittest.TestCase):
@@ -2574,6 +2598,12 @@ add_function_test(
     TestSteelMatrixFreeMomentumExit,
     "test_momentum_accuracy_holds_as_the_budget_grows",
     test_momentum_accuracy_holds_as_the_budget_grows,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_momentum_stall_stop_needs_measured_rows",
+    test_momentum_stall_stop_needs_measured_rows,
     devices=get_cuda_test_devices(),
 )
 

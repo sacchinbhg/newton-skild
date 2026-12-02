@@ -17496,9 +17496,9 @@ def _get_pgs_solve_mf_gs_kernel(
 
     Friction rows follow their normal row and solve the two tangent impulses together on
     the Coulomb disk of the current normal impulse (``FRICTION_PAIR_CUDA``). A
-    world stops early after an exactly stationary sweep: neither its impulses nor its
-    velocity changed, so every later sweep would repeat the same operations; the
-    iteration count stays an upper bound and no convergence tolerance is introduced.
+    world stops early after an exactly stationary sweep. With momentum, a world whose dense
+    rows all take the main row update also stops once it sits at the rounding floor and eight
+    sweeps fail to shrink its largest row correction; the iteration count stays an upper bound.
 
     The world velocity and impulses stay in shared memory. With ``shared_metadata`` the
     per-row metadata does as well; larger shapes stream it from global memory to keep
@@ -18077,6 +18077,14 @@ def _get_pgs_solve_mf_gs_kernel(
     bool rebuild_each_sweep = false;
     float sweep_correction = 0.0f, least_correction = 3.4e38f;
     int sweeps_without_progress = 0;
+    // The stall stop measures only the main dense row update; friction, torsion and velocity-limit rows keep it off.
+    bool stall_measured = true;
+    for (int i = lane; i < m_dense; i += 32) {{
+        const int row_type = s_meta_dense[i] & {type_mask};
+        stall_measured &= row_type != {friction_type} && row_type != {int(PGS_CONSTRAINT_TYPE_TORSION)}
+            && row_type != {vlim_type};
+    }}
+    stall_measured = __all_sync(MASK, stall_measured);
     float* mom_prev_d = &momentum_scratch.data[{offset64("world", "momentum_scratch.shape[1]")}];
     float* mom_prev_m = mom_prev_d + {M_D};
     float* mom_e_d = mom_prev_m + {M_MF};
@@ -18148,10 +18156,10 @@ def _get_pgs_solve_mf_gs_kernel(
                 rebuild_each_sweep = true;
                 continue;
             }}"""
-        # At the rounding floor a sweep that converges still shrinks its largest row correction; once that stops for
-        # a while the sweeps only cycle on rounding, and the next sweeps cannot improve the solution.
+        # A heuristic stop at the rounding floor: eight sweeps without a smaller largest row correction end the solve.
         momentum_cycle = f"""
-        if (rebuild_each_sweep && global_iter >= friction_start_iteration) {{
+        if (stall_measured && rebuild_each_sweep && global_iter >= friction_start_iteration
+            && !__any_sync(MASK, projected_limit)) {{
             if (sweep_correction < least_correction) {{
                 least_correction = sweep_correction;
                 sweeps_without_progress = 0;
@@ -18161,8 +18169,9 @@ def _get_pgs_solve_mf_gs_kernel(
         }}"""
         momentum_sweep = f"""
         if ({inner_guard}) {{
-            // A sweep that moved no velocity by more than an ulp of the largest one has reached the rounding floor;
-            // without a rebuild it could cycle there and drift from the impulses until the budget runs out.
+            // A sweep that moved no velocity by more than an ulp of the world's largest one is taken to be at the
+            // rounding floor; from there every sweep starts from the rebuilt velocity, so the velocity carries at most
+            // one sweep's rounding away from the impulses.
             if (iter > 0 && m_mf == 0 && !rebuild_each_sweep && !__any_sync(MASK, projected_limit)) {{
                 float scale = 0.0f, change = 0.0f;
                 for (int d = lane; d < {D}; d += 32) {{
