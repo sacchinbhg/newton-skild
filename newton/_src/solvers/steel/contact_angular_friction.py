@@ -18,7 +18,11 @@ import warp as wp
 from ...geometry.flags import ShapeFlags
 from ...sim import ShapeFrictionMode
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
-from ...sim.shape_contact_pairs import _shape_contact_pair_override, _shape_contact_pair_topology
+from ...sim.shape_contact_pairs import (
+    _shape_contact_pair_override,
+    _shape_contact_pair_sums_per_shape,
+    _shape_contact_pair_topology,
+)
 from .contact_torsion import _SUPPORTED_TYPES
 from .kernels import (
     MF_META_ROW_TYPE_BITS,
@@ -32,7 +36,8 @@ from .kernels import (
     override_free_rigid_angular_coefficients,
 )
 
-_COLLIDE_FLAGS = int(ShapeFlags.COLLIDE_SHAPES | ShapeFlags.COLLIDE_PARTICLES)
+# Angular rows follow rigid contacts, so a shape takes part only while it collides with shapes.
+_COLLIDE_FLAGS = int(ShapeFlags.COLLIDE_SHAPES)
 
 
 def configure_free_rigid_angular_friction(solver, model) -> None:
@@ -78,6 +83,9 @@ def configure_free_rigid_angular_friction(solver, model) -> None:
         return
     if not free_rigid_angular_rows_supported(solver):
         return
+    # A shape reaches a free-body row only through a candidate pair whose partner is on the route too, so a static
+    # shape whose partners are all articulated does not.
+    route_shape &= _shape_contact_pair_sums_per_shape(model, np.arange(model.shape_count), route_shape) > 0
     _check_coefficients(
         model,
         values,
@@ -435,7 +443,7 @@ def _free_rigid_route_body_mask(solver, model) -> np.ndarray:
 
 
 def _present_shapes(model) -> np.ndarray:
-    """Return a per-shape flag of the shapes that can collide: an empty body-variant row has no collision flags."""
+    """Return a per-shape flag of the shapes that can collide with shapes: an empty body-variant row cannot."""
     if not model._has_variant_rows:
         return np.ones(model.shape_count, dtype=bool)
     return (model.shape_flags.numpy() & _COLLIDE_FLAGS != 0) | ~model._shape_variant_row.numpy()
@@ -503,6 +511,8 @@ def _has_unsupplied_pair(
     # Patch torsion skips free-body pairs, which only the rows supply, so a radius supplies the others.
     routed = ((a & b) & 2) != 0
     unsupplied = (((a | b) & 1) != 0) & np.where(routed, not rows_enabled, ~patch & (not routed_only))
+    if not np.any(unsupplied):
+        return False
     weights = unsupplied.astype(np.int64).reshape(16, 16)
     authored, pairs = _shape_contact_pair_override(model)
     if not authored:

@@ -9690,7 +9690,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         and :meth:`reset`. Also raises while the friction coefficients of the last
         ``SHAPE_PROPERTIES`` notification, times ``contact_friction_scale``, include one that is not
         finite in float32, and for the worlds of such a shape until their :meth:`reset`, even after a
-        later notification with finite coefficients; a global shape flags every world. Such a notification
+        later notification with finite coefficients. A global shape's ``shape_material_mu`` flags every world; its
+        torsional or rolling coefficient flags the global entry and the worlds whose contacts take that component.
+        Such a notification
         raises at once unless it was captured. The solver uses zero as the coefficient of each flagged shape
         until a notification with finite coefficients, so discard the output of the flagged worlds since the
         notification, repair the coefficients and :meth:`reset` those worlds. With
