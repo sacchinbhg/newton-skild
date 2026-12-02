@@ -17440,6 +17440,15 @@ def _get_pgs_solve_local_owned_kernel(
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(template)
 
 
+# Velocity change, in float32 epsilons of the world's largest velocity, at or below which a momentum sweep is at the
+# rounding floor.
+_MOMENTUM_FLOOR_EPSILONS = 1
+# Keep the exact eager update when a warp can cover the rows or every row's response.
+_MOMENTUM_WARP_WIDTH = 32
+# Bound the number of sweeps for which the extrapolated velocity can drift from the stored impulses.
+_MOMENTUM_REBUILD_INTERVAL = 32
+
+
 @cache
 @cache
 def _get_pgs_solve_mf_gs_kernel(
@@ -18060,13 +18069,16 @@ def _get_pgs_solve_mf_gs_kernel(
     )
     # Nesterov momentum with O'Donoghue-Candes restart; per-world scratch holds
     # [lam_prev dense][lam_prev mf][e dense][e mf].
-    momentum_init = momentum_sweep = ""
+    momentum_init = momentum_sweep = momentum_exit = ""
     if inner_momentum:
         # Dense and free row capacities can exceed the available registers. Keep
         # their histories in per-world scratch; velocity history is per lane.
         momentum_init = f"""
     float previous_velocity[{ELEMS_PER_LANE}];
     bool projected_limit = false;
+    bool affine_pending = false;
+    bool rebuild_each_sweep = false;
+    bool eager_rebuild = true;
     float* mom_prev_d = &momentum_scratch.data[{offset64("world", "momentum_scratch.shape[1]")}];
     float* mom_prev_m = mom_prev_d + {M_D};
     float* mom_e_d = mom_prev_m + {M_MF};
@@ -18107,13 +18119,21 @@ def _get_pgs_solve_mf_gs_kernel(
             restart="global_iter == friction_start_iteration",
         )
         momentum_init += declarations
-        momentum_sweep = f"""
-        if ({inner_guard}) {{
-            {update}
-            // The retained dense matrix and entry impulses determine the whole velocity
-            // while no stateless clamp has acted. Round once, including on fast-spinning bodies.
-            const bool dense_affine = m_mf == 0 && !__any_sync(MASK, projected_limit);
-            if (beta != 0.0f && dense_affine) {{
+        # Padded DOFs and disjoint small mechanisms do not make a dense response. During the first sweep the row
+        # coefficients are already in registers. One row spanning more than a warp makes the dense pass worth deferring.
+        if D > _MOMENTUM_WARP_WIDTH and M_D > _MOMENTUM_WARP_WIDTH:
+            count_response = lanes(f"                    if ({{d}} < {D}) support += cur_dY_{{k}} != 0.0f;")
+            dense_consume += f"""
+                if (iter == 0 && m_dense > {_MOMENTUM_WARP_WIDTH} && m_mf == 0 && eager_rebuild) {{
+                    int support = 0;
+{count_response}
+                    for (int o = 16; o; o >>= 1) support += __shfl_xor_sync(MASK, support, o);
+                    eager_rebuild = support <= {_MOMENTUM_WARP_WIDTH};
+                }}"""
+        # The retained dense matrix and entry impulses determine the whole velocity
+        # while no stateless clamp has acted. Round once, including on fast-spinning bodies.
+        # When deferring, shift the velocity history by the rebuild correction so only sweep motion is extrapolated.
+        dense_rebuild = f"""
                 for (int d = lane; d < {D}; d += 32) {{
                     const int dof = world_dof_indices.data[dof_map_base + d];
                     if (dof < 0) continue;
@@ -18123,10 +18143,57 @@ def _get_pgs_solve_mf_gs_kernel(
                         const double e = (double)s_lam_dense[i] - world_impulses.data[off_dense + i];
                         v += Y_world.data[jy_world_base + i * {D} + d] * e;
                     }}
-                    s_v[d] = (float)v;
+                    const float rebuilt = (float)v;
+                    {{track}}if (!eager_rebuild) previous_velocity[d / 32] = rebuilt - (s_v[d] - previous_velocity[d / 32]);
+                    s_v[d] = rebuilt;
                 }}
                 __syncwarp();
-            }} else if (beta != 0.0f && __any_sync(MASK, reapply_impulses)) {{
+                affine_pending = false;"""
+        exit_rebuild = dense_rebuild.replace("{track}", "rebuild_moved |= s_v[d] != rebuilt;\n                    ")
+        dense_rebuild = dense_rebuild.replace("{track}", "")
+        # A stationary sweep ends the solve only if its velocity is also the rebuilt one. If the rebuild moved it,
+        # the sweep stalled on its own rounding, so every remaining sweep starts from a rebuilt velocity.
+        momentum_exit = f"""
+            bool rebuild_moved = false;
+            if (affine_pending && !__any_sync(MASK, projected_limit)) {{{exit_rebuild}
+            }}
+            if (__any_sync(MASK, rebuild_moved)) {{
+                rebuild_each_sweep = true;
+                continue;
+            }}"""
+        momentum_sweep = f"""
+        if ({inner_guard}) {{
+            // A sweep that moved no velocity by more than float32 epsilon times the world's largest one is taken to be
+            // at the rounding floor; from there every sweep starts from the rebuilt velocity, so the velocity carries at
+            // most one sweep's rounding away from the impulses.
+            if (!eager_rebuild && iter > 0 && m_mf == 0 && !rebuild_each_sweep && !__any_sync(MASK, projected_limit)) {{
+                float scale = 0.0f, change = 0.0f;
+                for (int d = lane; d < {D}; d += 32) {{
+                    scale = fmaxf(scale, fabsf(s_v[d]));
+                    change = fmaxf(change, fabsf(s_v[d] - previous_velocity[d / 32]));
+                }}
+                for (int o = 16; o; o >>= 1) {{
+                    scale = fmaxf(scale, __shfl_xor_sync(MASK, scale, o));
+                    change = fmaxf(change, __shfl_xor_sync(MASK, change, o));
+                }}
+                rebuild_each_sweep = change <= {_MOMENTUM_FLOOR_EPSILONS}.0f * 1.1920929e-7f * scale;
+            }}
+            {update}
+            // Short and sparse systems keep the eager cadence. For wide responses, periodic residual replacement
+            // bounds drift even when no single projected increment triggers the roundoff check.
+            const bool dense_affine = m_mf == 0 && !__any_sync(MASK, projected_limit);
+            bool rebuild, reapply;
+            if (eager_rebuild) {{
+                rebuild = beta != 0.0f && dense_affine;
+                reapply = !rebuild && beta != 0.0f && __any_sync(MASK, reapply_impulses);
+            }} else {{
+                reapply = beta != 0.0f && __any_sync(MASK, reapply_impulses);
+                affine_pending = dense_affine && (affine_pending || beta != 0.0f);
+                const bool refresh = reapply || iter % {_MOMENTUM_REBUILD_INTERVAL} == 0 || iter == iterations - 1;
+                rebuild = dense_affine && (rebuild_each_sweep || (affine_pending && refresh));
+            }}
+            if (rebuild) {{{dense_rebuild}
+            }} else if (reapply) {{
                 // Advance the mixed velocity from its stored row increments when rounding
                 // erased an increment or exceeded the last projected correction.
                 for (int d = lane; d < {D}; d += 32) {{
@@ -18396,7 +18463,9 @@ def _get_pgs_solve_mf_gs_kernel(
 
         // An exactly stationary sweep is a fixed point once friction rows are active; later
         // sweeps are redundant.
-        if (global_iter >= friction_start_iteration && __ballot_sync(MASK, iteration_changed != 0) == 0u) break;
+        if (global_iter >= friction_start_iteration && __ballot_sync(MASK, iteration_changed != 0) == 0u) {{{momentum_exit}
+            break;
+        }}
     }}
 
     for (int d = lane; d < {D}; d += 32) {{

@@ -1262,7 +1262,10 @@ def test_colored_sweep_bodies_match_immediate(test, device):
 
 
 def test_colored_mixed_routes_match_immediate(test, device):
-    """Solve a same-articulation dense contact and a colored propagation contact in one step, as immediate does."""
+    """Solve a same-articulation dense contact and a colored propagation contact in one step, as immediate does.
+
+    Plain sweeps isolate the routes; the solver default adds momentum, whose roundoff correction only immediate runs.
+    """
 
     def build():
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
@@ -1297,23 +1300,27 @@ def test_colored_mixed_routes_match_immediate(test, device):
         builder.add_shape_sphere(sphere, radius=0.05, cfg=cfg)
         return builder.finalize(device=device)
 
-    traces = {}
-    for response, routes in (("immediate", {0, 1}), ("colored", {0, 2})):
-        trace, paths, solver, count = _step_compliant(build(), response, 60, stiffness=3000.0, damping=20.0)
-        test.assertEqual(paths, routes)
-        test.assertEqual(solver.compliance_contact_count, count)
-        gamma = {
-            0: solver._compliance.dense_gamma.numpy(),
-            1: solver._compliance.mf_gamma.numpy(),
-            2: solver._compliance.propagation_gamma.numpy(),
-        }
-        mapping = zip(
-            *(a.numpy()[:count] for a in (solver._contact_path, solver._contact_world, solver._contact_slot)),
-            strict=True,
-        )
-        test.assertTrue(all(gamma[int(path)][world, slot] > 0.0 for path, world, slot in mapping))
-        traces[response] = trace
-    np.testing.assert_allclose(traces["colored"], traces["immediate"], atol=1e-6, rtol=0)
+    for momentum in (False, None):
+        traces = {}
+        for response, routes in (("immediate", {0, 1}), ("colored", {0, 2})):
+            trace, paths, solver, count = _step_compliant(
+                build(), response, 60, stiffness=3000.0, damping=20.0, nesterov_momentum=momentum
+            )
+            test.assertEqual(paths, routes)
+            test.assertEqual(solver.compliance_contact_count, count)
+            gamma = {
+                0: solver._compliance.dense_gamma.numpy(),
+                1: solver._compliance.mf_gamma.numpy(),
+                2: solver._compliance.propagation_gamma.numpy(),
+            }
+            mapping = zip(
+                *(a.numpy()[:count] for a in (solver._contact_path, solver._contact_world, solver._contact_slot)),
+                strict=True,
+            )
+            test.assertTrue(all(gamma[int(path)][world, slot] > 0.0 for path, world, slot in mapping))
+            traces[response] = trace
+        with test.subTest(nesterov_momentum=momentum):
+            np.testing.assert_allclose(traces["colored"], traces["immediate"], atol=1e-6, rtol=0)
 
 
 def test_colored_serial_tail_keeps_compliance(test, device):
