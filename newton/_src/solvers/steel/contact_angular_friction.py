@@ -32,6 +32,8 @@ from .kernels import (
     override_free_rigid_angular_coefficients,
 )
 
+_COLLIDE_FLAGS = int(ShapeFlags.COLLIDE_SHAPES | ShapeFlags.COLLIDE_PARTICLES)
+
 
 def configure_free_rigid_angular_friction(solver, model) -> None:
     """Decide from the shapes' friction modes and the solver-wide overrides whether free-body contacts get angular rows.
@@ -44,6 +46,7 @@ def configure_free_rigid_angular_friction(solver, model) -> None:
     overridden = torsional is not None or rolling is not None
     solver._free_rigid_angular_rows = False
     solver._free_rigid_route_body = None
+    solver._free_rigid_route_shape = None
     solver._free_rigid_override_modes = None
     # Explicit overrides are checked whatever the model holds. Scaled in float32, as the kernels scale the shapes'
     # coefficients; -1 keeps the shape data.
@@ -75,10 +78,21 @@ def configure_free_rigid_angular_friction(solver, model) -> None:
         return
     if not free_rigid_angular_rows_supported(solver):
         return
-    _check_coefficients(model, values, solver._contact_friction_scale, solver._free_rigid_override_values)
+    _check_coefficients(
+        model,
+        values,
+        route_shape & _present_shapes(model),
+        solver._contact_friction_scale,
+        solver._free_rigid_override_values,
+    )
     solver._free_rigid_angular_rows = True
     solver._free_rigid_angular_enabled = wp.zeros((int(model.world_count) + 2, 2), dtype=wp.int32, device=model.device)
     solver._free_rigid_route_body = wp.array(route_body, dtype=wp.int32, device=model.device)
+    solver._free_rigid_route_shape = wp.array(route_shape.astype(np.int32), dtype=wp.int32, device=model.device)
+    solver._free_rigid_angular_active = wp.zeros(model.shape_count, dtype=wp.int32, device=model.device)
+    solver._free_rigid_variant_row = (
+        model._shape_variant_row if model._has_variant_rows else wp.zeros(1, dtype=wp.bool, device=model.device)
+    )
     if overridden:
         solver._free_rigid_override_modes = wp.zeros(model.shape_count, dtype=wp.int32, device=model.device)
 
@@ -115,14 +129,10 @@ def unsupplied_angular_friction(solver, modes: np.ndarray, torsion_radius: np.nd
     A pair whose bodies both take the free-body route gets the rows its modes enable, and nothing without the
     free-body angular rows; off that route torsional friction comes from a positive ``torsion_radius`` [m] on either
     shape when contact torsion supports both geometries. A body-variant row that the current selection leaves empty
-    has no pairs. The last two values are whether an unsupplied rolling, or torsional, request is on a free-body pair.
+    has no pairs. Returns the unsupplied rolling requests on free-body pairs and off them, then the same for torsion.
     """
     model = solver.model
-    present = None
-    if model._has_variant_rows:
-        # The pipeline gives an empty variant row, whose selection cleared its collision flags, no contacts.
-        colliding = model.shape_flags.numpy() & int(ShapeFlags.COLLIDE_SHAPES | ShapeFlags.COLLIDE_PARTICLES) != 0
-        present = colliding | ~model._shape_variant_row.numpy()
+    present = _present_shapes(model) if model._has_variant_rows else None
     shape_body = model.shape_body.numpy()
     route = np.zeros(max(model.body_count, 1), dtype=np.int32)
     if solver._has_free_rigid_bodies:
@@ -130,24 +140,18 @@ def unsupplied_angular_friction(solver, modes: np.ndarray, torsion_radius: np.nd
     on_route = (shape_body < 0) | (route[np.maximum(shape_body, 0)] != 0)
     rows = solver._free_rigid_angular_rows
     none = np.zeros_like(on_route)
-    rolling_requested = modes & FRICTION_ROLLING_BIT != 0
-    rolling = _has_unsupplied_pair(model, rolling_requested, on_route, none, none, rows, present)
-    rolling_routed = (
-        rolling
-        and not rows
-        and _has_unsupplied_pair(model, rolling_requested, on_route, none, none, rows, present, True)
-    )
     # Patch torsion, host and device, builds a row only when both shapes have supported geometry.
     geometry = np.isin(model.shape_type.numpy(), _SUPPORTED_TYPES)
-    torsional_requested = modes & FRICTION_TORSIONAL_BIT != 0
-    radius = torsion_radius > 0.0
-    torsional = _has_unsupplied_pair(model, torsional_requested, on_route, radius, geometry, rows, present)
-    torsional_routed = (
-        torsional
-        and not rows
-        and _has_unsupplied_pair(model, torsional_requested, on_route, radius, geometry, rows, present, True)
-    )
-    return rolling, torsional, rolling_routed, torsional_routed
+    unsupplied = []
+    for bit, radius, supported in (
+        (FRICTION_ROLLING_BIT, none, none),
+        (FRICTION_TORSIONAL_BIT, torsion_radius > 0.0, geometry),
+    ):
+        requested = modes & bit != 0
+        # Free-body pairs count only without rows; with rows assumed, only the pairs off the route remain.
+        unsupplied.append(_has_unsupplied_pair(model, requested, on_route, radius, supported, rows, present, True))
+        unsupplied.append(_has_unsupplied_pair(model, requested, on_route, radius, supported, True, present))
+    return tuple(unsupplied)
 
 
 def refresh_free_rigid_angular_friction(solver) -> None:
@@ -166,8 +170,13 @@ def refresh_free_rigid_angular_friction(solver) -> None:
             int(modes is not None),
             model.shape_world,
             int(model.world_count),
+            solver._free_rigid_route_shape,
+            model.shape_flags,
+            solver._free_rigid_variant_row,
+            int(model._has_variant_rows),
+            _COLLIDE_FLAGS,
         ],
-        outputs=[enabled],
+        outputs=[enabled, solver._free_rigid_angular_active],
         device=model.device,
     )
     torsional_override, rolling_override = solver._free_rigid_override_values
@@ -179,6 +188,7 @@ def refresh_free_rigid_angular_friction(solver) -> None:
             model.shape_material_mu_rolling,
             solver._contact_friction_scale,
             enabled,
+            solver._free_rigid_angular_active,
             int(torsional_override >= 0.0),
             int(rolling_override >= 0.0),
             model.shape_world,
@@ -214,9 +224,11 @@ def refresh_free_rigid_angular_friction(solver) -> None:
 def validate_free_rigid_angular_friction(solver) -> None:
     """Read the friction modes and the coefficients they enable on the host and raise :class:`ValueError` if invalid."""
     if solver._free_rigid_angular_rows and solver.model.shape_material_friction_mode is not None:
-        values = solver.model.shape_material_friction_mode.numpy()
+        model = solver.model
+        values = model.shape_material_friction_mode.numpy()
         _check_mode_values(values)
-        _check_coefficients(solver.model, values, solver._contact_friction_scale, solver._free_rigid_override_values)
+        active = (solver._free_rigid_route_shape.numpy() != 0) & _present_shapes(model)
+        _check_coefficients(model, values, active, solver._contact_friction_scale, solver._free_rigid_override_values)
 
 
 def launch_free_rigid_angular_friction_rows(solver, state_aug, contacts, threads: int) -> None:
@@ -422,6 +434,13 @@ def _free_rigid_route_body_mask(solver, model) -> np.ndarray:
     return route
 
 
+def _present_shapes(model) -> np.ndarray:
+    """Return a per-shape flag of the shapes that can collide: an empty body-variant row has no collision flags."""
+    if not model._has_variant_rows:
+        return np.ones(model.shape_count, dtype=bool)
+    return (model.shape_flags.numpy() & _COLLIDE_FLAGS != 0) | ~model._shape_variant_row.numpy()
+
+
 def _check_mode_values(values: np.ndarray) -> None:
     """Reject a friction mode outside :class:`~newton.ShapeFrictionMode`."""
     invalid = np.setdiff1d(values, [int(mode) for mode in ShapeFrictionMode])
@@ -429,11 +448,12 @@ def _check_mode_values(values: np.ndarray) -> None:
         raise ValueError(f"shape_material_friction_mode must be a ShapeFrictionMode value, got {int(invalid[0])}")
 
 
-def _check_coefficients(model, modes: np.ndarray, scale: float, overrides: list[float]) -> None:
+def _check_coefficients(model, modes: np.ndarray, active: np.ndarray, scale: float, overrides: list[float]) -> None:
     """Reject a coefficient a friction mode can enable that is negative, non-finite, or out of float32 range scaled.
 
-    A contact gets a component when either shape enables it, so then the coefficient of every shape in a world where
-    a shape enables it, or a global shape does, counts (any world for a global shape), unless a solver-wide override
+    Only ``active`` shapes, those that can touch a free-body row, enable or count. A contact gets a component when
+    either shape enables it, so then the coefficient of every active shape in a world where an active shape enables
+    it, or a global one does, counts (any world for a global shape), unless a solver-wide override
     (``overrides[i] >= 0``) replaces that coefficient.
     """
     world = model.shape_world.numpy()
@@ -441,13 +461,13 @@ def _check_coefficients(model, modes: np.ndarray, scale: float, overrides: list[
         ("shape_material_mu_torsional", model.shape_material_mu_torsional, FRICTION_TORSIONAL_BIT, overrides[0]),
         ("shape_material_mu_rolling", model.shape_material_mu_rolling, FRICTION_ROLLING_BIT, overrides[1]),
     ):
-        enables = modes & bit != 0
+        enables = (modes & bit != 0) & active
         if override >= 0.0 or not np.any(enables):
             continue
         if np.any(enables & (world < 0)):
-            counted = np.ones_like(enables)
+            counted = active
         else:
-            counted = (world < 0) | np.isin(world, world[enables])
+            counted = active & ((world < 0) | np.isin(world, world[enables]))
         values = array.numpy()[counted]
         if not np.all(np.isfinite(values)) or np.any(values < 0.0):
             raise ValueError(f"{name} must be finite and non-negative when a shape's friction mode enables it")

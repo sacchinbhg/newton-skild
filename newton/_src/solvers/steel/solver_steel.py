@@ -4245,30 +4245,31 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Each candidate pair is checked against the rows its contacts get, from either shape's mode. Patch torsion
         # is fixed at construction, so a radius set on a solver built without it supplies nothing.
         effective_radii = radii if self._contact_torsion_enabled else np.zeros_like(radii)
-        rolling, missing, rolling_routed, torsional_routed = unsupplied_angular_friction(self, modes, effective_radii)
+        rolling_routed, rolling_other, torsional_routed, torsional_other = unsupplied_angular_friction(
+            self, modes, effective_radii
+        )
+        rows_supported = free_rigid_angular_rows_supported(self)
+        rebuild = "construct a new solver for the edited modes"
+        # A free-body request and an articulated one can both be unsupplied; each gets its own remedy.
         limits = []
-        if rolling:
-            if not free_rigid_angular_rows_supported(self):
-                limits.append("does not support rolling friction in this configuration")
-            elif rolling_routed:
-                limits.append(
-                    "builds free-body rolling rows only for the friction modes it was constructed with; "
-                    "construct a new solver for the edited modes"
-                )
-            else:
-                limits.append("does not support rolling friction on articulated contacts")
-        if missing and torsional_routed and free_rigid_angular_rows_supported(self):
+        if not rows_supported and (rolling_routed or rolling_other):
+            limits.append("does not support rolling friction in this configuration")
+        if rows_supported and rolling_routed:
             limits.append(
-                "builds free-body spin rows only for the friction modes it was constructed with; "
-                "construct a new solver for the edited modes"
+                f"builds free-body rolling rows only for the friction modes it was constructed with; {rebuild}"
             )
-        elif missing:
+        if rows_supported and rolling_other:
+            limits.append("does not support rolling friction on articulated contacts")
+        if rows_supported and torsional_routed:
+            limits.append(f"builds free-body spin rows only for the friction modes it was constructed with; {rebuild}")
+        if torsional_other or (torsional_routed and not rows_supported):
             limit = (
                 "applies torsional friction to articulated contacts only for shapes with a positive "
                 "steel:min_torsional_patch_radius"
             )
             if not self._contact_torsion_enabled and np.any(radii > 0.0):
-                if not unsupplied_angular_friction(self, modes, radii)[1]:
+                _, _, routed, other = unsupplied_angular_friction(self, modes, radii)
+                if not other and not (routed and not rows_supported):
                     limit += " when it is constructed; construct a new solver to use the radii set since"
             limits.append(limit)
         if limits:

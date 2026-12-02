@@ -8021,14 +8021,27 @@ def mark_free_rigid_angular_components(
     has_friction_mode: int,
     shape_world: wp.array[wp.int32],
     world_count: int,
+    shape_on_route: wp.array[wp.int32],
+    shape_flags: wp.array[wp.int32],
+    shape_variant_row: wp.array[wp.bool],
+    has_variant_rows: int,
+    collide_flags: int,
     # outputs
     enabled: wp.array2d[wp.int32],
+    shape_active: wp.array[wp.int32],
 ):
     """Mark per world the components a shape's mode enables: ``enabled[world, 0]`` torsional, ``[world, 1]`` rolling.
 
-    Row ``world_count`` holds the global shapes' modes; row ``world_count + 1`` is set when any shape enables one.
+    Only shapes that can touch a free-body row count (``shape_active``): on the free-body route and, in a body-variant
+    row, colliding. Row ``world_count`` holds the global shapes' modes; row ``world_count + 1`` is set when any does.
     """
     shape = wp.tid()
+    active = shape_on_route[shape] != 0
+    if active and has_variant_rows != 0 and shape_variant_row[shape]:
+        active = (shape_flags[shape] & collide_flags) != 0
+    shape_active[shape] = int(active)
+    if not active:
+        return
     mode = int(ShapeFrictionMode.SLIDING)
     if has_friction_mode != 0:
         mode = shape_material_friction_mode[shape]
@@ -8050,6 +8063,7 @@ def clamp_free_rigid_angular_coefficients(
     shape_mu_rolling: wp.array[float],
     scale: float,
     enabled: wp.array2d[wp.int32],
+    shape_active: wp.array[wp.int32],
     torsional_overridden: int,
     rolling_overridden: int,
     shape_world: wp.array[wp.int32],
@@ -8063,9 +8077,9 @@ def clamp_free_rigid_angular_coefficients(
 ):
     """Write each shape's torsional and rolling coefficients [m] times ``scale``, zero if negative or non-finite.
 
-    A coefficient that is negative, or not finite once scaled, is flagged when no override replaces it and a mode
-    enables its component in the shape's world or on a global shape (any world for a global shape), as
-    :func:`scale_shape_friction` flags sliding friction.
+    A coefficient that is negative, or not finite once scaled, is flagged on an active shape when no override replaces
+    it and a mode enables its component in the shape's world or on a global shape; a global shape flags the worlds
+    where its component is enabled, all of them when a global shape enables it.
     """
     shape = wp.tid()
     world = shape_world[shape]
@@ -8074,6 +8088,7 @@ def clamp_free_rigid_angular_coefficients(
     torsional = torsional_raw * scale
     rolling = rolling_raw * scale
     rejected = False
+    rejected_components = wp.vec2i(0, 0)
     for component in range(2):
         raw = torsional_raw
         value = torsional
@@ -8088,22 +8103,29 @@ def clamp_free_rigid_angular_coefficients(
                 active = active or enabled[world, component] != 0
             else:
                 active = enabled[world_count + 1, component] != 0
-            rejected = rejected or (active and overridden == 0)
+            if active and overridden == 0 and shape_active[shape] != 0:
+                rejected = True
+                rejected_components[component] = 1
             if component == 0:
                 torsional = 0.0
             else:
                 rolling = 0.0
     if rejected:
         wp.atomic_min(angular_mu_invalid, 0, shape)
-        world = shape_world[shape]
         if world >= 0:
             shape_mu_invalid_world[world] = True
             shape_friction_rejected[world] = True
         else:
-            # A global shape collides with every world.
+            # A global shape reaches the worlds whose contacts take its rejected component.
             for entry in range(world_count + 1):
-                shape_mu_invalid_world[entry] = True
-                shape_friction_rejected[entry] = True
+                reached = entry == world_count
+                for component in range(2):
+                    if rejected_components[component] != 0:
+                        if enabled[world_count, component] != 0 or enabled[entry, component] != 0:
+                            reached = True
+                if reached:
+                    shape_mu_invalid_world[entry] = True
+                    shape_friction_rejected[entry] = True
     free_rigid_mu_torsional[shape] = torsional
     free_rigid_mu_rolling[shape] = rolling
 

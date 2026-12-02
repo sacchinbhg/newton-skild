@@ -1697,6 +1697,140 @@ class TestFreeRigidAngularFrictionOverrides(unittest.TestCase):
                 solver.reset(model.state())
                 solver.check_constraint_capacity()
 
+    def test_coefficients_of_shapes_off_the_free_body_route_are_not_validated(self):
+        """A hinged sphere's rolling mode enables nothing and its coefficient is unchecked while another world rolls."""
+        inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+        pose = wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity())
+        cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu_rolling=4.0e-3, friction_mode=_ROLLING_ONLY)
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        hinged = None
+        for hinge in (True, False):
+            builder.begin_world()
+            builder.add_ground_plane()
+            if hinge:
+                body = builder.add_link(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+                joint = builder.add_joint_revolute(-1, body, axis=wp.vec3(1.0, 0.0, 0.0), parent_xform=pose)
+                builder.add_articulation([joint])
+                hinged = builder.add_shape_sphere(body, radius=_RADIUS, cfg=cfg)
+            else:
+                body = builder.add_body(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+                builder.add_shape_sphere(body, radius=_RADIUS, cfg=cfg)
+            builder.end_world()
+        model = builder.finalize()
+        values = model.shape_material_mu_rolling.numpy()
+        values[hinged] = 1.0e38
+        model.shape_material_mu_rolling.assign(values)
+        with self.assertWarnsRegex(NewtonWarning, "does not support rolling friction on articulated contacts"):
+            solver = SolverSteel(model, contact_friction_scale=4.0)
+        self.assertTrue(solver._free_rigid_angular_rows)
+        model.shape_material_mu_rolling.fill_(4.0e-3)
+        with self.assertWarnsRegex(NewtonWarning, "does not support rolling friction on articulated contacts"):
+            solver = SolverSteel(model, contact_friction_scale=4.0)
+        with wp.ScopedCapture(model.device) as capture:
+            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        model.shape_material_mu_rolling.assign(values)
+        wp.capture_launch(capture.graph)
+        solver.check_constraint_capacity()
+
+    def test_coefficients_of_an_empty_variant_row_are_not_validated(self):
+        """An empty variant row keeps its rolling mode but no collision flags, so it enables and counts nothing."""
+        inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+        pose = wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity())
+        rolling = newton.ModelBuilder.ShapeConfig(density=0.0, mu_rolling=4.0e-3, friction_mode=_ROLLING_ONLY)
+        sliding = newton.ModelBuilder.ShapeConfig(density=0.0, mu_rolling=4.0e-3)
+        variants = []
+        for long in (False, True):
+            variant = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            body = variant.add_body()
+            variant.add_shape_sphere(body, radius=_RADIUS, cfg=sliding)
+            if long:
+                variant.add_shape_sphere(body, radius=0.5 * _RADIUS, cfg=rolling)
+            variants.append(variant)
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        for world in range(2):
+            builder.begin_world()
+            builder.add_ground_plane()
+            body = builder.add_body(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+            if world == 0:
+                builder.add_shape_sphere(body, radius=_RADIUS, cfg=rolling)
+            else:
+                builder.add_body_variants(body, variants, initial=1)
+                variant_body = body
+            builder.end_world()
+        model = builder.finalize()
+        solver = SolverSteel(model, contact_friction_scale=4.0)
+        self.assertTrue(solver._free_rigid_angular_rows)
+        flags = model.select_body_variants(
+            wp.array([0], dtype=wp.int32, device=model.device),
+            bodies=wp.array([variant_body], dtype=wp.int32, device=model.device),
+        )
+        solver.notify_model_changed(flags)
+        world = model.shape_world.numpy()
+        values = model.shape_material_mu_rolling.numpy()
+        values[world == 1] = 1.0e38
+        model.shape_material_mu_rolling.assign(values)
+        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        solver.check_constraint_capacity()
+
+    def test_global_shape_rejection_flags_only_the_worlds_that_take_the_component(self):
+        """A shared plane's overflowing coefficient flags the worlds whose contacts take that component, and itself."""
+        inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+        for name, mode in (("shape_material_mu_rolling", _ROLLING_ONLY), ("shape_material_mu_torsional", _TORSIONAL)):
+            with self.subTest(name=name):
+                builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+                plane = builder.add_ground_plane()
+                for world_mode in (mode, newton.ShapeFrictionMode.SLIDING):
+                    builder.begin_world()
+                    body = builder.add_body(
+                        xform=wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity()), mass=_MASS, inertia=inertia
+                    )
+                    builder.add_shape_sphere(
+                        body, radius=_RADIUS, cfg=newton.ModelBuilder.ShapeConfig(density=0.0, friction_mode=world_mode)
+                    )
+                    builder.end_world()
+                model = builder.finalize()
+                getattr(model, name).fill_(4.0e-3)
+                solver = SolverSteel(model, contact_friction_scale=4.0)
+                with wp.ScopedCapture(model.device) as capture:
+                    solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+                values = getattr(model, name).numpy()
+                values[plane] = 1.0e38
+                getattr(model, name).assign(values)
+                wp.capture_launch(capture.graph)
+                with self.assertRaisesRegex(RuntimeError, "enabled torsional or rolling coefficient"):
+                    solver.check_constraint_capacity()
+                np.testing.assert_array_equal(solver._shape_mu_invalid_world.numpy(), [True, False, True])
+                np.testing.assert_array_equal(solver._shape_friction_rejected.numpy(), [True, False, True])
+
+    def test_mode_warning_names_each_remedy_for_free_body_and_articulated_torsion(self):
+        """A torsional edit on a free sphere and on a hinged sphere without a patch radius names both remedies."""
+        inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+        pose = wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity())
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverSteel.register_custom_attributes(builder)
+        for hinge in (False, True):
+            builder.begin_world()
+            builder.add_ground_plane()
+            if hinge:
+                body = builder.add_link(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+                joint = builder.add_joint_revolute(-1, body, axis=wp.vec3(1.0, 0.0, 0.0), parent_xform=pose)
+                builder.add_articulation([joint])
+            else:
+                body = builder.add_body(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+            builder.add_shape_sphere(body, radius=_RADIUS, cfg=newton.ModelBuilder.ShapeConfig(density=0.0))
+            builder.end_world()
+        model = builder.finalize()
+        solver = SolverSteel(model)
+        self.assertFalse(solver._free_rigid_angular_rows)
+        model.shape_material_friction_mode.fill_(int(_TORSIONAL))
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        messages = [str(w.message) for w in seen if issubclass(w.category, NewtonWarning)]
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("spin rows only for the friction modes it was constructed with", messages[0])
+        self.assertIn("applies torsional friction to articulated contacts only", messages[0])
+
 
 _PROPAGATION = {"articulated_contact_response": "propagation"}
 _RESPONSES = {"immediate": {}, "propagation": _PROPAGATION}
