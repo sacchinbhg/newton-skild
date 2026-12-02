@@ -41,11 +41,17 @@ import warp as wp
 from .closure_direct_symbolic import SparseCholeskyPlan
 from .friction_patches import WARP_DETERMINISM_OFF
 from .kernels import (
+    CONNECT_BASIS_AUTO,
+    CONNECT_BASIS_EIG,
+    CONNECT_BASIS_WORLD,
     CONNECT_MAX_ROWS,
+    CONNECT_ROW_REL_TOL,
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
+    SYM3_EIG_SWEEPS,
     _closure_anchor_parts,
+    _connect_hinge_frame,
     _connect_rotation_rows,
     _walk_has_free_dof,
 )
@@ -581,6 +587,7 @@ def ds_connect_geometry(
     articulation_ref_t: wp.array[wp.vec3],
     articulation_start: wp.array[int],
     joint_child: wp.array[int],
+    basis: int,
     # outputs
     geom_row: wp.array2d[float],
     geom_closure: wp.array2d[float],
@@ -649,8 +656,24 @@ def ds_connect_geometry(
     target = float(0.0)
     angular = float(0.0)
     if r < 3:
-        e[r] = 1.0
-        phi = delta[r]
+        if basis == CONNECT_BASIS_AUTO and connect_rows[k] == 5:
+            # Point rows along the live hinge axis and its two normals: on a planar linkage the axial row is
+            # structurally zero however the linkage is oriented, instead of a world-axis row that a tilt makes weak
+            # but nonzero (see ``rebasis_connect_rows_for_size``).
+            a_p, _a_c, h1, h2 = _connect_hinge_frame(
+                body_p, body_c, joint, joint_axis[joint_qd_start[joint]], joint_X_p, joint_X_c, body_q
+            )
+            if r == 0:
+                e = wp.normalize(a_p)
+            elif r == 1:
+                e = h1
+            else:
+                e = h2
+            phi = wp.dot(e, delta)
+        else:
+            # World axes; under "eig" and "auto" the rows kernel rotates BALL and FIXED groups into their eigenbasis.
+            e[r] = 1.0
+            phi = delta[r]
         if prescribed:
             target = -wp.dot(e, v_a)
     else:
@@ -683,10 +706,95 @@ def ds_connect_geometry(
         geom_closure[k, 7] = 1.0 if match else 2.0
 
 
+_SYM3_EIG_C = r"""
+// Eigenvectors of the symmetric 3x3 matrix g (xx, yy, zz, xy, xz, yz) as rows of E, by decreasing eigenvalue
+// (cyclic Jacobi, SYM3_EIG_SWEEPS sweeps; each row's largest component made positive). Same algorithm as
+// kernels._sym3_eig_rows.
+#define SYM3_EIG(g, E) do { \
+    float a_[3][3] = {{g[0], g[3], g[4]}, {g[3], g[1], g[5]}, {g[4], g[5], g[2]}}; \
+    float V_[3][3] = {{1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 0.f, 1.f}}; \
+    for (int sw_ = 0; sw_ < SYM3_EIG_SWEEPS_; sw_++) { \
+        for (int pr_ = 0; pr_ < 3; pr_++) { \
+            const int p_ = pr_ == 2 ? 1 : 0, q_ = pr_ == 0 ? 1 : 2; \
+            const float apq_ = a_[p_][q_]; \
+            if (apq_ == 0.0f || fabsf(apq_) <= 1.0e-30f * (fabsf(a_[p_][p_]) + fabsf(a_[q_][q_]))) continue; \
+            const float th_ = (a_[q_][q_] - a_[p_][p_]) / (2.0f * apq_); \
+            const float t_ = fabsf(th_) > 1.0e15f ? 0.5f / th_ : copysignf(1.0f, th_) / (fabsf(th_) + sqrtf(th_ * th_ + 1.0f)); \
+            const float c_ = 1.0f / sqrtf(t_ * t_ + 1.0f), s_ = t_ * c_; \
+            for (int k_ = 0; k_ < 3; k_++) { const float x_ = a_[k_][p_], y_ = a_[k_][q_]; a_[k_][p_] = c_ * x_ - s_ * y_; a_[k_][q_] = s_ * x_ + c_ * y_; } \
+            for (int k_ = 0; k_ < 3; k_++) { const float x_ = a_[p_][k_], y_ = a_[q_][k_]; a_[p_][k_] = c_ * x_ - s_ * y_; a_[q_][k_] = s_ * x_ + c_ * y_; } \
+            for (int k_ = 0; k_ < 3; k_++) { const float x_ = V_[k_][p_], y_ = V_[k_][q_]; V_[k_][p_] = c_ * x_ - s_ * y_; V_[k_][q_] = s_ * x_ + c_ * y_; } \
+        } \
+    } \
+    int o_[3] = {0, 1, 2}; \
+    if (a_[o_[1]][o_[1]] > a_[o_[0]][o_[0]]) { int t2_ = o_[0]; o_[0] = o_[1]; o_[1] = t2_; } \
+    if (a_[o_[2]][o_[2]] > a_[o_[1]][o_[1]]) { int t2_ = o_[1]; o_[1] = o_[2]; o_[2] = t2_; } \
+    if (a_[o_[1]][o_[1]] > a_[o_[0]][o_[0]]) { int t2_ = o_[0]; o_[0] = o_[1]; o_[1] = t2_; } \
+    for (int r_ = 0; r_ < 3; r_++) { \
+        float x0_ = V_[0][o_[r_]], x1_ = V_[1][o_[r_]], x2_ = V_[2][o_[r_]]; \
+        int b_ = 0; float m_ = fabsf(x0_); \
+        if (fabsf(x1_) > m_) { b_ = 1; m_ = fabsf(x1_); } \
+        if (fabsf(x2_) > m_) { b_ = 2; } \
+        const float sg_ = ((b_ == 0 ? x0_ : (b_ == 1 ? x1_ : x2_)) < 0.0f) ? -1.0f : 1.0f; \
+        E[r_][0] = sg_ * x0_; E[r_][1] = sg_ * x1_; E[r_][2] = sg_ * x2_; \
+    } \
+} while (0)
+"""
+
+
 @cache
-def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
+def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
+    """Return the rows kernel; ``EIG`` 1 rotates every point and FIXED rotation group into its Gram eigenbasis, 2
+    every group except a REVOLUTE closure's point rows (``closure_row_basis="auto"``), 0 none."""
     WPB = ROWS_WPB
     SL = (KJ + 31) // 32
+    eig_block = ""
+    if EIG:
+        skip_revolute = (
+            "if (rows == 5) continue;  // auto: REVOLUTE point rows are in the hinge frame" if EIG == 2 else ""
+        )
+        eig_block = f"""
+    // Eigenbasis of each row group: point rows 0-2 (and a FIXED closure's rotation rows 3-5). The geometry kernel wrote
+    // them along the world axes, so (phi, target) of the group are world vectors and rotate with E.
+    for (int grp = 0; grp < (rows == 6 ? 2 : 1); grp++) {{
+        {skip_revolute}
+        float g6[6] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f}};
+        #pragma unroll
+        for (int sl = 0; sl < {SL}; sl++) {{
+            const float sp = (side[sl] & 1) ? 1.0f : 0.0f, sc = (side[sl] & 2) ? 1.0f : 0.0f;
+            const float x0 = grp ? (sp - sc) * ang[sl][0] : sp * pa[sl][0] - sc * pb[sl][0];
+            const float x1 = grp ? (sp - sc) * ang[sl][1] : sp * pa[sl][1] - sc * pb[sl][1];
+            const float x2 = grp ? (sp - sc) * ang[sl][2] : sp * pa[sl][2] - sc * pb[sl][2];
+            g6[0] += x0 * x0; g6[1] += x1 * x1; g6[2] += x2 * x2; g6[3] += x0 * x1; g6[4] += x0 * x2; g6[5] += x1 * x2;
+        }}
+        for (int q = 0; q < 6; q++) for (int o = 16; o > 0; o >>= 1) g6[q] += __shfl_xor_sync(0xFFFFFFFF, g6[q], o);
+        float Eg[3][3];
+        SYM3_EIG(g6, Eg);
+        const int b0 = 3 * grp;
+        const float p0 = ph[b0], p1 = ph[b0 + 1], p2 = ph[b0 + 2];
+        const float t0 = tg[b0], t1 = tg[b0 + 1], t2 = tg[b0 + 2];
+        for (int i = 0; i < 3; i++) {{
+            ed[b0 + i][0] = Eg[i][0]; ed[b0 + i][1] = Eg[i][1]; ed[b0 + i][2] = Eg[i][2];
+            ph[b0 + i] = Eg[i][0] * p0 + Eg[i][1] * p1 + Eg[i][2] * p2;
+            tg[b0 + i] = Eg[i][0] * t0 + Eg[i][1] * t1 + Eg[i][2] * t2;
+        }}
+    }}
+"""
+    # A row's entry on a support DOF is e . (point velocity at the parent's lever arm), minus e . (at the child's),
+    # or e . omega on both sides for a rotation row, for the sides the DOF moves; with world axes this is the
+    # arithmetic of populate_connect_J_for_size.
+    row_value = """
+            float vp, vc;
+            if (angr[r]) {
+                vp = ed[r][0] * ang[sl][0] + ed[r][1] * ang[sl][1] + ed[r][2] * ang[sl][2];
+                vc = vp;
+            } else {
+                vp = ed[r][0] * pa[sl][0] + ed[r][1] * pa[sl][1] + ed[r][2] * pa[sl][2];
+                vc = ed[r][0] * pb[sl][0] + ed[r][1] * pb[sl][1] + ed[r][2] * pb[sl][2];
+            }
+            float x = 0.0f;
+            if (side[sl] & 1) x += vp;
+            if (side[sl] & 2) x -= vc;"""
     snippet = f"""
 #if defined(__CUDA_ARCH__)
     const int lane = threadIdx.x & 31;
@@ -701,71 +809,86 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
     const int base = connect_slot.data[k];
     const int ns = sup_count.data[kl];
     const float* gc = &geom_closure.data[k * {CLOSURE_FLOATS}];
-    float lin[{SL}][3], ca[{SL}][3], cb[{SL}][3], ang[{SL}][3];
+    // Per support DOF: the point velocity per unit rate at the parent's (pa) and child's (pb) lever arm, and the
+    // angular velocity (ang).
+    float pa[{SL}][3], pb[{SL}][3], ang[{SL}][3];
     int side[{SL}];
     #pragma unroll
     for (int sl = 0; sl < {SL}; sl++) {{
         const int a = lane + 32 * sl;
         side[sl] = 0;
-        for (int q = 0; q < 3; q++) {{ lin[sl][q] = 0.0f; ang[sl][q] = 0.0f; }}
+        float lin[3] = {{0.f, 0.f, 0.f}};
+        for (int q = 0; q < 3; q++) ang[sl][q] = 0.0f;
         if (a < ns) {{
             const int d = sup_dof.data[kl * {KJ} + a];
             side[sl] = sup_side.data[kl * {KJ} + a];
             const float* Sd = (const float*)&joint_S_s.data[dof0 + d];
-            lin[sl][0] = Sd[0]; lin[sl][1] = Sd[1]; lin[sl][2] = Sd[2];
+            lin[0] = Sd[0]; lin[1] = Sd[1]; lin[2] = Sd[2];
             ang[sl][0] = Sd[3]; ang[sl][1] = Sd[4]; ang[sl][2] = Sd[5];
         }}
-        ca[sl][0] = ang[sl][1] * gc[2] - ang[sl][2] * gc[1];
-        ca[sl][1] = ang[sl][2] * gc[0] - ang[sl][0] * gc[2];
-        ca[sl][2] = ang[sl][0] * gc[1] - ang[sl][1] * gc[0];
-        cb[sl][0] = ang[sl][1] * gc[5] - ang[sl][2] * gc[4];
-        cb[sl][1] = ang[sl][2] * gc[3] - ang[sl][0] * gc[5];
-        cb[sl][2] = ang[sl][0] * gc[4] - ang[sl][1] * gc[3];
+        pa[sl][0] = lin[0] + (ang[sl][1] * gc[2] - ang[sl][2] * gc[1]);
+        pa[sl][1] = lin[1] + (ang[sl][2] * gc[0] - ang[sl][0] * gc[2]);
+        pa[sl][2] = lin[2] + (ang[sl][0] * gc[1] - ang[sl][1] * gc[0]);
+        pb[sl][0] = lin[0] + (ang[sl][1] * gc[5] - ang[sl][2] * gc[4]);
+        pb[sl][1] = lin[1] + (ang[sl][2] * gc[3] - ang[sl][0] * gc[5]);
+        pb[sl][2] = lin[2] + (ang[sl][0] * gc[4] - ang[sl][1] * gc[3]);
     }}
-    float* Jrow = &Jw.data[((size_t)world * {MAXR} * n_local + (size_t)kl * {MAXR}) * {KJ}];
+    float ed[{MAXR}][3], ph[{MAXR}], tg[{MAXR}];
+    bool angr[{MAXR}];
     for (int r = 0; r < {MAXR}; r++) {{
-        float v[{SL}];
-        float s = 0.0f;
         const float* g = &geom_row.data[(size_t)(k * {CONNECT_MAX_ROWS} + r) * {GEOM_FLOATS}];
         const bool live = r < rows;
-        const float e0 = live ? g[0] : 0.0f, e1 = live ? g[1] : 0.0f, e2 = live ? g[2] : 0.0f;
-        const bool angular = live && g[5] != 0.0f;
+        ed[r][0] = live ? g[0] : 0.0f; ed[r][1] = live ? g[1] : 0.0f; ed[r][2] = live ? g[2] : 0.0f;
+        ph[r] = live ? g[3] : 0.0f; tg[r] = live ? g[4] : 0.0f;
+        angr[r] = live && g[5] != 0.0f;
+    }}
+{eig_block}
+    // Squared row norms, then the floor: |J|^2 > 1e-8 and |J| > rel_tol * max |J| of the row's group
+    // (point rows 0-2; a FIXED closure's rotation rows 3-5; each REVOLUTE hinge row alone).
+    float sq[{MAXR}];
+    for (int r = 0; r < {MAXR}; r++) {{
+        float s = 0.0f;
         #pragma unroll
-        for (int sl = 0; sl < {SL}; sl++) {{
-            float vp, vc;
-            if (angular) {{
-                vp = e0 * ang[sl][0] + e1 * ang[sl][1] + e2 * ang[sl][2];
-                vc = vp;
-            }} else {{
-                vp = e0 * (lin[sl][0] + ca[sl][0]) + e1 * (lin[sl][1] + ca[sl][1]) + e2 * (lin[sl][2] + ca[sl][2]);
-                vc = e0 * (lin[sl][0] + cb[sl][0]) + e1 * (lin[sl][1] + cb[sl][1]) + e2 * (lin[sl][2] + cb[sl][2]);
-            }}
-            float x = 0.0f;
-            if (side[sl] & 1) x += vp;
-            if (side[sl] & 2) x -= vc;
-            v[sl] = x;
+        for (int sl = 0; sl < {SL}; sl++) {{{row_value}
             s += x * x;
         }}
         for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xFFFFFFFF, s, o);
-        const float inv = s > 1.0e-8f ? 1.0f / sqrtf(s) : 0.0f;
+        sq[r] = s;
+    }}
+    const float tol2 = rel_tol * rel_tol;
+    float* Jrow = &Jw.data[((size_t)world * {MAXR} * n_local + (size_t)kl * {MAXR}) * {KJ}];
+    for (int r = 0; r < {MAXR}; r++) {{
+        const bool live = r < rows;
+        float gmax = sq[r];
+        if (r < 3) {{
+            for (int i = 0; i < 3 && i < {MAXR}; i++) gmax = fmaxf(gmax, sq[i]);
+        }} else if (rows == 6) {{
+            for (int i = 3; i < 6 && i < {MAXR}; i++) gmax = fmaxf(gmax, sq[i]);
+        }}
+        const float s = sq[r];
+        const float inv = (s > 1.0e-8f && s > tol2 * gmax) ? 1.0f / sqrtf(s) : 0.0f;
         #pragma unroll
         for (int sl = 0; sl < {SL}; sl++) {{
-            const int a = lane + 32 * sl;
-            if (a < {KJ}) Jrow[r * {KJ} + a] = v[sl] * inv;
+            const int a = lane + 32 * sl;{row_value}
+            if (a < {KJ}) Jrow[r * {KJ} + a] = x * inv;
         }}
         if (live && lane == 0) {{
             const size_t wr = (size_t)world * {M_D} + base + r;
             world_row_type.data[wr] = {PGS_CONSTRAINT_TYPE_CONNECT};
             world_row_parent.data[wr] = -1;
             world_row_mu.data[wr] = 0.0f;
-            world_phi.data[wr] = g[3] * inv;
-            world_target_velocity.data[wr] = g[4] * inv;
+            world_phi.data[wr] = ph[r] * inv;
+            world_target_velocity.data[wr] = tg[r] * inv;
             connect_row_inv_norm.data[k * {CONNECT_MAX_ROWS} + r] = inv;
+            float* dr = (float*)&connect_row_dir.data[k * {CONNECT_MAX_ROWS} + r];
+            dr[0] = ed[r][0]; dr[1] = ed[r][1]; dr[2] = ed[r][2];
         }}
     }}
     if (lane == 0 && gc[7] != 1.0f) atomicAdd(&status.data[1], 1);
 #endif
 """
+    if EIG:
+        snippet = _SYM3_EIG_C.replace("SYM3_EIG_SWEEPS_", str(SYM3_EIG_SWEEPS)) + snippet
 
     @wp.func_native(snippet)
     def ds_rows_native(
@@ -785,6 +908,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
         geom_row: wp.array2d[float],
         geom_closure: wp.array2d[float],
         status: wp.array[int],
+        rel_tol: float,
         Jw: wp.array2d[float],
         world_row_type: wp.array2d[int],
         world_row_parent: wp.array2d[int],
@@ -792,6 +916,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
         world_phi: wp.array2d[float],
         world_target_velocity: wp.array2d[float],
         connect_row_inv_norm: wp.array2d[float],
+        connect_row_dir: wp.array2d[wp.vec3],
     ): ...
 
     def ds_rows(
@@ -810,6 +935,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
         geom_row: wp.array2d[float],
         geom_closure: wp.array2d[float],
         status: wp.array[int],
+        rel_tol: float,
         Jw: wp.array2d[float],
         world_row_type: wp.array2d[int],
         world_row_parent: wp.array2d[int],
@@ -817,6 +943,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
         world_phi: wp.array2d[float],
         world_target_velocity: wp.array2d[float],
         connect_row_inv_norm: wp.array2d[float],
+        connect_row_dir: wp.array2d[wp.vec3],
     ):
         blk, _lane = wp.tid()
         ds_rows_native(
@@ -836,6 +963,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
             geom_row,
             geom_closure,
             status,
+            rel_tol,
             Jw,
             world_row_type,
             world_row_parent,
@@ -843,9 +971,10 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int) -> wp.Kernel:
             world_phi,
             world_target_velocity,
             connect_row_inv_norm,
+            connect_row_dir,
         )
 
-    name = f"closure_ds_rows_{KJ}_{MAXR}_{M_D}"
+    name = f"closure_ds_rows_{KJ}_{MAXR}_{M_D}_{EIG}"
     ds_rows.__name__ = name
     ds_rows.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(ds_rows)
@@ -857,6 +986,15 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
     model = solver.model
     nk = solver._connect_count
     size = buf.size
+    basis = solver._connect_basis
+    rel_tol = 0.0 if basis == CONNECT_BASIS_WORLD else CONNECT_ROW_REL_TOL
+    # Eigenbasis code in the rows kernel: every group for "eig"; for "auto" only when a BALL or FIXED closure
+    # exists, since an all-REVOLUTE model takes its point rows from the hinge frame.
+    eig_mode = 0
+    if basis == CONNECT_BASIS_EIG:
+        eig_mode = 1
+    elif basis == CONNECT_BASIS_AUTO and bool((solver._connect_rows_np != 5).any()):
+        eig_mode = 2
     wp.launch(
         ds_connect_geometry,
         dim=nk * CONNECT_MAX_ROWS,
@@ -888,12 +1026,13 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
             solver._articulation_ref_t,
             model.articulation_start,
             model.joint_child,
+            basis,
         ],
         outputs=[buf.geom_row, buf.geom_closure, solver._connect_at_midpoint],
         device=model.device,
     )
     wp.launch_tiled(
-        get_ds_rows_kernel(buf.KJ, buf.MAXR, buf.M_D),
+        get_ds_rows_kernel(buf.KJ, buf.MAXR, buf.M_D, eig_mode),
         dim=[(nk + ROWS_WPB - 1) // ROWS_WPB],
         inputs=[
             nk,
@@ -911,6 +1050,7 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
             buf.geom_row,
             buf.geom_closure,
             buf.status,
+            float(rel_tol),
         ],
         outputs=[
             buf.Jw,
@@ -920,6 +1060,7 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
             solver._phi,
             solver._target_velocity,
             solver._connect_row_inv_norm,
+            solver._connect_row_dir,
         ],
         block_dim=32 * ROWS_WPB,
         device=model.device,
