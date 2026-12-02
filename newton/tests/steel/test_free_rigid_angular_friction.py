@@ -15,6 +15,7 @@ import warp as wp
 
 import newton
 from newton import NewtonWarning
+from newton._src.sim.shape_contact_pairs import _ShapeContactPairs
 from newton._src.solvers.steel import solver_steel
 from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.friction_patches import FrictionPatches, free_rigid_angular_friction_coefficients
@@ -872,6 +873,73 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                 messages = [str(w.message) for w in seen if issubclass(w.category, newton.NewtonWarning)]
                 self.assertFalse(solver._free_rigid_angular_rows)
                 self.assertEqual(any("applies torsional friction" in m for m in messages), expected)
+
+    def test_torsion_warning_finds_a_partner_without_building_pairs(self):
+        """A global plane's one partner among many unrelated shapes is found without building the candidate pairs."""
+        torsional = newton.ShapeFrictionMode.SLIDING_TORSIONAL
+        inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+        pose = wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity())
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverSteel.register_custom_attributes(builder)
+        builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(friction_mode=torsional))
+        sphere = builder.add_link(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+        joint = builder.add_joint_revolute(-1, sphere, axis=wp.vec3(1.0, 0.0, 0.0), parent_xform=pose)
+        builder.add_articulation([joint])
+        builder.add_shape_sphere(
+            sphere,
+            radius=_RADIUS,
+            cfg=newton.ModelBuilder.ShapeConfig(density=0.0, friction_mode=torsional),
+            custom_attributes={"steel:min_torsional_patch_radius": 0.01},
+        )
+        # Two compounds in another collision group: their cross pairs grow quadratically and do not involve the plane.
+        other = newton.ModelBuilder.ShapeConfig(collision_group=2)
+        for x in (2.0, 4.0):
+            body = builder.add_body(xform=wp.transform((x, 0.0, 1.0), wp.quat_identity()))
+            for k in range(300):
+                builder.add_shape_sphere(
+                    body, xform=wp.transform((0.0, 0.0, 0.01 * k), wp.quat_identity()), radius=0.05, cfg=other
+                )
+        model = builder.finalize()
+        with (
+            mock.patch.object(_ShapeContactPairs, "build_pairs", side_effect=AssertionError("built the pairs")),
+            warnings.catch_warnings(),
+        ):
+            warnings.simplefilter("error", newton.NewtonWarning)
+            SolverSteel(model, iterations=8, contact_warmstart=False)
+
+    def test_torsion_warning_follows_an_eager_body_variant_selection(self):
+        """Selecting a triangle-mesh variant of a hinged sphere on a plane with a radius warns, as a fresh solver does."""
+        torsional = newton.ShapeFrictionMode.SLIDING_TORSIONAL
+        inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+        pose = wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity())
+        variants = []
+        for mesh in (False, True):
+            variant = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            SolverSteel.register_custom_attributes(variant)
+            body = variant.add_body()
+            cfg = newton.ModelBuilder.ShapeConfig(density=0.0, friction_mode=torsional)
+            if mesh:
+                variant.add_shape_mesh(body, mesh=newton.Mesh.create_sphere(_RADIUS), cfg=cfg)
+            else:
+                variant.add_shape_sphere(body, radius=_RADIUS, cfg=cfg)
+            variants.append(variant)
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverSteel.register_custom_attributes(builder)
+        plane = builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(friction_mode=torsional))
+        sphere = builder.add_link(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+        joint = builder.add_joint_revolute(-1, sphere, axis=wp.vec3(1.0, 0.0, 0.0), parent_xform=pose)
+        builder.add_articulation([joint])
+        builder.add_body_variants(sphere, variants, initial=0)
+        model = builder.finalize()
+        radii = np.zeros(model.shape_count, dtype=np.float32)
+        radii[plane] = 0.01
+        model.steel.min_torsional_patch_radius.assign(radii)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            solver = SolverSteel(model, iterations=8, contact_warmstart=False)
+        flags = model.select_body_variants(wp.array([1], dtype=wp.int32, device=model.device))
+        with self.assertWarnsRegex(newton.NewtonWarning, "applies torsional friction only"):
+            solver.notify_model_changed(flags)
 
     def test_torsion_warning_needs_supported_geometry_on_both_shapes(self):
         """A hinged sphere's radius supplies its contact with a box floor but not with a triangle-mesh floor."""

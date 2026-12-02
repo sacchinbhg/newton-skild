@@ -4100,7 +4100,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         DOF inputs and axes on the host to warn about the ones a closure ignores. When any DOF carries no
         Steel spring, an eager joint DOF or DOF force notification also reads
         :attr:`~newton.Model.joint_stiffness` on the host, whatever its values, to warn about stiffness
-        Steel ignores. A captured notification skips these host reads. An eager shape notification
+        Steel ignores. An eager shape or shape-type notification, such as a body-variant selection, repeats the
+        construction-time warning for rolling or torsional friction that no row supplies. A captured notification
+        skips these host reads. An eager shape notification
         reads the scaled friction coefficients on the host and raises :class:`ValueError` when one is not finite
         in float32; a captured one leaves the error to :meth:`check_constraint_capacity`.
 
@@ -4202,6 +4204,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         if flags & ModelFlags.SHAPE_PROPERTIES and not capturing:
             validate_free_rigid_angular_friction(self)
             validate_contact_adhesion(self)
+        if flags & (ModelFlags.SHAPE_PROPERTIES | ModelFlags.SHAPE_TYPE_AND_SOURCE) and not capturing:
+            # A body-variant selection or material edit can change which pairs get rolling or torsional friction.
+            self._warn_unsupported_friction_modes(self.model)
 
     @override
     def _non_graphable_model_flags(self) -> int:
