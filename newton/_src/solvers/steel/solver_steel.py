@@ -18077,14 +18077,6 @@ def _get_pgs_solve_mf_gs_kernel(
     bool rebuild_each_sweep = false;
     float sweep_correction = 0.0f, least_correction = 3.4e38f;
     int sweeps_without_progress = 0;
-    // The stall stop measures only the main dense row update; friction, torsion and velocity-limit rows keep it off.
-    bool stall_measured = true;
-    for (int i = lane; i < m_dense; i += 32) {{
-        const int row_type = s_meta_dense[i] & {type_mask};
-        stall_measured &= row_type != {friction_type} && row_type != {int(PGS_CONSTRAINT_TYPE_TORSION)}
-            && row_type != {vlim_type};
-    }}
-    stall_measured = __all_sync(MASK, stall_measured);
     float* mom_prev_d = &momentum_scratch.data[{offset64("world", "momentum_scratch.shape[1]")}];
     float* mom_prev_m = mom_prev_d + {M_D};
     float* mom_e_d = mom_prev_m + {M_MF};
@@ -18158,13 +18150,20 @@ def _get_pgs_solve_mf_gs_kernel(
             }}"""
         # A heuristic stop at the rounding floor: eight sweeps without a smaller largest row correction end the solve.
         momentum_cycle = f"""
-        if (stall_measured && rebuild_each_sweep && global_iter >= friction_start_iteration
-            && !__any_sync(MASK, projected_limit)) {{
+        if (rebuild_each_sweep && global_iter >= friction_start_iteration) {{
             if (sweep_correction < least_correction) {{
                 least_correction = sweep_correction;
                 sweeps_without_progress = 0;
-            }} else if (++sweeps_without_progress == {_MOMENTUM_STALL_SWEEPS}) {{
-                break;
+            }} else if (++sweeps_without_progress >= {_MOMENTUM_STALL_SWEEPS}) {{
+                // The correction measures only the main dense row update; friction, torsion and velocity-limit rows,
+                // and a projected limit, keep the solve going.
+                bool measured = !projected_limit;
+                for (int i = lane; i < m_dense; i += 32) {{
+                    const int row_type = s_meta_dense[i] & {type_mask};
+                    measured &= row_type != {friction_type} && row_type != {int(PGS_CONSTRAINT_TYPE_TORSION)}
+                        && row_type != {vlim_type};
+                }}
+                if (__all_sync(MASK, measured)) break;
             }}
         }}"""
         momentum_sweep = f"""
