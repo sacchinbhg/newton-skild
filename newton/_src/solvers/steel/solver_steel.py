@@ -17443,6 +17443,9 @@ def _get_pgs_solve_local_owned_kernel(
 # Velocity change, in float32 epsilons of the world's largest velocity, at or below which a momentum sweep is at the
 # rounding floor.
 _MOMENTUM_FLOOR_EPSILONS = 1
+# Dense rows times DOFs at or below which a world rebuilds its momentum velocity on every accelerated sweep: there a
+# rebuild costs little against a sweep, and it lets short solves stop on an exact fixed point.
+_MOMENTUM_EAGER_REBUILD_ENTRIES = 64
 
 
 @cache
@@ -18074,6 +18077,10 @@ def _get_pgs_solve_mf_gs_kernel(
     bool projected_limit = false;
     bool affine_pending = false;
     bool rebuild_each_sweep = false;
+    int world_dofs = 0;
+    for (int d = lane; d < {D}; d += 32) world_dofs += world_dof_indices.data[dof_map_base + d] >= 0;
+    for (int o = 16; o; o >>= 1) world_dofs += __shfl_xor_sync(MASK, world_dofs, o);
+    const bool eager_rebuild = m_dense * world_dofs <= {_MOMENTUM_EAGER_REBUILD_ENTRIES};
     float* mom_prev_d = &momentum_scratch.data[{offset64("world", "momentum_scratch.shape[1]")}];
     float* mom_prev_m = mom_prev_d + {M_D};
     float* mom_e_d = mom_prev_m + {M_MF};
@@ -18116,7 +18123,8 @@ def _get_pgs_solve_mf_gs_kernel(
         momentum_init += declarations
         # The retained dense matrix and entry impulses determine the whole velocity
         # while no stateless clamp has acted. Round once, including on fast-spinning bodies.
-        # The repair is not momentum, so the velocity history moves with it and keeps only the sweeps' own motion.
+        # In larger worlds the repair is not momentum, so the velocity history moves with it and keeps only the sweeps'
+        # own motion.
         dense_rebuild = f"""
                 for (int d = lane; d < {D}; d += 32) {{
                     const int dof = world_dof_indices.data[dof_map_base + d];
@@ -18128,7 +18136,7 @@ def _get_pgs_solve_mf_gs_kernel(
                         v += Y_world.data[jy_world_base + i * {D} + d] * e;
                     }}
                     const float rebuilt = (float)v;
-                    {{track}}previous_velocity[d / 32] = rebuilt - (s_v[d] - previous_velocity[d / 32]);
+                    {{track}}if (!eager_rebuild) previous_velocity[d / 32] = rebuilt - (s_v[d] - previous_velocity[d / 32]);
                     s_v[d] = rebuilt;
                 }}
                 __syncwarp();
@@ -18150,7 +18158,7 @@ def _get_pgs_solve_mf_gs_kernel(
             // A sweep that moved no velocity by more than float32 epsilon times the world's largest one is taken to be
             // at the rounding floor; from there every sweep starts from the rebuilt velocity, so the velocity carries at
             // most one sweep's rounding away from the impulses.
-            if (iter > 0 && m_mf == 0 && !rebuild_each_sweep && !__any_sync(MASK, projected_limit)) {{
+            if (!eager_rebuild && iter > 0 && m_mf == 0 && !rebuild_each_sweep && !__any_sync(MASK, projected_limit)) {{
                 float scale = 0.0f, change = 0.0f;
                 for (int d = lane; d < {D}; d += 32) {{
                     scale = fmaxf(scale, fabsf(s_v[d]));
@@ -18163,13 +18171,20 @@ def _get_pgs_solve_mf_gs_kernel(
                 rebuild_each_sweep = change <= {_MOMENTUM_FLOOR_EPSILONS}.0f * 1.1920929e-7f * scale;
             }}
             {update}
-            // The rebuild costs a pass over every dense row, so it runs only when rounding erased or overshot an
-            // increment, on every sweep at the rounding floor, and before the solve ends so the final impulses see a
-            // consistent velocity.
+            // Small worlds rebuild on every accelerated sweep. In larger ones the rebuild costs a pass over every dense
+            // row, so it runs only when rounding erased or overshot an increment, on every sweep at the rounding floor,
+            // and before the solve ends so the final impulses see a consistent velocity.
             const bool dense_affine = m_mf == 0 && !__any_sync(MASK, projected_limit);
-            const bool reapply = beta != 0.0f && __any_sync(MASK, reapply_impulses);
-            affine_pending = dense_affine && (affine_pending || beta != 0.0f);
-            if (dense_affine && (rebuild_each_sweep || (affine_pending && (reapply || iter == iterations - 1)))) {{{dense_rebuild}
+            bool rebuild, reapply;
+            if (eager_rebuild) {{
+                rebuild = beta != 0.0f && dense_affine;
+                reapply = !rebuild && beta != 0.0f && __any_sync(MASK, reapply_impulses);
+            }} else {{
+                reapply = beta != 0.0f && __any_sync(MASK, reapply_impulses);
+                affine_pending = dense_affine && (affine_pending || beta != 0.0f);
+                rebuild = dense_affine && (rebuild_each_sweep || (affine_pending && (reapply || iter == iterations - 1)));
+            }}
+            if (rebuild) {{{dense_rebuild}
             }} else if (reapply) {{
                 // Advance the mixed velocity from its stored row increments when rounding
                 // erased an increment or exceeded the last projected correction.
