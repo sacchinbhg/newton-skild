@@ -107,7 +107,7 @@ class DirectSparseBuffers:
         device = model.device
         if not solver._jy_world_aliased:
             raise NotImplementedError("closure_direct_factor='sparse' needs one articulation per world")
-        if int(getattr(model, "constraint_mimic_count", 0) or 0):
+        if solver._mimic_count:
             raise NotImplementedError("closure_direct_factor='sparse' does not build mimic rows")
         size = solver._size_groups[0]
         W = solver._world_count

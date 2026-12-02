@@ -5,6 +5,7 @@
 
 import math
 import unittest
+import warnings
 from typing import NamedTuple
 from unittest import mock
 
@@ -12,8 +13,11 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.geometry.flags import ShapeFlags
+from newton._src.sim.shape_contact_pairs import _ShapeContactPairs
 from newton._src.solvers.steel import solver_steel
 from newton._src.solvers.steel._testing import kernel_overrides
+from newton._src.solvers.steel.contact_angular_friction import _candidate_partner_counts
 from newton._src.solvers.steel.friction_patches import FrictionPatches
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -109,6 +113,7 @@ def _simulate(
     torsional_material=None,
     sliding_material=None,
     condim=None,
+    friction_modes=None,
     count=1,
     support_angular=None,
     observe=None,
@@ -129,7 +134,11 @@ def _simulate(
     if sliding_material is not None:
         model.shape_material_mu.fill_(sliding_material)
     if condim is not None:
-        model.steel.condim.fill_(condim)
+        # One value for every shape, or one per shape: the table first, then each body's shape.
+        model.steel.condim.assign(np.broadcast_to(np.asarray(condim, dtype=np.int32), model.shape_count).copy())
+    if friction_modes is not None:
+        # One mode per shape: the table first, then each body's shape.
+        model.shape_material_friction_mode.assign(np.array([int(mode) for mode in friction_modes], dtype=np.int32))
     options = {"iterations": 32, "deterministic": _RUN_TO_RUN, **solver_kwargs}
     solver = SolverSteel(model, **options)
     if on_solver is not None:
@@ -191,6 +200,27 @@ def _simulate(
         observe(solver, contacts, observables)
     pose, twist = state_0.body_q.numpy()[obj], state_0.body_qd.numpy()[obj]
     return pose, twist, float(np.linalg.norm(pose[:2] - start[:2]))
+
+
+def _sphere_on_plane(hinged: bool, friction_modes, condim):
+    """A sphere resting on a static ground plane, free or on a world hinge; modes and condim are (plane, sphere)."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    SolverSteel.register_custom_attributes(builder)
+    builder.add_ground_plane()
+    pose = wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity())
+    inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+    if hinged:
+        sphere = builder.add_link(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+        joint = builder.add_joint_revolute(-1, sphere, axis=wp.vec3(1.0, 0.0, 0.0), parent_xform=pose)
+        builder.add_articulation([joint])
+    else:
+        sphere = builder.add_body(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+    builder.add_shape_sphere(sphere, radius=_RADIUS, cfg=newton.ModelBuilder.ShapeConfig(density=0.0))
+    model = builder.finalize()
+    model.shape_material_mu_rolling.fill_(0.004)
+    model.shape_material_friction_mode.assign(np.array([int(mode) for mode in friction_modes], dtype=np.int32))
+    model.steel.condim.assign(np.array(condim, dtype=np.int32))
+    return model
 
 
 @unittest.skipUnless(wp.is_cuda_available(), "Steel matrix-free requires CUDA")
@@ -571,6 +601,306 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         zero, _, _ = _simulate("sphere", 0.3, **_rows(), **_ROLLING)
         np.testing.assert_array_equal(default, condim3)
         np.testing.assert_array_equal(default, zero)
+
+    def test_frictionless_shapes_get_no_angular_rows(self):
+        """Keep a contact of two NONE shapes frictionless: no spin or rolling rows from condim or an override.
+
+        A NONE shape contributes no coefficient, so the other shape's mode and condim still give the pair its rows.
+        """
+        none, sliding = newton.ShapeFrictionMode.NONE, newton.ShapeFrictionMode.SLIDING
+        frictionless = {"friction_modes": (none, none)}
+        spin = {"angular": (0.0, 0.0, 6.0), "steps": 60}
+        for label, probe in (("spin", spin), ("rolling", {**_ROLLING, "steps": 80})):
+            reference = _trajectory("sphere", 0.0, **frictionless, **probe)
+            for options in (
+                _rows(rolling=0.004, torsional=0.002),
+                {"free_rigid_rolling_friction": 0.004, "free_rigid_torsional_friction": 0.002},
+            ):
+                with self.subTest(probe=label, options=options):
+                    trajectory = _trajectory("sphere", 0.0, **frictionless, **probe, **options)
+                    np.testing.assert_array_equal(trajectory[0], reference[0])
+                    np.testing.assert_array_equal(trajectory[1], reference[1])
+        _, twist, _ = _simulate("sphere", 0.0, **frictionless, **spin, **_rows(torsional=0.002))
+        self.assertGreater(twist[5], 5.9)
+        _, twist, _ = _simulate("sphere", 0.0, friction_modes=(none, sliding), **spin, **_rows(torsional=0.002))
+        self.assertLess(abs(twist[5]), 1.0e-3)
+        for modes, expected in (((none, none), 3), ((none, sliding), 6), ((sliding, none), 6)):
+            seen = {}
+
+            def observe(solver, contacts, observables, seen=seen):
+                seen["slots"] = int(solver._contact_slots_needed.numpy()[0])
+
+            with self.subTest(modes=modes):
+                _simulate("sphere", 0.0, steps=1, friction_modes=modes, observe=observe, **_rows(0.004, 0.002))
+                self.assertEqual(seen["slots"], expected)
+
+    def test_notified_friction_mode_edit_matches_a_fresh_solver(self):
+        """Gain the angular rows when NONE shapes turn SLIDING_ROLLING, and lose them on the reverse notified edit."""
+        none, rolling = newton.ShapeFrictionMode.NONE, newton.ShapeFrictionMode.SLIDING_ROLLING
+        for start, end in ((none, rolling), (rolling, none)):
+
+            def edit(solver, end=end):
+                modes = np.full(solver.model.shape_count, int(end), dtype=np.int32)
+                solver.model.shape_material_friction_mode.assign(modes)
+                solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+
+            options = {"steps": 80, **_ROLLING, **_rows(rolling=0.004, torsional=0.002)}
+            with self.subTest(start=start, end=end):
+                edited = _trajectory("sphere", 0.0, friction_modes=(start, start), on_solver=edit, **options)
+                fresh = _trajectory("sphere", 0.0, friction_modes=(end, end), **options)
+                np.testing.assert_array_equal(edited[0], fresh[0])
+                np.testing.assert_array_equal(edited[1], fresh[1])
+
+    def test_friction_mode_warning_counts_the_angular_rows(self):
+        """Construct without a NewtonWarning when the rows supply the modes' rolling and torsional friction."""
+        mode = newton.ShapeFrictionMode
+        for friction_mode, options in (
+            (mode.SLIDING_ROLLING, {"condim": 6}),
+            (mode.SLIDING_TORSIONAL, {"condim": 4}),
+            (mode.SLIDING_TORSIONAL_ROLLING, {"condim": 6}),
+            (mode.SLIDING_ROLLING, {"free_rigid_rolling_friction": 0.004}),
+            (mode.SLIDING_TORSIONAL, {"free_rigid_torsional_friction": 0.002}),
+        ):
+            with self.subTest(friction_mode=friction_mode, options=options), warnings.catch_warnings():
+                warnings.simplefilter("error", newton.NewtonWarning)
+                _, twist, _ = _simulate(
+                    "sphere",
+                    0.0,
+                    steps=80,
+                    friction_modes=(friction_mode, friction_mode),
+                    rolling_material=0.004,
+                    torsional_material=0.0,
+                    **_ROLLING,
+                    **options,
+                )
+                if (friction_mode & mode.SLIDING_ROLLING) == mode.SLIDING_ROLLING:
+                    self.assertLess(np.linalg.norm(twist[3:6]), 6.0)
+        for friction_mode, options, message in (
+            (mode.SLIDING_ROLLING, {"condim": 4}, "does not support rolling friction"),
+            (mode.SLIDING_TORSIONAL, {"free_rigid_rolling_friction": 0.004}, "applies torsional friction only"),
+        ):
+            with self.subTest(friction_mode=friction_mode, options=options):
+                with self.assertWarnsRegex(newton.NewtonWarning, message):
+                    _simulate("sphere", 0.0, steps=1, friction_modes=(friction_mode, friction_mode), **options)
+
+    def test_friction_mode_warning_follows_each_contact_pair(self):
+        """Construct without a warning when either shape of the pair enables the rolling rows, at any condim mix."""
+        rolling, sliding = newton.ShapeFrictionMode.SLIDING_ROLLING, newton.ShapeFrictionMode.SLIDING
+        twists = {}
+        for modes, condim in (
+            ((rolling, rolling), (6, 6)),
+            ((rolling, rolling), (3, 6)),
+            ((rolling, rolling), (6, 3)),
+            ((sliding, rolling), (6, 3)),
+            ((rolling, sliding), (3, 6)),
+        ):
+            with self.subTest(modes=modes, condim=condim), warnings.catch_warnings():
+                warnings.simplefilter("error", newton.NewtonWarning)
+                _, twists[modes, condim], _ = _simulate(
+                    "sphere",
+                    0.0,
+                    steps=80,
+                    friction_modes=modes,
+                    condim=condim,
+                    rolling_material=0.004,
+                    torsional_material=0.0,
+                    **_ROLLING,
+                )
+        reference = twists[(rolling, rolling), (6, 6)]
+        self.assertLess(np.linalg.norm(reference[3:6]), 6.0)
+        for key, twist in twists.items():
+            with self.subTest(key=key):
+                np.testing.assert_array_equal(twist, reference)
+        with self.assertWarnsRegex(newton.NewtonWarning, "does not support rolling friction"):
+            _simulate("sphere", 0.0, steps=1, friction_modes=(rolling, rolling), condim=(3, 4))
+
+    def test_friction_mode_warning_counts_articulated_contacts(self):
+        """Warn for rolling on a hinged sphere's contact, which the free-body rows skip, from either shape."""
+        rolling, sliding = newton.ShapeFrictionMode.SLIDING_ROLLING, newton.ShapeFrictionMode.SLIDING
+        for hinged in (True, False):
+            for modes, condim in (
+                ((rolling, sliding), (3, 3)),
+                ((rolling, sliding), (6, 3)),
+                ((sliding, rolling), (6, 6)),
+            ):
+                model = _sphere_on_plane(hinged, modes, condim)
+                with (
+                    self.subTest(hinged=hinged, modes=modes, condim=condim),
+                    warnings.catch_warnings(record=True) as seen,
+                ):
+                    warnings.simplefilter("always", newton.NewtonWarning)
+                    SolverSteel(model, iterations=8)
+                    messages = [str(w.message) for w in seen if issubclass(w.category, newton.NewtonWarning)]
+                    expected = hinged or condim == (3, 3)
+                    self.assertEqual(any("does not support rolling friction" in m for m in messages), expected)
+
+    def test_torsion_warning_counts_a_radius_only_off_the_free_body_route(self):
+        """A plane's torsion radius supplies a hinged sphere's contact but not a free sphere's, which patch torsion skips."""
+        torsional = newton.ShapeFrictionMode.SLIDING_TORSIONAL
+        # The rolling override turns on the free-body angular rows without a spin row; without it there are none.
+        for options in ({"free_rigid_rolling_friction": 0.004}, {}):
+            for hinged, radii in ((True, (0.01, 0.0)), (False, (0.01, 0.0)), (False, (0.01, 0.01))):
+                model = _sphere_on_plane(hinged, (torsional, torsional), (3, 3))
+                model.steel.min_torsional_patch_radius.assign(np.array(radii, dtype=np.float32))
+                with self.subTest(options=options, hinged=hinged), warnings.catch_warnings(record=True) as seen:
+                    warnings.simplefilter("always", newton.NewtonWarning)
+                    SolverSteel(model, iterations=8, contact_warmstart=False, **options)
+                    messages = [str(w.message) for w in seen if issubclass(w.category, newton.NewtonWarning)]
+                    self.assertEqual(any("applies torsional friction only" in m for m in messages), not hinged)
+
+    def test_torsion_warning_checks_each_free_body_pair_with_other_candidates(self):
+        """A free sphere's pair with the plane warns even when both also pair with a hinged sphere their radius supplies."""
+        torsional = newton.ShapeFrictionMode.SLIDING_TORSIONAL
+        inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverSteel.register_custom_attributes(builder)
+        builder.add_ground_plane()
+        free = builder.add_body(
+            xform=wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity()), mass=_MASS, inertia=inertia
+        )
+        builder.add_shape_sphere(free, radius=_RADIUS, cfg=newton.ModelBuilder.ShapeConfig(density=0.0))
+        pose = wp.transform((1.0, 0.0, _RADIUS), wp.quat_identity())
+        hinged = builder.add_link(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+        joint = builder.add_joint_revolute(-1, hinged, axis=wp.vec3(1.0, 0.0, 0.0), parent_xform=pose)
+        builder.add_articulation([joint])
+        builder.add_shape_sphere(hinged, radius=_RADIUS, cfg=newton.ModelBuilder.ShapeConfig(density=0.0))
+        # Shapes: plane, free sphere, hinged sphere; authored pairs list them explicitly.
+        for pairs, expected in ((None, True), ([(0, 1), (0, 2), (1, 2)], True), ([(0, 2), (1, 2)], False)):
+            model = builder.finalize()
+            model.shape_material_friction_mode.fill_(int(torsional))
+            model.steel.min_torsional_patch_radius.fill_(0.01)
+            if pairs is not None:
+                model.shape_contact_pairs = wp.array(pairs, dtype=wp.vec2i, device=model.device)
+            with self.subTest(pairs=pairs), warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter("always", newton.NewtonWarning)
+                SolverSteel(model, iterations=8, contact_warmstart=False)
+                messages = [str(w.message) for w in seen if issubclass(w.category, newton.NewtonWarning)]
+                self.assertEqual(any("applies torsional friction only" in m for m in messages), expected)
+
+    def test_torsion_warning_takes_a_world_partner_of_a_global_plane(self):
+        """A global plane without a radius is supplied by a hinged sphere's radius in world 0, and warns alone."""
+        torsional = newton.ShapeFrictionMode.SLIDING_TORSIONAL
+        inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+        pose = wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity())
+        for partner in (True, False):
+            builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            SolverSteel.register_custom_attributes(builder)
+            builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(friction_mode=torsional))
+            builder.begin_world()
+            sphere = builder.add_link(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+            joint = builder.add_joint_revolute(-1, sphere, axis=wp.vec3(1.0, 0.0, 0.0), parent_xform=pose)
+            builder.add_articulation([joint])
+            builder.add_shape_sphere(
+                sphere,
+                radius=_RADIUS,
+                cfg=newton.ModelBuilder.ShapeConfig(density=0.0, friction_mode=torsional, has_shape_collision=partner),
+                custom_attributes={"steel:min_torsional_patch_radius": 0.01},
+            )
+            builder.end_world()
+            model = builder.finalize()
+            with self.subTest(partner=partner), warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter("always", newton.NewtonWarning)
+                SolverSteel(model, iterations=8, contact_warmstart=False)
+                messages = [str(w.message) for w in seen if issubclass(w.category, newton.NewtonWarning)]
+                self.assertEqual(any("applies torsional friction only" in m for m in messages), not partner)
+
+    def test_torsion_warning_finds_a_partner_without_building_pairs(self):
+        """A global plane's one partner among many unrelated shapes is found without building the candidate pairs."""
+        torsional = newton.ShapeFrictionMode.SLIDING_TORSIONAL
+        inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+        pose = wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity())
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverSteel.register_custom_attributes(builder)
+        builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(friction_mode=torsional))
+        sphere = builder.add_link(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+        joint = builder.add_joint_revolute(-1, sphere, axis=wp.vec3(1.0, 0.0, 0.0), parent_xform=pose)
+        builder.add_articulation([joint])
+        builder.add_shape_sphere(
+            sphere,
+            radius=_RADIUS,
+            cfg=newton.ModelBuilder.ShapeConfig(density=0.0, friction_mode=torsional),
+            custom_attributes={"steel:min_torsional_patch_radius": 0.01},
+        )
+        # Two compounds in another collision group: their cross pairs grow quadratically and do not involve the plane.
+        other = newton.ModelBuilder.ShapeConfig(collision_group=2)
+        for x in (2.0, 4.0):
+            body = builder.add_body(xform=wp.transform((x, 0.0, 1.0), wp.quat_identity()))
+            for k in range(300):
+                builder.add_shape_sphere(
+                    body, xform=wp.transform((0.0, 0.0, 0.01 * k), wp.quat_identity()), radius=0.05, cfg=other
+                )
+        model = builder.finalize()
+        with (
+            mock.patch.object(_ShapeContactPairs, "build_pairs", side_effect=AssertionError("built the pairs")),
+            warnings.catch_warnings(),
+        ):
+            warnings.simplefilter("error", newton.NewtonWarning)
+            SolverSteel(model, iterations=8, contact_warmstart=False)
+
+    def test_torsion_warning_follows_an_eager_body_variant_selection(self):
+        """Selecting a triangle-mesh variant of a hinged sphere on a plane with a radius warns, as a fresh solver does."""
+        torsional = newton.ShapeFrictionMode.SLIDING_TORSIONAL
+        inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+        pose = wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity())
+        variants = []
+        for mesh in (False, True):
+            variant = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            SolverSteel.register_custom_attributes(variant)
+            body = variant.add_body()
+            cfg = newton.ModelBuilder.ShapeConfig(density=0.0, friction_mode=torsional)
+            if mesh:
+                variant.add_shape_mesh(body, mesh=newton.Mesh.create_sphere(_RADIUS), cfg=cfg)
+            else:
+                variant.add_shape_sphere(body, radius=_RADIUS, cfg=cfg)
+            variants.append(variant)
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverSteel.register_custom_attributes(builder)
+        plane = builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(friction_mode=torsional))
+        sphere = builder.add_link(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+        joint = builder.add_joint_revolute(-1, sphere, axis=wp.vec3(1.0, 0.0, 0.0), parent_xform=pose)
+        builder.add_articulation([joint])
+        builder.add_body_variants(sphere, variants, initial=0)
+        model = builder.finalize()
+        radii = np.zeros(model.shape_count, dtype=np.float32)
+        radii[plane] = 0.01
+        model.steel.min_torsional_patch_radius.assign(radii)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            solver = SolverSteel(model, iterations=8, contact_warmstart=False)
+        flags = model.select_body_variants(wp.array([1], dtype=wp.int32, device=model.device))
+        with self.assertWarnsRegex(newton.NewtonWarning, "applies torsional friction only"):
+            solver.notify_model_changed(flags)
+
+    def test_torsion_warning_needs_supported_geometry_on_both_shapes(self):
+        """A hinged sphere's radius supplies its contact with a box floor but not with a triangle-mesh floor."""
+        torsional = newton.ShapeFrictionMode.SLIDING_TORSIONAL
+        pose = wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity())
+        inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+        for options in ({"free_rigid_rolling_friction": 0.004}, {}):
+            for mesh in (False, True):
+                builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+                SolverSteel.register_custom_attributes(builder)
+                cfg = newton.ModelBuilder.ShapeConfig(friction_mode=torsional)
+                floor = wp.transform((0.0, 0.0, -0.5), wp.quat_identity())
+                if mesh:
+                    builder.add_shape_mesh(-1, xform=floor, mesh=newton.Mesh.create_box(0.5), cfg=cfg)
+                else:
+                    builder.add_shape_box(-1, xform=floor, hx=0.5, hy=0.5, hz=0.5, cfg=cfg)
+                sphere = builder.add_link(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+                joint = builder.add_joint_revolute(-1, sphere, axis=wp.vec3(0.0, 0.0, 1.0), parent_xform=pose)
+                builder.add_articulation([joint])
+                builder.add_shape_sphere(
+                    sphere,
+                    radius=_RADIUS,
+                    cfg=newton.ModelBuilder.ShapeConfig(density=0.0, friction_mode=torsional),
+                    custom_attributes={"steel:min_torsional_patch_radius": 0.01},
+                )
+                model = builder.finalize()
+                with self.subTest(options=options, mesh=mesh), warnings.catch_warnings(record=True) as seen:
+                    warnings.simplefilter("always", newton.NewtonWarning)
+                    SolverSteel(model, iterations=8, contact_warmstart=False, **options)
+                    messages = [str(w.message) for w in seen if issubclass(w.category, newton.NewtonWarning)]
+                    self.assertEqual(any("applies torsional friction only" in m for m in messages), mesh)
 
     def test_inactive_friction_zeroes_both_rows_of_each_pair(self):
         """Hold both rows of a sliding and a rolling pair at zero until friction activates, then solve both."""
@@ -1658,6 +1988,7 @@ def test_linear_row_builder_leaves_the_angular_rows(test, device):
             ints(0),
             0,
             floats(0.5),
+            None,  # shape_material_friction_mode
             ints(6),
             floats(0.0),
             patches,
@@ -1721,6 +2052,30 @@ def test_parent_wrench_reads_only_the_contact_row_family(test, device):
         np.testing.assert_allclose(
             wrench.numpy()[0], [0.0, 0.0, 0.0, 0.0, 0.0, -1.0], atol=1e-6, err_msg=f"path {path}"
         )
+
+
+class TestCandidatePartnerCounts(unittest.TestCase):
+    def test_counts_match_the_built_pairs(self):
+        """Count each shape's candidate partners as the built pairs do, over random worlds, groups, bodies and filters."""
+        rng = np.random.default_rng(7)
+        for trial in range(200):
+            count, worlds = int(rng.integers(1, 40)), int(rng.integers(1, 4))
+            filters = set()
+            for _ in range(int(rng.integers(0, 6))):
+                a, b = sorted(int(v) for v in rng.integers(0, count, 2))
+                if a != b:
+                    filters.add((a << 32) | b)
+            topology = _ShapeContactPairs(
+                rng.integers(-1, 8, count),
+                rng.integers(-1, worlds, count),
+                rng.choice([-2, -1, 0, 1, 2, 3], count),
+                np.where(rng.random(count) < 0.85, int(ShapeFlags.COLLIDE_SHAPES), 0),
+                np.array(sorted(filters), dtype=np.int64),
+                worlds,
+            )
+            expected = np.bincount(topology.build_pairs().ravel(), minlength=count)
+            with self.subTest(trial=trial):
+                np.testing.assert_array_equal(_candidate_partner_counts(topology, np.arange(count)), expected)
 
 
 class TestFreeRigidAngularRowBuilder(unittest.TestCase):
