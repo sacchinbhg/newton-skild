@@ -1261,9 +1261,9 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         # A solver built without the rows ignores later mode edits, and the notification warns about them.
         model.shape_material_friction_mode.fill_(int(_SLIDING))
         solver = SolverSteel(model)
-        for mode, message in ((4, "applies torsional friction"), (int(_ROLLING_MODE), "does not support rolling")):
+        for mode in (4, int(_ROLLING_MODE)):
             model.shape_material_friction_mode.fill_(mode)
-            with self.assertWarnsRegex(NewtonWarning, message):
+            with self.assertWarnsRegex(NewtonWarning, "does not support rolling friction"):
                 solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
         self.assertFalse(solver._free_rigid_angular_rows)
 
