@@ -4236,19 +4236,35 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Warn once, in one message, for the friction components this configuration leaves as sliding friction."""
         if not model.shape_count or model.shape_material_friction_mode is None:
             return
+        modes = model.shape_material_friction_mode.numpy()
+        if not np.any(modes & (FRICTION_ROLLING_BIT | FRICTION_TORSIONAL_BIT)):
+            return
         torsion_radius = self._contact_torsion_shape_radius
         radii = torsion_radius.numpy() if torsion_radius is not None else np.zeros(model.shape_count)
-        # Each candidate pair is checked against the rows its contacts get, from either shape's mode.
-        rolling, missing = unsupplied_angular_friction(self, radii)
+        # Each candidate pair is checked against the rows its contacts get, from either shape's mode. Patch torsion
+        # is fixed at construction, so a radius set on a solver built without it supplies nothing.
+        effective_radii = radii if self._contact_torsion_enabled else np.zeros_like(radii)
+        rolling, missing, rolling_routed = unsupplied_angular_friction(self, modes, effective_radii)
         limits = []
         if rolling:
-            where = "on articulated contacts" if free_rigid_angular_rows_supported(self) else "in this configuration"
-            limits.append(f"does not support rolling friction {where}")
+            if not free_rigid_angular_rows_supported(self):
+                limits.append("does not support rolling friction in this configuration")
+            elif rolling_routed:
+                limits.append(
+                    "builds free-body rolling rows only for the friction modes it was constructed with; "
+                    "construct a new solver for the edited modes"
+                )
+            else:
+                limits.append("does not support rolling friction on articulated contacts")
         if missing:
-            limits.append(
+            limit = (
                 "applies torsional friction to articulated contacts only for shapes with a positive "
                 "steel:min_torsional_patch_radius"
             )
+            if not self._contact_torsion_enabled and np.any(radii > 0.0):
+                if not unsupplied_angular_friction(self, modes, radii)[1]:
+                    limit += " when it is constructed; construct a new solver to use the radii set since"
+            limits.append(limit)
         if limits:
             message = f"SolverSteel {' and '.join(limits)}; those contacts use sliding friction."
             warnings.warn(message, NewtonWarning, stacklevel=3)

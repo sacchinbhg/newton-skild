@@ -742,7 +742,7 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         model.shape_material_friction_mode.fill_(int(none))
         solver = SolverSteel(model)
         model.shape_material_friction_mode.fill_(int(rolling))
-        with self.assertWarnsRegex(NewtonWarning, "does not support rolling friction"):
+        with self.assertWarnsRegex(NewtonWarning, "construct a new solver for the edited modes"):
             solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
         self.assertFalse(solver._free_rigid_angular_rows)
 
@@ -946,6 +946,69 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         with warnings.catch_warnings():
             warnings.simplefilter("error", newton.NewtonWarning)
             solver.notify_model_changed(flags)
+
+    def test_torsion_warning_skips_an_empty_variant_row(self):
+        """A sphere variant leaves the mesh row of a sphere-and-mesh variant empty, which then has no contact to warn."""
+        torsional = newton.ShapeFrictionMode.SLIDING_TORSIONAL
+        inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+        pose = wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity())
+        variants = []
+        for mesh in (False, True):
+            variant = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            SolverSteel.register_custom_attributes(variant)
+            body = variant.add_body()
+            cfg = newton.ModelBuilder.ShapeConfig(density=0.0, friction_mode=torsional)
+            variant.add_shape_sphere(body, radius=_RADIUS, cfg=cfg)
+            if mesh:
+                variant.add_shape_mesh(body, mesh=newton.Mesh.create_sphere(_RADIUS), cfg=cfg)
+            variants.append(variant)
+        for options in ({}, {"free_rigid_rolling_friction": 0.004}):
+            builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            SolverSteel.register_custom_attributes(builder)
+            plane = builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(friction_mode=torsional))
+            sphere = builder.add_link(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+            joint = builder.add_joint_revolute(-1, sphere, axis=wp.vec3(1.0, 0.0, 0.0), parent_xform=pose)
+            builder.add_articulation([joint])
+            builder.add_body_variants(sphere, variants, initial=0)
+            model = builder.finalize()
+            radii = np.zeros(model.shape_count, dtype=np.float32)
+            radii[plane] = 0.01
+            model.steel.min_torsional_patch_radius.assign(radii)
+            with self.subTest(options=options):
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", newton.NewtonWarning)
+                    solver = SolverSteel(model, iterations=8, contact_warmstart=False, **options)
+                flags = model.select_body_variants(wp.array([1], dtype=wp.int32, device=model.device))
+                with self.assertWarnsRegex(newton.NewtonWarning, "applies torsional friction"):
+                    solver.notify_model_changed(flags)
+                flags = model.select_body_variants(wp.array([0], dtype=wp.int32, device=model.device))
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", newton.NewtonWarning)
+                    solver.notify_model_changed(flags)
+
+    def test_torsion_warning_asks_for_a_new_solver_for_radii_set_after_construction(self):
+        """Radii set after constructing without torsion supply nothing and warn to rebuild; set before, they supply."""
+        torsional = newton.ShapeFrictionMode.SLIDING_TORSIONAL
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverSteel.register_custom_attributes(builder)
+        builder.add_ground_plane()
+        inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
+        pose = wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity())
+        sphere = builder.add_link(xform=pose, mass=_MASS, inertia=inertia, lock_inertia=True)
+        joint = builder.add_joint_revolute(-1, sphere, axis=wp.vec3(0.0, 0.0, 1.0), parent_xform=pose)
+        builder.add_articulation([joint])
+        builder.add_shape_sphere(sphere, radius=_RADIUS, cfg=newton.ModelBuilder.ShapeConfig(density=0.0))
+        model = builder.finalize()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            solver = SolverSteel(model, iterations=8, contact_warmstart=False)
+        model.shape_material_friction_mode.fill_(int(torsional))
+        model.steel.min_torsional_patch_radius.fill_(0.01)
+        with self.assertWarnsRegex(newton.NewtonWarning, "construct a new solver to use the radii"):
+            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            SolverSteel(model, iterations=8, contact_warmstart=False)
 
     def test_torsion_warning_needs_supported_geometry_on_both_shapes(self):
         """A hinged sphere's radius supplies its contact with a box floor but not with a triangle-mesh floor."""
@@ -1268,7 +1331,7 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         solver = SolverSteel(model)
         for mode in (4, int(_ROLLING_MODE)):
             model.shape_material_friction_mode.fill_(mode)
-            with self.assertWarnsRegex(NewtonWarning, "does not support rolling friction"):
+            with self.assertWarnsRegex(NewtonWarning, "construct a new solver for the edited modes"):
                 solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
         self.assertFalse(solver._free_rigid_angular_rows)
 
