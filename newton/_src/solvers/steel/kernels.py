@@ -4673,10 +4673,12 @@ def _write_raw_connect_row(
 
 @wp.kernel
 def rebasis_connect_rows_for_size(
+    articulation_dof_start: wp.array[int],
     art_to_world: wp.array[int],
     group_to_art: wp.array[int],
     art_group_idx: wp.array[int],
     n_dofs: int,
+    kinematic_dof_mask: wp.array[int],
     connect_slot: wp.array[int],
     connect_art: wp.array[int],
     connect_joint: wp.array[int],
@@ -4705,9 +4707,12 @@ def rebasis_connect_rows_for_size(
     and its two normals for a REVOLUTE closure's point rows under :data:`CONNECT_BASIS_AUTO`, otherwise the
     eigenvectors of the group's Gram matrix ``R R^T``. On a planar loop the out-of-plane direction is then exactly
     a null row of the group however the loop is oriented, instead of a world-axis row that the tilt makes weak
-    but nonzero and the normalization below scales up into a near copy of an in-plane row. A row is inert when
-    ``|J|^2 <= 1e-8`` or ``|J| <= rel_tol * max |J|`` of its group. ``connect_row_dir`` keeps each row's direction
-    for the force report.
+    but nonzero and the normalization below scales up into a near copy of an in-plane row. The Gram matrix and the
+    relative floor use only the DOFs that respond (not kinematic): a direction the closure can move only through a
+    kinematic DOF is a null row too. A row is inert when ``|J|^2 <= 1e-8`` or when the norm of its responding part
+    is at most ``rel_tol`` times the largest of its group. Rows are normalized by their full norm, as
+    :func:`populate_connect_J_for_size` normalizes them. ``connect_row_dir`` keeps each row's direction for the
+    force report.
     """
     k = wp.tid()
     art = connect_art[k]
@@ -4720,6 +4725,7 @@ def rebasis_connect_rows_for_size(
     if base_slot < 0:
         return
     world = art_to_world[art]
+    dof_start = articulation_dof_start[art]
     rows = connect_rows[k]
     body_p = connect_body_p[k]
     body_c = connect_body_c[k]
@@ -4739,25 +4745,28 @@ def rebasis_connect_rows_for_size(
         elif basis != CONNECT_BASIS_WORLD:
             G = wp.mat33(0.0)
             for d in range(n_dofs):
-                x = wp.vec3(J_group[group_idx, s0, d], J_group[group_idx, s0 + 1, d], J_group[group_idx, s0 + 2, d])
-                G += wp.outer(x, x)
+                if kinematic_dof_mask[dof_start + d] == 0:
+                    x = wp.vec3(J_group[group_idx, s0, d], J_group[group_idx, s0 + 1, d], J_group[group_idx, s0 + 2, d])
+                    G += wp.outer(x, x)
             E = _sym3_eig_rows(G)
         phi = E * wp.vec3(world_phi[world, s0], world_phi[world, s0 + 1], world_phi[world, s0 + 2])
         tgt = E * wp.vec3(
             world_target_velocity[world, s0], world_target_velocity[world, s0 + 1], world_target_velocity[world, s0 + 2]
         )
         nsq = wp.vec3(0.0)
+        nsq_free = wp.vec3(0.0)
         for d in range(n_dofs):
             x = E * wp.vec3(J_group[group_idx, s0, d], J_group[group_idx, s0 + 1, d], J_group[group_idx, s0 + 2, d])
             J_group[group_idx, s0, d] = x[0]
             J_group[group_idx, s0 + 1, d] = x[1]
             J_group[group_idx, s0 + 2, d] = x[2]
             nsq += wp.cw_mul(x, x)
-        nmax = wp.max(nsq[0], wp.max(nsq[1], nsq[2]))
-        floor = wp.max(1.0e-8, rel_tol * rel_tol * nmax)
+            if kinematic_dof_mask[dof_start + d] == 0:
+                nsq_free += wp.cw_mul(x, x)
+        floor_free = rel_tol * rel_tol * wp.max(nsq_free[0], wp.max(nsq_free[1], nsq_free[2]))
         for i in range(3):
             inv = float(0.0)
-            if nsq[i] > floor:
+            if nsq[i] > 1.0e-8 and nsq_free[i] > floor_free:
                 inv = 1.0 / wp.sqrt(nsq[i])
             for d in range(n_dofs):
                 J_group[group_idx, s0 + i, d] *= inv

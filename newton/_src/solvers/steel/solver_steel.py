@@ -5952,10 +5952,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                         rebasis_connect_rows_for_size,
                         dim=self._connect_count,
                         inputs=[
+                            self._articulation_dof_start,
                             self._art_to_world,
                             self._group_to_art[size],
                             self._art_group_idx,
                             size,
+                            self._kinematic_dof_mask,
                             self._connect_slot,
                             self._connect_art,
                             self._connect_joint,

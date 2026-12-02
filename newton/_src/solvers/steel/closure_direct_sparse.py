@@ -743,9 +743,11 @@ _SYM3_EIG_C = r"""
 
 
 @cache
-def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
+def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0, REL: int = 0) -> wp.Kernel:
     """Return the rows kernel; ``EIG`` 1 rotates every point and FIXED rotation group into its Gram eigenbasis, 2
-    every group except a REVOLUTE closure's point rows (``closure_row_basis="auto"``), 0 none."""
+    every group except a REVOLUTE closure's point rows (``closure_row_basis="auto"``), 0 none. ``REL`` 1 adds the
+    relative row floor of the non-world bases, on the rows' responding (not kinematic) DOFs; 0 keeps the world-axis
+    rows' absolute floor only."""
     WPB = ROWS_WPB
     SL = (KJ + 31) // 32
     eig_block = ""
@@ -762,9 +764,10 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
         #pragma unroll
         for (int sl = 0; sl < {SL}; sl++) {{
             const float sp = (side[sl] & 1) ? 1.0f : 0.0f, sc = (side[sl] & 2) ? 1.0f : 0.0f;
-            const float x0 = grp ? (sp - sc) * ang[sl][0] : sp * pa[sl][0] - sc * pb[sl][0];
-            const float x1 = grp ? (sp - sc) * ang[sl][1] : sp * pa[sl][1] - sc * pb[sl][1];
-            const float x2 = grp ? (sp - sc) * ang[sl][2] : sp * pa[sl][2] - sc * pb[sl][2];
+            // Only the DOFs that respond: a direction reachable only through kinematic DOFs is a null row.
+            const float x0 = fr[sl] * (grp ? (sp - sc) * ang[sl][0] : sp * pa[sl][0] - sc * pb[sl][0]);
+            const float x1 = fr[sl] * (grp ? (sp - sc) * ang[sl][1] : sp * pa[sl][1] - sc * pb[sl][1]);
+            const float x2 = fr[sl] * (grp ? (sp - sc) * ang[sl][2] : sp * pa[sl][2] - sc * pb[sl][2]);
             g6[0] += x0 * x0; g6[1] += x1 * x1; g6[2] += x2 * x2; g6[3] += x0 * x1; g6[4] += x0 * x2; g6[5] += x1 * x2;
         }}
         for (int q = 0; q < 6; q++) for (int o = 16; o > 0; o >>= 1) g6[q] += __shfl_xor_sync(0xFFFFFFFF, g6[q], o);
@@ -813,15 +816,18 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
     // angular velocity (ang).
     float pa[{SL}][3], pb[{SL}][3], ang[{SL}][3];
     int side[{SL}];
+    float fr[{SL}];  // 1 for a DOF that responds, 0 for a kinematic one
     #pragma unroll
     for (int sl = 0; sl < {SL}; sl++) {{
         const int a = lane + 32 * sl;
         side[sl] = 0;
+        fr[sl] = 0.0f;
         float lin[3] = {{0.f, 0.f, 0.f}};
         for (int q = 0; q < 3; q++) ang[sl][q] = 0.0f;
         if (a < ns) {{
             const int d = sup_dof.data[kl * {KJ} + a];
             side[sl] = sup_side.data[kl * {KJ} + a];
+            fr[sl] = kinematic_dof_mask.data[dof0 + d] == 0 ? 1.0f : 0.0f;
             const float* Sd = (const float*)&joint_S_s.data[dof0 + d];
             lin[0] = Sd[0]; lin[1] = Sd[1]; lin[2] = Sd[2];
             ang[sl][0] = Sd[3]; ang[sl][1] = Sd[4]; ang[sl][2] = Sd[5];
@@ -843,30 +849,37 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
         angr[r] = live && g[5] != 0.0f;
     }}
 {eig_block}
-    // Squared row norms, then the floor: |J|^2 > 1e-8 and |J| > rel_tol * max |J| of the row's group
-    // (point rows 0-2; a FIXED closure's rotation rows 3-5; each REVOLUTE hinge row alone).
-    float sq[{MAXR}];
+    // Squared row norms, then the floor: |J|^2 > 1e-8 and, with REL, the norm on the responding DOFs above rel_tol
+    // times the largest of the row's group (point rows 0-2; a FIXED closure's rotation rows 3-5; each REVOLUTE hinge
+    // row alone).
+    float sq[{MAXR}], sqf[{MAXR}];
     for (int r = 0; r < {MAXR}; r++) {{
-        float s = 0.0f;
+        float s = 0.0f, sf = 0.0f;
         #pragma unroll
         for (int sl = 0; sl < {SL}; sl++) {{{row_value}
             s += x * x;
+            if ({REL}) sf += fr[sl] * x * x;
         }}
         for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xFFFFFFFF, s, o);
+        if ({REL}) for (int o = 16; o > 0; o >>= 1) sf += __shfl_xor_sync(0xFFFFFFFF, sf, o);
         sq[r] = s;
+        sqf[r] = sf;
     }}
     const float tol2 = rel_tol * rel_tol;
     float* Jrow = &Jw.data[((size_t)world * {MAXR} * n_local + (size_t)kl * {MAXR}) * {KJ}];
     for (int r = 0; r < {MAXR}; r++) {{
         const bool live = r < rows;
-        float gmax = sq[r];
-        if (r < 3) {{
-            for (int i = 0; i < 3 && i < {MAXR}; i++) gmax = fmaxf(gmax, sq[i]);
-        }} else if (rows == 6) {{
-            for (int i = 3; i < 6 && i < {MAXR}; i++) gmax = fmaxf(gmax, sq[i]);
-        }}
         const float s = sq[r];
-        const float inv = (s > 1.0e-8f && s > tol2 * gmax) ? 1.0f / sqrtf(s) : 0.0f;
+        float inv = s > 1.0e-8f ? 1.0f / sqrtf(s) : 0.0f;
+        if ({REL}) {{
+            float gmax = sqf[r];
+            if (r < 3) {{
+                for (int i = 0; i < 3 && i < {MAXR}; i++) gmax = fmaxf(gmax, sqf[i]);
+            }} else if (rows == 6) {{
+                for (int i = 3; i < 6 && i < {MAXR}; i++) gmax = fmaxf(gmax, sqf[i]);
+            }}
+            if (!(sqf[r] > tol2 * gmax)) inv = 0.0f;
+        }}
         #pragma unroll
         for (int sl = 0; sl < {SL}; sl++) {{
             const int a = lane + 32 * sl;{row_value}
@@ -905,6 +918,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
         sup_dof: wp.array[int],
         sup_side: wp.array[int],
         joint_S_s: wp.array[wp.spatial_vector],
+        kinematic_dof_mask: wp.array[int],
         geom_row: wp.array2d[float],
         geom_closure: wp.array2d[float],
         status: wp.array[int],
@@ -932,6 +946,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
         sup_dof: wp.array[int],
         sup_side: wp.array[int],
         joint_S_s: wp.array[wp.spatial_vector],
+        kinematic_dof_mask: wp.array[int],
         geom_row: wp.array2d[float],
         geom_closure: wp.array2d[float],
         status: wp.array[int],
@@ -960,6 +975,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
             sup_dof,
             sup_side,
             joint_S_s,
+            kinematic_dof_mask,
             geom_row,
             geom_closure,
             status,
@@ -974,7 +990,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
             connect_row_dir,
         )
 
-    name = f"closure_ds_rows_{KJ}_{MAXR}_{M_D}_{EIG}"
+    name = f"closure_ds_rows_{KJ}_{MAXR}_{M_D}_{EIG}_{REL}"
     ds_rows.__name__ = name
     ds_rows.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(ds_rows)
@@ -1032,7 +1048,7 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
         device=model.device,
     )
     wp.launch_tiled(
-        get_ds_rows_kernel(buf.KJ, buf.MAXR, buf.M_D, eig_mode),
+        get_ds_rows_kernel(buf.KJ, buf.MAXR, buf.M_D, eig_mode, int(basis != CONNECT_BASIS_WORLD)),
         dim=[(nk + ROWS_WPB - 1) // ROWS_WPB],
         inputs=[
             nk,
@@ -1047,6 +1063,7 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
             buf.sup_dof,
             buf.sup_side,
             state_aug._joint_S_s,
+            solver._kinematic_dof_mask,
             buf.geom_row,
             buf.geom_closure,
             buf.status,

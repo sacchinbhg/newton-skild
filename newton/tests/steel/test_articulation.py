@@ -1534,33 +1534,44 @@ def test_mimic_held_at_low_iterations(test, device):
     """Hold an eliminated mimic row coupled to a closure at one iteration.
 
     In the parallel four-bar the coupler joint angle is minus the crank angle; a mimic row
-    stating the same relationship competes with the connect rows in an iterative sweep.
+    stating the same relationship competes with the connect rows in an iterative sweep. The eliminated error is float32
+    rounding of the joint angles (about 6e-8 rad per ulp at 0.6 rad): within 16 ulp with world-axis closure rows, and
+    within 64 ulp with the default rows, whose in-plane directions the elimination regularizes differently.
     """
-    errors = []
-    for enabled in (False, True):
-        builder = _build_four_bar()
-        builder.set_joint_mimic(1, 0, coeffs=(0.0, -1.0))
-        model = builder.finalize(device=device)
-        solver = SolverSteel(
-            model, solve_mode="serial", iterations=1, baumgarte=0.1, enable_bilateral_preelimination=enabled
-        )
-        test.assertEqual(solver._preelim_active, enabled)
-        state_0, state_1 = model.state(), model.state()
-        control = model.control()
-        targets = model.joint_target_q.numpy().copy()
-        targets[0] = 0.6
-        control.joint_target_q.assign(targets)
-        worst = 0.0
-        for _ in range(480):
-            solver.step(state_0, state_1, control, None, DT)
-            state_0, state_1 = state_1, state_0
-            q = state_0.joint_q.numpy()
-            worst = max(worst, abs(float(q[1] + q[0])))
-        test.assertGreater(abs(float(q[0])), 0.5)
-        errors.append(worst)
-    test.assertGreater(errors[0], 1.0e-5, "iterative baseline unexpectedly tight; the comparison is meaningless")
-    test.assertLess(errors[1], 1.0e-6)
-    test.assertLess(errors[1], 0.01 * errors[0], f"iterative {errors[0]:.2e} vs eliminated {errors[1]:.2e}")
+    for basis, bound in (("world", 1.0e-6), ("auto", 4.0e-6)):
+        errors = []
+        for enabled in (False, True):
+            builder = _build_four_bar()
+            builder.set_joint_mimic(1, 0, coeffs=(0.0, -1.0))
+            model = builder.finalize(device=device)
+            solver = SolverSteel(
+                model,
+                solve_mode="serial",
+                iterations=1,
+                baumgarte=0.1,
+                enable_bilateral_preelimination=enabled,
+                closure_row_basis=basis,
+            )
+            test.assertEqual(solver._preelim_active, enabled)
+            state_0, state_1 = model.state(), model.state()
+            control = model.control()
+            targets = model.joint_target_q.numpy().copy()
+            targets[0] = 0.6
+            control.joint_target_q.assign(targets)
+            worst = 0.0
+            for _ in range(480):
+                solver.step(state_0, state_1, control, None, DT)
+                state_0, state_1 = state_1, state_0
+                q = state_0.joint_q.numpy()
+                worst = max(worst, abs(float(q[1] + q[0])))
+            test.assertGreater(abs(float(q[0])), 0.5)
+            errors.append(worst)
+        with test.subTest(closure_row_basis=basis):
+            test.assertGreater(
+                errors[0], 1.0e-5, "iterative baseline unexpectedly tight; the comparison is meaningless"
+            )
+            test.assertLess(errors[1], bound)
+            test.assertLess(errors[1], 0.01 * errors[0], f"iterative {errors[0]:.2e} vs eliminated {errors[1]:.2e}")
 
 
 def test_preelimination_with_free_body_in_world(test, device):
@@ -5195,15 +5206,20 @@ def test_sparse_direct_closure_solve_matches_the_serial_sweep(test, device):
     1e-4 rad and 1e-2 rad/s on velocities of 0.5 rad/s, and both keep the closure gaps at float32 rounding. The
     reference uses plain sweeps: Nesterov sweeps (the CUDA default) converge further toward the unregularized
     solution, whose velocities differ from ``eps = 1e-3`` by up to 5e-2 rad/s after sixty steps on this ladder.
+    Both use world-axis closure rows: the ladder's nearly degenerate rows make sixty steps sensitive to float32
+    differences, and with the default rows the two trajectories part by about 2e-2 rad/s on some GPUs.
     """
-    _, model, serial = _sparse_ladder_run(device, steps=60, overrides={}, iterations=256, nesterov_momentum=False)
-    _, _, sparse = _sparse_ladder_run(device, steps=60)
+    world = {"closure_row_basis": "world"}
+    _, model, serial = _sparse_ladder_run(
+        device, steps=60, overrides={}, iterations=256, nesterov_momentum=False, **world
+    )
+    _, _, sparse = _sparse_ladder_run(device, steps=60, **world)
     np.testing.assert_allclose(sparse.joint_q.numpy(), serial.joint_q.numpy(), rtol=0.0, atol=5.0e-4)
     np.testing.assert_allclose(sparse.joint_qd.numpy(), serial.joint_qd.numpy(), rtol=0.0, atol=2.0e-2)
     gaps = _float64_closure_gaps(model, sparse.joint_q.numpy())
     test.assertLess(gaps.max(), 1.0e-6)
     # Deterministic: no atomics on the data path.
-    _, _, again = _sparse_ladder_run(device, steps=60)
+    _, _, again = _sparse_ladder_run(device, steps=60, **world)
     np.testing.assert_array_equal(again.joint_qd.numpy(), sparse.joint_qd.numpy())
 
 
@@ -5212,10 +5228,15 @@ def test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve(tes
 
     Only the unconstrained velocity comes from the mass solve; the closure system is factored by the sparse solve
     either way. Twenty steps agree to 1e-4 rad/s; later the ladder's motion amplifies float32 differences for the
-    serial sweep as much as for the direct solve.
+    serial sweep as much as for the direct solve. With the default closure rows, whose eigenbasis directions follow
+    the nearly degenerate rows' Gram matrix, the amplification starts after about ten steps, so both runs use
+    world-axis rows.
     """
-    _, _, cholesky = _sparse_ladder_run(device, steps=20)
-    solver, _, ab = _sparse_ladder_run(device, steps=20, overrides={**_SPARSE_DIRECT, "mass_solve": "articulated_body"})
+    world = {"closure_row_basis": "world"}
+    _, _, cholesky = _sparse_ladder_run(device, steps=20, **world)
+    solver, _, ab = _sparse_ladder_run(
+        device, steps=20, overrides={**_SPARSE_DIRECT, "mass_solve": "articulated_body"}, **world
+    )
     test.assertTrue(solver._articulated_body_sizes)
     np.testing.assert_allclose(ab.joint_q.numpy(), cholesky.joint_q.numpy(), rtol=0.0, atol=1.0e-5)
     np.testing.assert_allclose(ab.joint_qd.numpy(), cholesky.joint_qd.numpy(), rtol=0.0, atol=1.0e-4)
