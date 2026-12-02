@@ -3675,21 +3675,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._refresh_shape_materials()
         self._validate_shape_friction()
         self._free_rigid_route_body = free_rigid_route_bodies(self)
-        if model.shape_count and model.shape_material_friction_mode is not None:
-            # Each candidate pair is checked against the rows its contacts would get.
-            torsion_radius = self._contact_torsion_shape_radius
-            radii = torsion_radius.numpy() if torsion_radius is not None else np.zeros(model.shape_count)
-            rolling, torsional = unsupplied_angular_friction(self, radii)
-            limits = []
-            if rolling:
-                limits.append("does not support rolling friction")
-            if torsional:
-                limits.append(
-                    "applies torsional friction only to contacts of shapes with a positive "
-                    "steel:min_torsional_patch_radius"
-                )
-            if limits:
-                warnings.warn(f"SolverSteel {' and '.join(limits)}.", NewtonWarning, stacklevel=2)
+        self._warn_unsupplied_angular_friction()
 
         self._contact_torsion_device = bool(contact_torsion_device)
         self._device_torsion = None
@@ -4044,7 +4030,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         eager joint, joint DOF, DOF force or DOF inertial notification also reads their DOF inputs and axes on the
         host to warn about the ones a closure ignores. When any DOF carries no Steel spring, an eager joint DOF or
         DOF force notification also reads :attr:`~newton.Model.joint_stiffness` on the host, whatever its values, to
-        warn about stiffness Steel ignores. A captured notification skips these checks.
+        warn about stiffness Steel ignores. An eager shape or shape-type notification, such as a body-variant
+        selection, repeats the construction-time warning for rolling or torsional friction that no row supplies. A
+        captured notification skips these checks.
 
         Args:
             flags: Bit-mask of :class:`~newton.ModelFlags` indicating which model properties changed.
@@ -4144,6 +4132,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         if flags & ModelFlags.SHAPE_PROPERTIES and not capturing:
             validate_free_rigid_angular_friction(self)
             validate_contact_adhesion(self)
+        if flags & (ModelFlags.SHAPE_PROPERTIES | ModelFlags.SHAPE_TYPE_AND_SOURCE) and not capturing:
+            # A body-variant selection or material edit can change which pairs get rolling or torsional friction.
+            self._warn_unsupplied_angular_friction()
 
     @override
     def _non_graphable_model_flags(self) -> int:
@@ -4165,6 +4156,24 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Sparse mass factors check restitution support on the host.
             flags |= ModelFlags.SHAPE_PROPERTIES
         return int(flags)
+
+    def _warn_unsupplied_angular_friction(self) -> None:
+        """Warn when a candidate pair requests rolling or torsional friction that no row supplies; reads the host."""
+        model = self.model
+        if not model.shape_count or model.shape_material_friction_mode is None:
+            return
+        torsion_radius = self._contact_torsion_shape_radius
+        radii = torsion_radius.numpy() if torsion_radius is not None else np.zeros(model.shape_count)
+        rolling, torsional = unsupplied_angular_friction(self, radii)
+        limits = []
+        if rolling:
+            limits.append("does not support rolling friction")
+        if torsional:
+            limits.append(
+                "applies torsional friction only to contacts of shapes with a positive steel:min_torsional_patch_radius"
+            )
+        if limits:
+            warnings.warn(f"SolverSteel {' and '.join(limits)}.", NewtonWarning, stacklevel=3)
 
     def _validate_joint_friction(self) -> None:
         """Reject joint friction the per-DOF friction rows cannot represent."""
