@@ -2452,6 +2452,21 @@ def test_momentum_continues_from_a_rebuilt_velocity(test, device):
             np.testing.assert_array_equal(impulses_short, impulses)
 
 
+def test_momentum_accuracy_holds_as_the_budget_grows(test, device):
+    """Keep a momentum solve that cycles on rounding at its accuracy however many sweeps it is given.
+
+    The chain never makes a stationary sweep, so the dense rebuild must keep its velocity on the impulses' own.
+    """
+    inverse_mass = np.array([2.0, 2.0, 0.5])
+    v_in = np.array([5.0, 0.0, 6.0])
+    for iterations in (60, 150):
+        v, impulses = _solve_momentum_chain(device, inverse_mass, v_in, iterations)
+        with test.subTest(iterations=iterations):
+            test.assertLess(np.abs(_CHAIN_J @ v[:3]).max(), 2.0e-6)
+            v_impulses = v_in + (_CHAIN_J * inverse_mass).T @ impulses
+            test.assertLess(np.abs(v[:3] - v_impulses).max(), 2.0e-6)
+
+
 # Two bilateral rows that make the adjacent velocities of a three-DOF chain agree.
 _CHAIN_J = np.array([[1.0, -1.0, 0.0], [0.0, 1.0, -1.0]])
 
@@ -2553,6 +2568,12 @@ add_function_test(
     TestSteelMatrixFreeMomentumExit,
     "test_momentum_continues_from_a_rebuilt_velocity",
     test_momentum_continues_from_a_rebuilt_velocity,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_momentum_accuracy_holds_as_the_budget_grows",
+    test_momentum_accuracy_holds_as_the_budget_grows,
     devices=get_cuda_test_devices(),
 )
 

@@ -17440,6 +17440,12 @@ def _get_pgs_solve_local_owned_kernel(
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(template)
 
 
+# Velocity change, in ulps of the world's largest velocity, at or below which a momentum sweep is at the rounding floor.
+_MOMENTUM_FLOOR_ULPS = 1
+# Sweeps at the rounding floor without a smaller largest row correction after which a momentum solve stops.
+_MOMENTUM_STALL_SWEEPS = 8
+
+
 @cache
 @cache
 def _get_pgs_solve_mf_gs_kernel(
@@ -18060,7 +18066,7 @@ def _get_pgs_solve_mf_gs_kernel(
     )
     # Nesterov momentum with O'Donoghue-Candes restart; per-world scratch holds
     # [lam_prev dense][lam_prev mf][e dense][e mf].
-    momentum_init = momentum_sweep = momentum_exit = ""
+    momentum_init = momentum_sweep = momentum_exit = momentum_cycle = ""
     if inner_momentum:
         # Dense and free row capacities can exceed the available registers. Keep
         # their histories in per-world scratch; velocity history is per lane.
@@ -18069,6 +18075,8 @@ def _get_pgs_solve_mf_gs_kernel(
     bool projected_limit = false;
     bool affine_pending = false;
     bool rebuild_each_sweep = false;
+    float sweep_correction = 0.0f, least_correction = 3.4e38f;
+    int sweeps_without_progress = 0;
     float* mom_prev_d = &momentum_scratch.data[{offset64("world", "momentum_scratch.shape[1]")}];
     float* mom_prev_m = mom_prev_d + {M_D};
     float* mom_e_d = mom_prev_m + {M_MF};
@@ -18131,7 +18139,7 @@ def _get_pgs_solve_mf_gs_kernel(
         exit_rebuild = dense_rebuild.replace("{track}", "rebuild_moved |= s_v[d] != rebuilt;\n                    ")
         dense_rebuild = dense_rebuild.replace("{track}", "")
         # A stationary sweep ends the solve only if its velocity is also the rebuilt one. If the rebuild moved it,
-        # the sweep stalled on its own rounding, so the remaining sweeps rebuild whenever they extrapolate.
+        # the sweep stalled on its own rounding, so every remaining sweep starts from a rebuilt velocity.
         momentum_exit = f"""
             bool rebuild_moved = false;
             if (affine_pending && !__any_sync(MASK, projected_limit)) {{{exit_rebuild}
@@ -18140,15 +18148,41 @@ def _get_pgs_solve_mf_gs_kernel(
                 rebuild_each_sweep = true;
                 continue;
             }}"""
+        # At the rounding floor a sweep that converges still shrinks its largest row correction; once that stops for
+        # a while the sweeps only cycle on rounding, and the next sweeps cannot improve the solution.
+        momentum_cycle = f"""
+        if (rebuild_each_sweep && global_iter >= friction_start_iteration) {{
+            if (sweep_correction < least_correction) {{
+                least_correction = sweep_correction;
+                sweeps_without_progress = 0;
+            }} else if (++sweeps_without_progress == {_MOMENTUM_STALL_SWEEPS}) {{
+                break;
+            }}
+        }}"""
         momentum_sweep = f"""
         if ({inner_guard}) {{
+            // A sweep that moved no velocity by more than an ulp of the largest one has reached the rounding floor;
+            // without a rebuild it could cycle there and drift from the impulses until the budget runs out.
+            if (iter > 0 && m_mf == 0 && !rebuild_each_sweep && !__any_sync(MASK, projected_limit)) {{
+                float scale = 0.0f, change = 0.0f;
+                for (int d = lane; d < {D}; d += 32) {{
+                    scale = fmaxf(scale, fabsf(s_v[d]));
+                    change = fmaxf(change, fabsf(s_v[d] - previous_velocity[d / 32]));
+                }}
+                for (int o = 16; o; o >>= 1) {{
+                    scale = fmaxf(scale, __shfl_xor_sync(MASK, scale, o));
+                    change = fmaxf(change, __shfl_xor_sync(MASK, change, o));
+                }}
+                rebuild_each_sweep = change <= {_MOMENTUM_FLOOR_ULPS}.0f * 1.1920929e-7f * scale;
+            }}
             {update}
-            // The rebuild costs a pass over every dense row, so it runs only when rounding erased or
-            // overshot an increment, and before the solve ends so the final impulses see a consistent velocity.
+            // The rebuild costs a pass over every dense row, so it runs only when rounding erased or overshot an
+            // increment, on every sweep at the rounding floor, and before the solve ends so the final impulses see a
+            // consistent velocity.
             const bool dense_affine = m_mf == 0 && !__any_sync(MASK, projected_limit);
             const bool reapply = beta != 0.0f && __any_sync(MASK, reapply_impulses);
             affine_pending = dense_affine && (affine_pending || beta != 0.0f);
-            if (affine_pending && (reapply || rebuild_each_sweep || iter == iterations - 1)) {{{dense_rebuild}
+            if (dense_affine && (rebuild_each_sweep || (affine_pending && (reapply || iter == iterations - 1)))) {{{dense_rebuild}
             }} else if (reapply) {{
                 // Advance the mixed velocity from its stored row increments when rounding
                 // erased an increment or exceeded the last projected correction.
@@ -18422,6 +18456,7 @@ def _get_pgs_solve_mf_gs_kernel(
         if (global_iter >= friction_start_iteration && __ballot_sync(MASK, iteration_changed != 0) == 0u) {{{momentum_exit}
             break;
         }}
+{momentum_cycle}
     }}
 
     for (int d = lane; d < {D}; d += 32) {{
@@ -18432,6 +18467,21 @@ def _get_pgs_solve_mf_gs_kernel(
     for (int i = lane; i < m_mf; i += 32) mf_impulses.data[off_mf + i] = s_lam_mf[i];
 #endif
 """
+
+    if inner_momentum:
+        # The largest dense row correction of each sweep, in velocity units, measures its progress at the floor.
+        snippet = _replace_once(
+            snippet,
+            "        int iteration_changed = 0;\n",
+            "        int iteration_changed = 0;\n        sweep_correction = 0.0f;\n",
+        )
+        snippet = _replace_once(
+            snippet,
+            "            float delta_impulse = new_impulse - old_impulse;\n            // Every lane has read",
+            "            float delta_impulse = new_impulse - old_impulse;\n"
+            "            sweep_correction = fmaxf(sweep_correction, fabsf(delta_impulse) * denom);\n"
+            "            // Every lane has read",
+        )
 
     if contact_compliance:
         snippet = _replace_once(
