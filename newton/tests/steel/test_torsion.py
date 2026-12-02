@@ -53,8 +53,8 @@ from newton.tests.steel._fixtures import (
     _build_four_bar,
     _loop_anchor_gap,
     _patch_fixture,
+    expect_free_body_torsion_warning,
     fixture,
-    free_body_torsion_ignored,
     printf_capture_is_reliable,
     set_torsion_radius,
     synthetic_fixture,
@@ -2526,7 +2526,7 @@ def test_propagation_free_body_contacts_reserve_no_spare(test, device):
     b.add_shape_box(body, hx=0.01, hy=0.01, hz=0.01)
     model = b.finalize(device=device)
     set_torsion_radius(model, 0.01)
-    with free_body_torsion_ignored():
+    with expect_free_body_torsion_warning():
         solver = SolverSteel(
             model,
             friction_anchor_beta=0.0,
@@ -2742,7 +2742,7 @@ def test_propagation_prescribed_spin_turns_a_resting_sphere(test, device):
 def test_propagation_mixed_families_and_contact_lifecycle(test, device):
     """Solve dense and propagation torsion rows and free-body rows in one step, through contact loss and recovery."""
     model, spinner_q = _mixed_scene(device)
-    with free_body_torsion_ignored():
+    with expect_free_body_torsion_warning():
         solver = SolverSteel(
             model,
             iterations=32,
@@ -3287,7 +3287,7 @@ def test_colored_mixed_families_track_plain_through_the_contact_lifecycle(test, 
     runs = {}
     for response in ("propagation", "colored"):
         model, spinner_q = _mixed_scene(device)
-        with free_body_torsion_ignored():
+        with expect_free_body_torsion_warning():
             solver = SolverSteel(
                 model,
                 iterations=32,

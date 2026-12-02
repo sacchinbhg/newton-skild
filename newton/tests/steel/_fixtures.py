@@ -354,11 +354,29 @@ def select_colored_variant(test, solver, variant):
 
 
 @contextlib.contextmanager
-def free_body_torsion_ignored():
-    """Ignore Steel's warning that free-body contacts get no patch torsion, for scenes with a radius on every shape."""
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", "SolverSteel applies torsional friction only", newton.NewtonWarning)
+def expect_free_body_torsion_warning(expected=True):
+    """Require Steel's warning that free-body contacts get no patch torsion when ``expected``; pass other warnings on.
+
+    Scenes with a radius on every shape and free bodies get it until the free-body rows follow friction modes.
+    """
+    if not expected:
         yield
+        return
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        yield
+    torsion = [w for w in seen if "SolverSteel applies torsional friction only" in str(w.message)]
+    if not torsion:
+        raise AssertionError("SolverSteel did not warn that free-body contacts get no patch torsion")
+    for w in seen:
+        if w not in torsion:
+            warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
+
+
+def has_torsion_radius(model):
+    """Whether any shape of ``model`` has a positive ``steel:min_torsional_patch_radius``."""
+    radius = getattr(getattr(model, "steel", None), "min_torsional_patch_radius", None)
+    return radius is not None and bool(np.any(radius.numpy() > 0.0))
 
 
 def set_torsion_radius(model, radius, shapes=None):

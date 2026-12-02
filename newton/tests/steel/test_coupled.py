@@ -19,7 +19,7 @@ from newton.solvers.experimental.coupled import (
     SolverCoupledADMM,
     SolverCoupledProxy,
 )
-from newton.tests.steel._fixtures import free_body_torsion_ignored, set_torsion_radius
+from newton.tests.steel._fixtures import expect_free_body_torsion_warning, set_torsion_radius
 from newton.tests.unittest_utils import (
     MUJOCO_MODULES,
     add_function_test,
@@ -569,13 +569,12 @@ def test_unsupported_options_raise(test, device):
         with warnings.catch_warnings(), test.assertRaisesRegex(NotImplementedError, name):
             # SolverVBD and the coupler apply sliding friction to the shapes that a torsion radius makes torsional.
             warnings.filterwarnings("ignore", "Solver.* does not support torsional", newton.NewtonWarning)
-            warnings.filterwarnings("ignore", "SolverSteel applies torsional friction only", newton.NewtonWarning)
             _admm(model, box, rod_bodies, lambda v, kwargs=kwargs: _steel(v, **kwargs))
         # Without a coupler a view is ordinary standalone use.
         model, _, _ = _build_box_rod(device, rod=False)
         if torsion_radius:
             set_torsion_radius(model, torsion_radius)
-        with free_body_torsion_ignored():
+        with expect_free_body_torsion_warning(torsion_radius > 0.0):
             _steel(ModelView(model, "standalone"), **kwargs)
 
 

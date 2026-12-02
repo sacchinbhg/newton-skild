@@ -38,7 +38,7 @@ from newton.tests.steel._fixtures import (
     _reset_state,
     _shape_cfg,
     _sphere_inertia,
-    free_body_torsion_ignored,
+    expect_free_body_torsion_warning,
     printf_capture_is_reliable,
     set_torsion_radius,
     steel_mode_options,
@@ -1476,7 +1476,7 @@ def test_contact_f_reports_each_box_weight(test, device, steps=150, torsion_radi
     model, pipeline = _stacked_boxes(device)
     if torsion_radius is not None:
         set_torsion_radius(model, torsion_radius)
-    with free_body_torsion_ignored():
+    with expect_free_body_torsion_warning(torsion_radius is not None and torsion_radius > 0.0):
         solver = SolverSteel(model, iterations=32, **options)
     contacts = pipeline.contacts()
     observables = solver.observables({SolverBase.ObservableKind.CONTACT_F}, contacts=contacts)
