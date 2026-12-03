@@ -498,6 +498,7 @@ def get_fused_iteration_kernel(
     torsion: bool = False,
     ordered: bool = False,
     patch_anchors: bool = False,
+    symmetric_momentum: bool = False,
 ) -> wp.Kernel:
     """Build the fused loop kernel for one solver configuration.
 
@@ -563,9 +564,20 @@ def get_fused_iteration_kernel(
         for i in range(iterations):
             g = iteration_offset + i
             if wp.static(momentum):
-                momentum_age = wp.static(advance_momentum)(
-                    world, t, i, momentum_age, g == friction_start_iteration, histories[0]
-                )
+                if wp.static(symmetric_momentum):
+                    if (i & 1) == 0 and (i == 0 or i + 1 < iterations):
+                        momentum_age = wp.static(advance_momentum)(
+                            world,
+                            t,
+                            i >> 1,
+                            momentum_age,
+                            g == friction_start_iteration or (i > 0 and g - 1 == friction_start_iteration),
+                            histories[0],
+                        )
+                else:
+                    momentum_age = wp.static(advance_momentum)(
+                        world, t, i, momentum_age, g == friction_start_iteration, histories[0]
+                    )
             # row phases 3 (internal rows) and 4 (dense and free-body contacts)
             if warp_id == 0:
                 if wp.static(has_phase3):

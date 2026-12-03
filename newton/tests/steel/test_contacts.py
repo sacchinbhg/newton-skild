@@ -4614,6 +4614,75 @@ def test_nesterov_momentum_keeps_a_mass_ratio_stack_standing(test, device):
     test.assertLess(accelerated, 0.25, f"lateral drift: plain {plain:.3f} m, momentum {accelerated:.3f} m")
 
 
+def test_nesterov_momentum_keeps_a_large_mimic_star_stable(test, device):
+    """Keep a star of sliders mimicking one leader at its exact shared velocity across budgets and schedules."""
+
+    def build_star(sliders: int, with_free_body: bool = False):
+        masses = [(0.5, 0.5, 2.0)[i % 3] for i in range(sliders)]
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        inertia = wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-3)
+        joints = []
+        for mass in masses:
+            link = builder.add_link(mass=mass, inertia=inertia, lock_inertia=True)
+            joints.append(builder.add_joint_prismatic(parent=-1, child=link, axis=(1.0, 0.0, 0.0)))
+        builder.add_articulation(joints)
+        for joint in joints[:1] + joints[2:]:
+            builder.set_joint_mimic(joint, joints[1])
+        if with_free_body:
+            body = builder.add_body(xform=wp.transform((0.0, 2.0, 1.0), wp.quat_identity()))
+            builder.add_shape_sphere(body, radius=0.05)
+        return builder.finalize(device=device)
+
+    small_model = build_star(3)
+    test.assertFalse(SolverSteel(small_model, nesterov_momentum=True)._symmetric_momentum)
+
+    paired_star = build_star(24, with_free_body=True)
+    paired_solver = SolverSteel(paired_star, iterations=150, nesterov_momentum=True)
+    test.assertTrue(paired_solver._symmetric_momentum)
+    test.assertFalse(paired_solver._paired_factor_coordinates)
+    ps0, ps1 = paired_star.state(), paired_star.state()
+    ps0.joint_qd.assign(np.array([*([4.8333] * 24), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32))
+    newton.eval_fk(paired_star, ps0.joint_q, ps0.joint_qd, ps0)
+    pctrl = paired_star.control()
+    ploads = np.array([(5.0, -145.0, 140.0)[i % 3] for i in range(24)], dtype=np.float32)
+    ploads[1] -= ploads.sum()
+    pctrl.joint_f.assign(np.concatenate((ploads, np.zeros(6, dtype=np.float32))))
+    for _ in range(24):
+        paired_solver.step(ps0, ps1, pctrl, None, 1.0 / 60.0)
+        paired_solver.step(ps1, ps0, pctrl, None, 1.0 / 60.0)
+    pqd = ps0.joint_qd.numpy()[:24].astype(np.float64)
+    test.assertLess(np.max(np.abs(pqd - 4.8333)), 5.0e-3)
+
+    model = build_star(33)
+    loads = np.array([(5.0, -145.0, 140.0)[i % 3] for i in range(33)], dtype=np.float32)
+    loads[1] -= loads.sum()
+    configs = (
+        {"iterations": 62},
+        {"iterations": 150},
+        {"iterations": 151},
+        {"iterations": 150, "row_schedule": "contact_then_internal"},
+        {"iterations": 150, "row_schedule": "phased"},
+        {"iterations": 150, "articulated_contact_response": "propagation"},
+        {"iterations": 150, "articulated_contact_response": "propagation", "solve_mode": "colored"},
+    )
+    for kwargs in configs:
+        with test.subTest(**kwargs):
+            solver = SolverSteel(model, nesterov_momentum=True, **kwargs)
+            test.assertTrue(solver._symmetric_momentum)
+            s0, s1 = model.state(), model.state()
+            s0.joint_qd.assign(np.full(33, 4.8333, dtype=np.float32))
+            newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+            control = model.control()
+            control.joint_f.assign(loads)
+            for _ in range(24):
+                solver.step(s0, s1, control, None, 1.0 / 60.0)
+                solver.step(s1, s0, control, None, 1.0 / 60.0)
+            qd = s0.joint_qd.numpy().astype(np.float64)
+            test.assertTrue(np.isfinite(qd).all())
+            test.assertLess(np.max(np.abs(qd - 4.8333)), 5.0e-3)
+            test.assertLess(np.max(np.abs(np.diff(qd))), 5.0e-4)
+
+
 class TestSteelNesterovMomentum(unittest.TestCase):
     pass
 
@@ -4625,6 +4694,7 @@ for _name in (
     "test_nesterov_momentum_restarts_when_friction_starts",
     "test_nesterov_momentum_skips_velocity_limit_rows",
     "test_nesterov_momentum_keeps_a_mass_ratio_stack_standing",
+    "test_nesterov_momentum_keeps_a_large_mimic_star_stable",
 ):
     add_function_test(TestSteelNesterovMomentum, _name, globals()[_name], devices=cuda_devices)
 
