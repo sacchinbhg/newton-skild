@@ -9,7 +9,6 @@ import re
 import subprocess
 import sys
 import unittest
-import warnings
 from unittest import mock
 
 import numpy as np
@@ -229,6 +228,7 @@ def _build_contact_scene(
     model.joint_velocity_limit.fill_(8.0)
     if torsion_radius > 0.0:
         model.steel.min_torsional_patch_radius.fill_(torsion_radius)
+        model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING_TORSIONAL))
     if joint_friction > 0.0:
         jointed = np.repeat(model.joint_type.numpy(), np.diff(model.joint_qd_start.numpy())) != newton.JointType.FREE
         model.joint_friction.assign(np.where(jointed, joint_friction, 0.0).astype(np.float32))
@@ -445,9 +445,11 @@ def _check_propagation_coverage(test, model, options):
     test.assertGreater(np.bincount(row_bodies[row_bodies >= 0]).max(), 2)
     body_count = solver._propagation_body_count.numpy()
     body_list = solver._propagation_body_list.numpy()
-    # Only the colored sweep and the cached response read the body map.
+    # Colored and cached response need the ordered contact-body list. Momentum
+    # also needs the world-to-body map to update every responding twist.
     reads_body_map = options.get("solve_mode") == "colored" or options["propagation_cached_response"]
-    test.assertEqual(solver._propagation_world_bodies is not None, reads_body_map)
+    test.assertEqual(solver._propagation_world_bodies is not None, reads_body_map or solver.nesterov_momentum)
+    test.assertEqual(np.any(body_count), reads_body_map)
     if options["propagation_cached_response"]:
         test.assertTrue(np.all(solver._propagation_cache_world_flag.numpy() == 1))
         # Cache-eligible bodies come first; each partition is in body order.
@@ -788,11 +790,9 @@ def test_bilateral_rows_follow_element_order(test, device):
     """Give a world's mimic rows, then its loop-closure rows, their slots in element order in every mode."""
     mimic_count = 512
     builder = _build_four_bar()
-    # Many rows on one follower need the deprecated API; joint-owned mimics allow one per joint.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        for _ in range(mimic_count):
-            builder.add_constraint_mimic(joint0=1, joint1=0, coef0=0.0, coef1=1.0)
+    # Many rows on one follower need joint equalities; joint-owned mimics allow one per joint.
+    for _ in range(mimic_count):
+        newton.solvers.mujoco.add_equality_joint(builder, 1, 0)
     model = builder.finalize(device=device)
     for mode in (RUN_TO_RUN, wp.DeterministicMode.NOT_GUARANTEED):
         with test.subTest(deterministic=mode):
