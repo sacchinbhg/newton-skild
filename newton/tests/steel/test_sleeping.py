@@ -2981,5 +2981,100 @@ def _arm_heap_model(device, worlds=4, heap=(5, 2, 2)):
     return model
 
 
+def test_sleeping_notify_graphable_and_device_only(test: unittest.TestCase, device):
+    """Sleeping notify is device-only, preserves selective waking, and is CUDA-graph capturable."""
+    vb0 = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    b0 = vb0.add_body(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+    vb0.add_shape_box(body=b0, hx=0.05, hy=0.05, hz=0.05)
+
+    vb1 = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    b1 = vb1.add_body(mass=1.5, inertia=wp.mat33(np.eye(3) * 0.015))
+    vb1.add_shape_box(body=b1, hx=0.06, hy=0.05, hz=0.04)
+
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    world.add_ground_plane()
+    slot_a = world.add_body(xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()))
+    world.add_body_variants(slot_a, [vb0, vb1], initial=0)
+    slot_b = world.add_body(xform=wp.transform((0.5, 0.0, 0.05), wp.quat_identity()))
+    world.add_shape_box(body=slot_b, hx=0.05, hy=0.05, hz=0.05)
+
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, 4)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, iterations=8, enable_sleeping=True, sleep_quiet_time=0.1)
+
+    swap_flags = (
+        newton.ModelFlags.SHAPE_TYPE_AND_SOURCE
+        | newton.ModelFlags.SHAPE_PROPERTIES
+        | newton.ModelFlags.BODY_INERTIAL_PROPERTIES
+    )
+    test.assertTrue(solver.is_notify_model_changed_graphable(swap_flags))
+    test.assertTrue(
+        solver.is_notify_model_changed_graphable(
+            newton.ModelFlags.JOINT_PROPERTIES
+            | newton.ModelFlags.JOINT_DOF_PROPERTIES
+            | newton.ModelFlags.BODY_INERTIAL_PROPERTIES
+            | newton.ModelFlags.SHAPE_PROPERTIES
+        )
+    )
+    test.assertFalse(solver.is_notify_model_changed_graphable(newton.ModelFlags.BODY_PROPERTIES))
+
+    # Selective waking on device with zero host syncs inside _sleeping.notify().
+    pipe = newton.CollisionPipeline(model, broad_phase="sap")
+    contacts = pipe.contacts()
+    s0, s1, ctrl = model.state(), model.state(), model.control()
+    for _ in range(30):
+        pipe.collide(s0, contacts)
+        solver.step(s0, s1, ctrl, contacts, 1.0 / 60.0)
+        s0, s1 = s1, s0
+
+    # Edit mass of body 0 only; _sleeping.notify() must do 0 .numpy() calls and wake only articulation 0.
+    masses = model.body_mass.numpy().copy()
+    masses[0] *= 1.25
+    model.body_mass.assign(masses)
+    solver._sleeping.changed.zero_()
+    sync_count = 0
+    orig_numpy = wp.array.numpy
+
+    def _count_numpy(arr, *args, **kwargs):
+        nonlocal sync_count
+        sync_count += 1
+        return orig_numpy(arr, *args, **kwargs)
+
+    with patch.object(wp.array, "numpy", _count_numpy):
+        solver._sleeping.notify(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+
+    test.assertEqual(sync_count, 0, "Expected 0 host syncs in _sleeping.notify")
+    changed = solver._sleeping.changed.numpy()
+    test.assertEqual(int(changed[0]), 1)
+    test.assertEqual(int(changed[1:].sum()), 0)
+
+    # CUDA-graph capture of select_body_variants + notify_model_changed with sleeping enabled.
+    if wp.get_device(device).is_cuda:
+        slot_bodies = wp.array(np.array([0, 2, 4, 6], dtype=np.int32), dtype=wp.int32, device=device)
+        sel = wp.array(np.array([1, 0, 1, 0], dtype=np.int32), dtype=wp.int32, device=device)
+        wmask = wp.array(np.ones(5, dtype=bool), dtype=wp.bool, device=device)
+        # Warmup once before capture
+        f = model.select_body_variants(sel, bodies=slot_bodies)
+        solver.notify_model_changed(f, world_mask=wmask)
+        with wp.ScopedCapture(device=device) as capture:
+            f = model.select_body_variants(sel, bodies=slot_bodies)
+            solver.notify_model_changed(f, world_mask=wmask)
+        wp.capture_launch(capture.graph)
+        wp.synchronize_device(device)
+
+
+class TestSteelSleepingGraphNotify(unittest.TestCase):
+    """Sleeping notifications run on device and support CUDA graph capture."""
+
+
+add_function_test(
+    TestSteelSleepingGraphNotify,
+    "test_sleeping_notify_graphable_and_device_only",
+    test_sleeping_notify_graphable_and_device_only,
+    devices=get_test_devices(),
+)
+
+
 if __name__ == "__main__":
     unittest.main()

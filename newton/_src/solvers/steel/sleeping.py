@@ -132,17 +132,18 @@ class _SleepState:
         shape_art = np.full(model.shape_count, -1, dtype=np.int32)
         shape_body = model.shape_body.numpy()
         shape_art[shape_body >= 0] = body_nodes[shape_body[shape_body >= 0]]
+        self._unowned_changed = wp.zeros(1, dtype=int, device=device)
         frequency = Model.AttributeFrequency
         entity_arts = {
-            ModelFlags.JOINT_PROPERTIES: (frequency.JOINT, joint_art),
-            ModelFlags.JOINT_DOF_PROPERTIES: (frequency.JOINT_DOF, dof_art),
-            ModelFlags.BODY_PROPERTIES: (frequency.BODY, body_nodes),
-            ModelFlags.BODY_INERTIAL_PROPERTIES: (frequency.BODY, body_nodes),
-            ModelFlags.SHAPE_PROPERTIES: (frequency.SHAPE, shape_art),
+            ModelFlags.JOINT_PROPERTIES: (frequency.JOINT, wp.array(joint_art, dtype=int, device=device)),
+            ModelFlags.JOINT_DOF_PROPERTIES: (frequency.JOINT_DOF, self.dof_art),
+            ModelFlags.BODY_PROPERTIES: (frequency.BODY, self.body_nodes),
+            ModelFlags.BODY_INERTIAL_PROPERTIES: (frequency.BODY, self.body_nodes),
+            ModelFlags.SHAPE_PROPERTIES: (frequency.SHAPE, wp.array(shape_art, dtype=int, device=device)),
         }
-        # Per-entity model arrays, compared on notification so only islands whose properties changed wake.
+        # Per-entity model snapshots on device, compared on notification so only islands whose properties changed wake.
         self.property_arrays = {
-            flag: [(name, value.numpy().copy(), arts) for name, value in _entity_arrays(model, kind, arts.size)]
+            flag: [_make_property_snapshot(name, value, arts) for name, value in _entity_arrays(model, kind, arts.size)]
             for flag, (kind, arts) in entity_arts.items()
         }
 
@@ -228,7 +229,7 @@ class _SleepState:
         )
 
     def notify(self, flags):
-        """Wake islands whose per-entity model properties changed, or every island for other changes."""
+        """Wake islands whose per-entity model properties changed, or every island for other changes, on device."""
         flags = int(flags)
         if not flags:
             return
@@ -238,29 +239,45 @@ class _SleepState:
         if flags & ~tracked:
             self.wake()
             return
-        # Several notifications can arrive before the next step consumes the mask; keep every pending wake.
-        changed = self.changed.numpy().copy()
-        unowned = False
+        device = self.model.device
+        self._unowned_changed.zero_()
         for flag, entries in self.property_arrays.items():
             if not flags & int(flag):
                 continue
-            for index, (name, snapshot, arts) in enumerate(entries):
+            for name, orig_shape, view_kind, row_width, _snap_buf, snap_view, arts in entries:
                 # Read the model's current allocation: callers may replace an array instead of assigning into it.
-                current = _model_array(self.model, name).numpy()
-                if current.shape != snapshot.shape:
-                    raise ValueError(f"Model array {name!r} changed shape from {snapshot.shape} to {current.shape}.")
-                differs = (current != snapshot) & ~(_isnan(current) & _isnan(snapshot))
-                if differs.ndim > 1:
-                    differs = differs.reshape(differs.shape[0], -1).any(axis=1)
-                owners = arts[differs]
-                changed[owners[owners >= 0]] = 1
-                # Static geometry and prescribed bodies support sleeping islands without belonging to one.
-                unowned |= bool(np.any(owners < 0))
-                entries[index] = (name, current.copy(), arts)
-        if unowned:
-            self.wake()
-        else:
-            self.changed.assign(changed)
+                current = _model_array(self.model, name)
+                if current.shape != orig_shape:
+                    raise ValueError(f"Model array {name!r} changed shape from {orig_shape} to {current.shape}.")
+                cur_view = _view_as_2d(current, view_kind, row_width)
+                kernel = _DIFF_UPDATE_KERNELS[view_kind]
+                wp.launch(
+                    kernel,
+                    dim=orig_shape[0],
+                    inputs=[cur_view, snap_view, arts, row_width],
+                    outputs=[self.changed, self._unowned_changed],
+                    device=device,
+                )
+        wp.launch(
+            _wake_arts_if_unowned,
+            dim=self.art_awake.size,
+            inputs=[self._unowned_changed],
+            outputs=[
+                self.art_awake,
+                self.quiet_age,
+                self.asleep_steps,
+                self.solver._mass_update_requested,
+                self.valid,
+            ],
+            device=device,
+        )
+        wp.launch(
+            _wake_bodies_if_unowned,
+            dim=self.body_awake.size,
+            inputs=[self._unowned_changed],
+            outputs=[self.body_awake],
+            device=device,
+        )
 
     def begin(self, state, control, contacts):
         """Build conservative islands and propagate input wake events."""
@@ -1493,5 +1510,143 @@ def _model_array(model, name):
     return getattr(getattr(model, namespace, None), attribute, None)
 
 
-def _isnan(values):
-    return np.isnan(values) if np.issubdtype(values.dtype, np.floating) else np.zeros(values.shape, dtype=bool)
+@wp.kernel(enable_backward=False)
+def _diff_update_f32(
+    current: wp.array2d[wp.float32],
+    snapshot: wp.array2d[wp.float32],
+    arts: wp.array[int],
+    row_width: int,
+    changed: wp.array[int],
+    unowned: wp.array[int],
+):
+    i = wp.tid()
+    diff = int(0)
+    for j in range(row_width):
+        a = current[i, j]
+        b = snapshot[i, j]
+        if a != b and not (wp.isnan(a) and wp.isnan(b)):
+            diff = 1
+        snapshot[i, j] = a
+    if diff != 0:
+        owner = arts[i]
+        if owner >= 0:
+            changed[owner] = 1
+        else:
+            unowned[0] = 1
+
+
+@wp.kernel(enable_backward=False)
+def _diff_update_f64(
+    current: wp.array2d[wp.float64],
+    snapshot: wp.array2d[wp.float64],
+    arts: wp.array[int],
+    row_width: int,
+    changed: wp.array[int],
+    unowned: wp.array[int],
+):
+    i = wp.tid()
+    diff = int(0)
+    for j in range(row_width):
+        a = current[i, j]
+        b = snapshot[i, j]
+        if a != b and not (wp.isnan(a) and wp.isnan(b)):
+            diff = 1
+        snapshot[i, j] = a
+    if diff != 0:
+        owner = arts[i]
+        if owner >= 0:
+            changed[owner] = 1
+        else:
+            unowned[0] = 1
+
+
+@wp.kernel(enable_backward=False)
+def _diff_update_u8(
+    current: wp.array2d[wp.uint8],
+    snapshot: wp.array2d[wp.uint8],
+    arts: wp.array[int],
+    row_width: int,
+    changed: wp.array[int],
+    unowned: wp.array[int],
+):
+    i = wp.tid()
+    diff = int(0)
+    for j in range(row_width):
+        a = current[i, j]
+        b = snapshot[i, j]
+        if a != b:
+            diff = 1
+        snapshot[i, j] = a
+    if diff != 0:
+        owner = arts[i]
+        if owner >= 0:
+            changed[owner] = 1
+        else:
+            unowned[0] = 1
+
+
+@wp.kernel(enable_backward=False)
+def _wake_arts_if_unowned(
+    unowned: wp.array[int],
+    awake: wp.array[int],
+    age: wp.array[float],
+    asleep_steps: wp.array[int],
+    requested: wp.array[int],
+    valid: wp.array[int],
+):
+    i = wp.tid()
+    if unowned[0] == 0:
+        return
+    if awake[i] == 0:
+        requested[i] = 1
+    awake[i] = 1
+    age[i] = 0.0
+    asleep_steps[i] = 0
+    if i == 0:
+        valid[0] = 0
+
+
+@wp.kernel(enable_backward=False)
+def _wake_bodies_if_unowned(unowned: wp.array[int], body_awake: wp.array[int]):
+    i = wp.tid()
+    if unowned[0] != 0:
+        body_awake[i] = 1
+
+
+_DIFF_UPDATE_KERNELS = {
+    "f32": _diff_update_f32,
+    "f64": _diff_update_f64,
+    "u8": _diff_update_u8,
+}
+_VIEW_DTYPES = {
+    "f32": wp.float32,
+    "f64": wp.float64,
+    "u8": wp.uint8,
+}
+
+
+def _view_as_2d(arr: wp.array, view_kind: str, row_width: int) -> wp.array:
+    if not arr.is_contiguous:
+        arr = arr.contiguous()
+    return wp.array(
+        ptr=arr.ptr,
+        dtype=_VIEW_DTYPES[view_kind],
+        shape=(arr.shape[0], row_width),
+        device=arr.device,
+        copy=False,
+    )
+
+
+def _make_property_snapshot(name: str, value: wp.array, arts: wp.array):
+    n = int(value.shape[0])
+    np_dtype = wp.dtype_to_numpy(value.dtype)
+    row_bytes = (int(value.size) // n) * wp.types.type_size_in_bytes(value.dtype)
+    if np_dtype == np.float32:
+        view_kind, row_width = "f32", row_bytes // 4
+    elif np_dtype == np.float64:
+        view_kind, row_width = "f64", row_bytes // 8
+    else:
+        view_kind, row_width = "u8", row_bytes
+    snap_buf = wp.clone(value)
+    snap_view = _view_as_2d(snap_buf, view_kind, row_width)
+    return (name, tuple(value.shape), view_kind, row_width, snap_buf, snap_view, arts)
