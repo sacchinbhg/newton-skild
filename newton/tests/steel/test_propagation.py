@@ -3349,7 +3349,9 @@ def test_mass_passes_match_serial_bitwise(test, device):
                 newton.eval_fk(model, state.joint_q, state.joint_qd, state)
                 solver._stage1_fk_id(state, solver, following)
                 solver._stage1_joint_tau(state, solver, following, control, dt)
-            for array in ("_joint_S_s", "_body_I_s", "_joint_tau"):
+            # The interval-2 refresh re-materializes masked body inertias from each solver's own COM poses and
+            # origins, which the tree forward kinematics forms up to summation order: start both from the serial ones.
+            for array in ("_joint_S_s", "_body_I_s", "_joint_tau", "_body_q_com", "_articulation_origin"):
                 wp.copy(getattr(tree, array), getattr(serial, array))
             wp.copy(states[1].body_q, states[0].body_q)
             for solver in solvers:
