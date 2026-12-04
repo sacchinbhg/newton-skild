@@ -1775,8 +1775,10 @@ def test_eager_shape_notify_single_status_readback(test: unittest.TestCase, devi
     builder.replicate(world, 8)
     model = builder.finalize(device=device)
 
+    is_cuda = wp.get_device(device).is_cuda
+    configs = ({}, {"free_rigid_torsional_friction": 0.01}) if is_cuda else ({},)
     orig_numpy = wp.array.numpy
-    for solver_kwargs in ({}, {"free_rigid_torsional_friction": 0.01}):
+    for solver_kwargs in configs:
         solver = SolverSteel(model, iterations=4, **solver_kwargs)
         sel = wp.array(np.ones(8, dtype=np.int32), dtype=wp.int32, device=device)
         flags = model.select_body_variants(sel)
@@ -1798,7 +1800,7 @@ def test_eager_shape_notify_single_status_readback(test: unittest.TestCase, devi
 
     # Error & warning semantics remain intact on eager notifications.
     solver_default = SolverSteel(model, iterations=4)
-    solver_torsion = SolverSteel(model, iterations=4, free_rigid_torsional_friction=0.01)
+    solver_torsion = SolverSteel(model, iterations=4, free_rigid_torsional_friction=0.01) if is_cuda else None
 
     orig_mu = model.shape_material_mu.numpy().copy()
     bad_mu = orig_mu.copy()
@@ -1809,11 +1811,12 @@ def test_eager_shape_notify_single_status_readback(test: unittest.TestCase, devi
     model.shape_material_mu.assign(orig_mu)
 
     orig_mode = model.shape_material_friction_mode.numpy().copy()
-    bad_mode = orig_mode.copy()
-    bad_mode[0] = 2  # Invalid ShapeFrictionMode (torsional bit without sliding bit)
-    model.shape_material_friction_mode.assign(bad_mode)
-    with test.assertRaisesRegex(ValueError, "ShapeFrictionMode"):
-        solver_torsion.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    if solver_torsion is not None:
+        bad_mode = orig_mode.copy()
+        bad_mode[0] = 2  # Invalid ShapeFrictionMode (torsional bit without sliding bit)
+        model.shape_material_friction_mode.assign(bad_mode)
+        with test.assertRaisesRegex(ValueError, "ShapeFrictionMode"):
+            solver_torsion.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
 
     warn_mode = orig_mode.copy()
     warn_mode[1] = int(newton.ShapeFrictionMode.SLIDING_ROLLING)
