@@ -4796,7 +4796,7 @@ def test_nesterov_momentum_mimic_star_is_per_world(test, device):
 def test_nesterov_momentum_tracks_runtime_equality_enabled(test, device):
     """Per-world symmetric momentum follows MuJoCo joint-equality enabled flags at runtime."""
     sliders = 17
-    masses = [(0.5, 0.5, 2.0)[i % 3] for i in range(sliders)]
+    masses = [1.0, 1.0, 1.0, *[(0.5, 0.5, 2.0)[i % 3] for i in range(sliders - 3)]]
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
     inertia = wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-3)
@@ -4805,28 +4805,33 @@ def test_nesterov_momentum_tracks_runtime_equality_enabled(test, device):
         link = builder.add_link(mass=mass, inertia=inertia, lock_inertia=True)
         joints.append(builder.add_joint_prismatic(parent=-1, child=link, axis=(1.0, 0.0, 0.0)))
     builder.add_articulation(joints)
-    for joint in joints[:1] + joints[2:]:
+    # First 2 rows form a 3-slider chain (0-1-2); remaining 14 rows turn joint 1 into a degree-16 star when enabled.
+    newton.solvers.mujoco.add_equality_joint(builder, joints[1], joints[0])
+    newton.solvers.mujoco.add_equality_joint(builder, joints[2], joints[1])
+    for joint in joints[3:]:
         newton.solvers.mujoco.add_equality_joint(builder, joint, joints[1])
     model = builder.finalize(device=device)
     n_eq = sliders - 1
     eq_enabled = np.zeros(n_eq, dtype=bool)
-    eq_enabled[:2] = True  # Only 2 active rows -> leader degree 2 (< 3)
+    eq_enabled[:2] = True  # Only the 2 chain rows active -> max degree 2 (< 3)
     model.mujoco.equality_constraint_enabled.assign(eq_enabled)
 
+    # Physics check first: with only the 2 chain rows active, 2 sweeps on (0, 0, 4) must stay forward-only (1, 1.5, 1.5).
+    chain_solver = SolverSteel(model, iterations=2, cfm=0.0, nesterov_momentum=True)
+    cs0, cs1 = model.state(), model.state()
+    cs0.joint_qd.assign(np.array([0.0, 0.0, 4.0, *([0.0] * (sliders - 3))], dtype=np.float32))
+    newton.eval_fk(model, cs0.joint_q, cs0.joint_qd, cs0)
+    chain_solver.step(cs0, cs1, model.control(), None, 1.0 / 60.0)
+    np.testing.assert_allclose(cs1.joint_qd.numpy()[:3], np.array([1.0, 1.5, 1.5], dtype=np.float32), atol=1.0e-5)
+    test.assertEqual(chain_solver._world_symmetric_momentum.numpy().tolist(), [0])
+
+    # Enable all 16 rows at runtime -> leader degree becomes 16 -> symmetric momentum engages and stays stable.
     solver = SolverSteel(model, iterations=150, nesterov_momentum=True)
     s0, s1 = model.state(), model.state()
-    s0.joint_qd.assign(np.full(sliders, 4.8333, dtype=np.float32))
-    newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
     control = model.control()
     loads = np.array([(5.0, -145.0, 140.0)[i % 3] for i in range(sliders)], dtype=np.float32)
     loads[1] -= loads.sum()
     control.joint_f.assign(loads)
-
-    # With only 2 rows enabled, leader degree is 2 -> symmetric momentum stays off for this world.
-    solver.step(s0, s1, control, None, 1.0 / 60.0)
-    test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [0])
-
-    # Enable all 16 rows at runtime -> leader degree becomes 16 -> symmetric momentum engages and stays stable.
     model.mujoco.equality_constraint_enabled.assign(np.ones(n_eq, dtype=bool))
     s0.joint_qd.assign(np.full(sliders, 4.8333, dtype=np.float32))
     newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
