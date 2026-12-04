@@ -4617,17 +4617,27 @@ def test_nesterov_momentum_keeps_a_mass_ratio_stack_standing(test, device):
 def test_nesterov_momentum_keeps_a_large_mimic_star_stable(test, device):
     """Keep a star of sliders mimicking one leader at its exact shared velocity across budgets and schedules."""
 
-    def build_star(sliders: int, with_free_body: bool = False):
+    def build_star(sliders: int, with_free_body: bool = False, coupled_pair: bool = False):
         masses = [(0.5, 0.5, 2.0)[i % 3] for i in range(sliders)]
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         inertia = wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-3)
         joints = []
+        if coupled_pair:
+            l0 = builder.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
+            j0 = builder.add_joint_revolute(parent=-1, child=l0, axis=(0.0, 0.0, 1.0))
+            l1 = builder.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
+            j1 = builder.add_joint_revolute(
+                parent=l0, child=l1, parent_xform=wp.transform((0.1, 0.0, 0.0), wp.quat_identity()), axis=(0.0, 0.0, 1.0)
+            )
+            joints.extend((j0, j1))
+        slider_joints = []
         for mass in masses:
             link = builder.add_link(mass=mass, inertia=inertia, lock_inertia=True)
-            joints.append(builder.add_joint_prismatic(parent=-1, child=link, axis=(1.0, 0.0, 0.0)))
+            slider_joints.append(builder.add_joint_prismatic(parent=-1, child=link, axis=(1.0, 0.0, 0.0)))
+        joints.extend(slider_joints)
         builder.add_articulation(joints)
-        for joint in joints[:1] + joints[2:]:
-            builder.set_joint_mimic(joint, joints[1])
+        for joint in slider_joints[:1] + slider_joints[2:]:
+            builder.set_joint_mimic(joint, slider_joints[1])
         if with_free_body:
             body = builder.add_body(xform=wp.transform((0.0, 2.0, 1.0), wp.quat_identity()))
             builder.add_shape_sphere(body, radius=0.05)
@@ -4673,42 +4683,43 @@ def test_nesterov_momentum_keeps_a_large_mimic_star_stable(test, device):
             test.assertLess(np.max(np.abs(np.diff(qd))), 5.0e-4)
             test.assertTrue(solver._symmetric_momentum)
 
-    paired_star = build_star(24, with_free_body=True)
+    # 24-DOF non-diagonal articulation (2 coupled revolutes + 22-slider star) + free body keeps paired factor coordinates.
+    paired_star = build_star(22, with_free_body=True, coupled_pair=True)
     paired_kwargs = {"iterations": 150, "contact_warmstart": False, "articulation_constraint_max": 96}
     paired_off = SolverSteel(paired_star, nesterov_momentum=False, **paired_kwargs)
     paired_solver = SolverSteel(paired_star, nesterov_momentum=True, **paired_kwargs)
     ps0, ps1 = paired_star.state(), paired_star.state()
-    ps0.joint_qd.assign(np.array([*([4.8333] * 24), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32))
+    ps0.joint_qd.assign(np.array([0.0, 0.0, *([4.8333] * 22), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32))
     newton.eval_fk(paired_star, ps0.joint_q, ps0.joint_qd, ps0)
     pctrl = paired_star.control()
-    ploads = np.array([(5.0, -145.0, 140.0)[i % 3] for i in range(24)], dtype=np.float32)
+    ploads = np.array([(5.0, -145.0, 140.0)[i % 3] for i in range(22)], dtype=np.float32)
     ploads[1] -= ploads.sum()
-    pctrl.joint_f.assign(np.concatenate((ploads, np.zeros(6, dtype=np.float32))))
+    pctrl.joint_f.assign(np.concatenate((np.zeros(2, dtype=np.float32), ploads, np.zeros(6, dtype=np.float32))))
     for _ in range(24):
         paired_solver.step(ps0, ps1, pctrl, None, 1.0 / 60.0)
         paired_solver.step(ps1, ps0, pctrl, None, 1.0 / 60.0)
-    pqd = ps0.joint_qd.numpy()[:24].astype(np.float64)
+    pqd = ps0.joint_qd.numpy()[2:24].astype(np.float64)
     test.assertLess(np.max(np.abs(pqd - 4.8333)), 5.0e-3)
     test.assertTrue(paired_solver._symmetric_momentum)
     test.assertTrue(paired_solver._paired_factor_coordinates)
     test.assertEqual(paired_solver._paired_factor_coordinates, paired_off._paired_factor_coordinates)
 
-    # Small articulation + free body keeps local row ownership with momentum on and stays stable.
-    local_star = build_star(8, with_free_body=True)
+    # Small articulation (10 DOFs) + free body keeps local row ownership with momentum on and stays stable.
+    local_star = build_star(8, with_free_body=True, coupled_pair=True)
     local_kwargs = {"iterations": 150, "contact_warmstart": False}
     local_off = SolverSteel(local_star, nesterov_momentum=False, **local_kwargs)
     local_solver = SolverSteel(local_star, nesterov_momentum=True, **local_kwargs)
     ls0, ls1 = local_star.state(), local_star.state()
-    ls0.joint_qd.assign(np.array([*([4.8333] * 8), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32))
+    ls0.joint_qd.assign(np.array([0.0, 0.0, *([4.8333] * 8), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32))
     newton.eval_fk(local_star, ls0.joint_q, ls0.joint_qd, ls0)
     lctrl = local_star.control()
     lloads = np.array([(5.0, -145.0, 140.0)[i % 3] for i in range(8)], dtype=np.float32)
     lloads[1] -= lloads.sum()
-    lctrl.joint_f.assign(np.concatenate((lloads, np.zeros(6, dtype=np.float32))))
+    lctrl.joint_f.assign(np.concatenate((np.zeros(2, dtype=np.float32), lloads, np.zeros(6, dtype=np.float32))))
     for _ in range(24):
         local_solver.step(ls0, ls1, lctrl, None, 1.0 / 60.0)
         local_solver.step(ls1, ls0, lctrl, None, 1.0 / 60.0)
-    lqd = ls0.joint_qd.numpy()[:8].astype(np.float64)
+    lqd = ls0.joint_qd.numpy()[2:10].astype(np.float64)
     test.assertLess(np.max(np.abs(lqd - 4.8333)), 5.0e-3)
     test.assertTrue(local_solver._symmetric_momentum)
     test.assertTrue(local_solver._local_internal_fast_path)
