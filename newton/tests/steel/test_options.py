@@ -1775,16 +1775,16 @@ def test_eager_shape_notify_single_status_readback(test: unittest.TestCase, devi
     builder.replicate(world, 8)
     model = builder.finalize(device=device)
 
+    orig_numpy = wp.array.numpy
     for solver_kwargs in ({}, {"free_rigid_torsional_friction": 0.01}):
         solver = SolverSteel(model, iterations=4, **solver_kwargs)
         sel = wp.array(np.ones(8, dtype=np.int32), dtype=wp.int32, device=device)
         flags = model.select_body_variants(sel)
 
-        sync_sizes = []
-        orig_numpy = wp.array.numpy
+        sync_sizes: list[int] = []
 
-        def _counting_numpy(arr, *args, **kwargs):
-            sync_sizes.append(int(arr.size))
+        def _counting_numpy(arr, *args, _sizes=sync_sizes, **kwargs):
+            _sizes.append(int(arr.size))
             return orig_numpy(arr, *args, **kwargs)
 
         with unittest.mock.patch.object(wp.array, "numpy", _counting_numpy):
