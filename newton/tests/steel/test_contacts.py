@@ -4674,7 +4674,9 @@ def test_nesterov_momentum_keeps_a_large_mimic_star_stable(test, device):
             test.assertTrue(solver._symmetric_momentum)
 
     paired_star = build_star(24, with_free_body=True)
-    paired_solver = SolverSteel(paired_star, iterations=150, nesterov_momentum=True)
+    paired_kwargs = {"iterations": 150, "contact_warmstart": False, "articulation_constraint_max": 96}
+    paired_off = SolverSteel(paired_star, nesterov_momentum=False, **paired_kwargs)
+    paired_solver = SolverSteel(paired_star, nesterov_momentum=True, **paired_kwargs)
     ps0, ps1 = paired_star.state(), paired_star.state()
     ps0.joint_qd.assign(np.array([*([4.8333] * 24), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32))
     newton.eval_fk(paired_star, ps0.joint_q, ps0.joint_qd, ps0)
@@ -4688,10 +4690,142 @@ def test_nesterov_momentum_keeps_a_large_mimic_star_stable(test, device):
     pqd = ps0.joint_qd.numpy()[:24].astype(np.float64)
     test.assertLess(np.max(np.abs(pqd - 4.8333)), 5.0e-3)
     test.assertTrue(paired_solver._symmetric_momentum)
-    test.assertFalse(paired_solver._paired_factor_coordinates)
+    test.assertTrue(paired_solver._paired_factor_coordinates)
+    test.assertEqual(paired_solver._paired_factor_coordinates, paired_off._paired_factor_coordinates)
+
+    # Small articulation + free body keeps local row ownership with momentum on and stays stable.
+    local_star = build_star(8, with_free_body=True)
+    local_kwargs = {"iterations": 150, "contact_warmstart": False}
+    local_off = SolverSteel(local_star, nesterov_momentum=False, **local_kwargs)
+    local_solver = SolverSteel(local_star, nesterov_momentum=True, **local_kwargs)
+    ls0, ls1 = local_star.state(), local_star.state()
+    ls0.joint_qd.assign(np.array([*([4.8333] * 8), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32))
+    newton.eval_fk(local_star, ls0.joint_q, ls0.joint_qd, ls0)
+    lctrl = local_star.control()
+    lloads = np.array([(5.0, -145.0, 140.0)[i % 3] for i in range(8)], dtype=np.float32)
+    lloads[1] -= lloads.sum()
+    lctrl.joint_f.assign(np.concatenate((lloads, np.zeros(6, dtype=np.float32))))
+    for _ in range(24):
+        local_solver.step(ls0, ls1, lctrl, None, 1.0 / 60.0)
+        local_solver.step(ls1, ls0, lctrl, None, 1.0 / 60.0)
+    lqd = ls0.joint_qd.numpy()[:8].astype(np.float64)
+    test.assertLess(np.max(np.abs(lqd - 4.8333)), 5.0e-3)
+    test.assertTrue(local_solver._symmetric_momentum)
+    test.assertTrue(local_solver._local_internal_fast_path)
+    test.assertEqual(local_solver._local_internal_fast_path, local_off._local_internal_fast_path)
 
     small_model = build_star(3)
     test.assertFalse(SolverSteel(small_model, nesterov_momentum=True)._symmetric_momentum)
+
+
+def test_nesterov_momentum_mimic_star_is_per_world(test, device):
+    """A mimic star in one world must not change an independent chain world's numerical result."""
+    inertia = wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-3)
+
+    def add_chain_world(parent_builder):
+        wb = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        newton.solvers.SolverMuJoCo.register_custom_attributes(wb)
+        joints = []
+        for _ in range(3):
+            link = wb.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
+            joints.append(wb.add_joint_prismatic(parent=-1, child=link, axis=(1.0, 0.0, 0.0)))
+        wb.add_articulation(joints)
+        newton.solvers.mujoco.add_equality_joint(wb, joints[1], joints[0])
+        newton.solvers.mujoco.add_equality_joint(wb, joints[2], joints[1])
+        parent_builder.add_world(wb)
+
+    def add_star_world(parent_builder, sliders: int):
+        wb = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        masses = [(0.5, 0.5, 2.0)[i % 3] for i in range(sliders)]
+        joints = []
+        for mass in masses:
+            link = wb.add_link(mass=mass, inertia=inertia, lock_inertia=True)
+            joints.append(wb.add_joint_prismatic(parent=-1, child=link, axis=(1.0, 0.0, 0.0)))
+        wb.add_articulation(joints)
+        for joint in joints[:1] + joints[2:]:
+            wb.set_joint_mimic(joint, joints[1])
+        parent_builder.add_world(wb)
+
+    solo_b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    newton.solvers.SolverMuJoCo.register_custom_attributes(solo_b)
+    add_chain_world(solo_b)
+    solo_model = solo_b.finalize(device=device)
+
+    mixed_b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    newton.solvers.SolverMuJoCo.register_custom_attributes(mixed_b)
+    add_chain_world(mixed_b)
+    add_star_world(mixed_b, 17)
+    mixed_model = mixed_b.finalize(device=device)
+
+    for kwargs in (
+        {"iterations": 2, "cfm": 0.0},
+        {"iterations": 2, "cfm": 0.0, "row_schedule": "phased"},
+        {"iterations": 2, "cfm": 0.0, "articulated_contact_response": "propagation"},
+    ):
+        with test.subTest(**kwargs):
+            solo_solver = SolverSteel(solo_model, nesterov_momentum=True, **kwargs)
+            mixed_solver = SolverSteel(mixed_model, nesterov_momentum=True, **kwargs)
+            s_a0, s_a1 = solo_model.state(), solo_model.state()
+            s_a0.joint_qd.assign(np.array([0.0, 0.0, 4.0], dtype=np.float32))
+            newton.eval_fk(solo_model, s_a0.joint_q, s_a0.joint_qd, s_a0)
+            solo_solver.step(s_a0, s_a1, solo_model.control(), None, 1.0 / 60.0)
+
+            s_m0, s_m1 = mixed_model.state(), mixed_model.state()
+            s_m0.joint_qd.assign(np.array([0.0, 0.0, 4.0, *([4.8333] * 17)], dtype=np.float32))
+            newton.eval_fk(mixed_model, s_m0.joint_q, s_m0.joint_qd, s_m0)
+            mixed_solver.step(s_m0, s_m1, mixed_model.control(), None, 1.0 / 60.0)
+
+            solo_qd = s_a1.joint_qd.numpy()
+            mixed_world0_qd = s_m1.joint_qd.numpy()[:3]
+            np.testing.assert_allclose(solo_qd, np.array([1.0, 1.5, 1.5], dtype=np.float32), atol=1.0e-5)
+            np.testing.assert_array_equal(mixed_world0_qd, solo_qd)
+            test.assertEqual(mixed_solver._world_symmetric_momentum.numpy().tolist(), [0, 1])
+
+
+def test_nesterov_momentum_tracks_runtime_equality_enabled(test, device):
+    """Per-world symmetric momentum follows MuJoCo joint-equality enabled flags at runtime."""
+    sliders = 17
+    masses = [(0.5, 0.5, 2.0)[i % 3] for i in range(sliders)]
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+    inertia = wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-3)
+    joints = []
+    for mass in masses:
+        link = builder.add_link(mass=mass, inertia=inertia, lock_inertia=True)
+        joints.append(builder.add_joint_prismatic(parent=-1, child=link, axis=(1.0, 0.0, 0.0)))
+    builder.add_articulation(joints)
+    for joint in joints[:1] + joints[2:]:
+        newton.solvers.mujoco.add_equality_joint(builder, joint, joints[1])
+    model = builder.finalize(device=device)
+    n_eq = sliders - 1
+    eq_enabled = np.zeros(n_eq, dtype=bool)
+    eq_enabled[:2] = True  # Only 2 active rows -> leader degree 2 (< 3)
+    model.mujoco.equality_constraint_enabled.assign(eq_enabled)
+
+    solver = SolverSteel(model, iterations=150, nesterov_momentum=True)
+    s0, s1 = model.state(), model.state()
+    s0.joint_qd.assign(np.full(sliders, 4.8333, dtype=np.float32))
+    newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+    control = model.control()
+    loads = np.array([(5.0, -145.0, 140.0)[i % 3] for i in range(sliders)], dtype=np.float32)
+    loads[1] -= loads.sum()
+    control.joint_f.assign(loads)
+
+    # With only 2 rows enabled, leader degree is 2 -> symmetric momentum stays off for this world.
+    solver.step(s0, s1, control, None, 1.0 / 60.0)
+    test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [0])
+
+    # Enable all 16 rows at runtime -> leader degree becomes 16 -> symmetric momentum engages and stays stable.
+    model.mujoco.equality_constraint_enabled.assign(np.ones(n_eq, dtype=bool))
+    s0.joint_qd.assign(np.full(sliders, 4.8333, dtype=np.float32))
+    newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
+    for _ in range(24):
+        solver.step(s0, s1, control, None, 1.0 / 60.0)
+        solver.step(s1, s0, control, None, 1.0 / 60.0)
+    test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [1])
+    qd = s0.joint_qd.numpy().astype(np.float64)
+    test.assertTrue(np.isfinite(qd).all())
+    test.assertLess(np.max(np.abs(qd - 4.8333)), 5.0e-3)
 
 
 class TestSteelNesterovMomentum(unittest.TestCase):
@@ -4706,6 +4840,8 @@ for _name in (
     "test_nesterov_momentum_skips_velocity_limit_rows",
     "test_nesterov_momentum_keeps_a_mass_ratio_stack_standing",
     "test_nesterov_momentum_keeps_a_large_mimic_star_stable",
+    "test_nesterov_momentum_mimic_star_is_per_world",
+    "test_nesterov_momentum_tracks_runtime_equality_enabled",
 ):
     add_function_test(TestSteelNesterovMomentum, _name, globals()[_name], devices=cuda_devices)
 
