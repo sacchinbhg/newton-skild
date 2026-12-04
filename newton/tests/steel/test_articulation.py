@@ -3704,6 +3704,158 @@ def test_free_and_distance_roots_use_com_twists(test, device, **solver_kwargs):
             np.testing.assert_allclose(a_s[0], 0.0, rtol=0.0, atol=1e-6)
 
 
+# Torque-free spin about a non-principal axis plus a drift, for the FREE joints that are not their articulation's root.
+OMEGA_non_root_free = (3.0, 2.0, 1.0)
+
+
+V_non_root_free = (0.5, -0.2, 0.1)
+
+
+INERTIA_non_root_free = np.diag((0.1, 0.2, 0.3))
+
+
+def _build_non_root_free(device, layout, kind="free"):
+    """One articulation whose last joint is a FREE (or ``kind``) joint other than its first; return the model and its body.
+
+    ``layout`` places that joint after a FIXED root (``"after_fixed_root"``), as a second free root after a
+    spinning one (``"second_free_root"``), or below a revolute link of a spinning free root (``"below_moving_link"``).
+    The other bodies move, the joint's body sits 1.5 m from the articulation origin with an off-origin COM, and its
+    world twist is ``(V_non_root_free, OMEGA_non_root_free)``.
+    """
+    builder = _new_builder(gravity=(0.0, 0.0, 0.0))
+    inertia = wp.mat33(*INERTIA_non_root_free.flatten())
+
+    def link(x, y):
+        return builder.add_link(
+            xform=wp.transform((x, y, 1.0), wp.quat_identity()), mass=1.3, com=wp.vec3(*COM_LOCAL), inertia=inertia
+        )
+
+    root = link(1.5, 0.0)
+    if layout == "after_fixed_root":
+        joints = [builder.add_joint_fixed(-1, root, parent_xform=wp.transform((1.5, 0.0, 1.0), wp.quat_identity()))]
+    else:
+        joints = [builder.add_joint_free(root)]
+    parent, anchor = -1, wp.transform_identity()
+    if layout == "below_moving_link":
+        parent = link(1.5, 0.5)
+        tilt = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.3)
+        joints.append(
+            builder.add_joint_revolute(
+                root, parent, axis=newton.Axis.Z, parent_xform=wp.transform((0.0, 0.5, 0.0), tilt)
+            )
+        )
+        anchor = wp.transform((-1.5, -0.5, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.4))
+    body = link(0.0, 0.0)
+    joints.append(getattr(builder, f"add_joint_{kind}")(parent=parent, child=body, parent_xform=anchor))
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device)
+    model.steel.rigid_body_angular_damping.zero_()
+    model.steel.rigid_body_linear_damping.zero_()
+
+    joint_qd = model.joint_qd.numpy()
+    if layout != "after_fixed_root":
+        joint_qd[0:6] = (0.3, 0.1, -0.2, -1.0, 2.5, 0.7)
+    if layout == "below_moving_link":
+        joint_qd[6] = 1.5
+    model.joint_qd.assign(joint_qd)
+    # Set the FREE body's world twist and let eval_ik express it in its joint's (possibly moving) parent frame.
+    state = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    body_qd = state.body_qd.numpy()
+    body_qd[body] = (*V_non_root_free, *OMEGA_non_root_free)
+    state.body_qd.assign(body_qd)
+    newton.eval_ik(model, state, model.joint_q, model.joint_qd)
+    return model, body
+
+
+def _rigid_body_invariants(model, state, body):
+    """COM position, COM velocity, angular momentum about the COM and kinetic energy of ``body``, in world."""
+    pose = wp.transform(*state.body_q.numpy()[body])
+    rotation = np.asarray(wp.quat_to_matrix(wp.transform_get_rotation(pose)), dtype=np.float64).reshape(3, 3)
+    com = np.asarray(wp.transform_point(pose, wp.vec3(*model.body_com.numpy()[body])), dtype=np.float64)
+    twist = state.body_qd.numpy()[body].astype(np.float64)
+    inertia = rotation @ model.body_inertia.numpy()[body].astype(np.float64) @ rotation.T
+    mass = float(model.body_mass.numpy()[body])
+    momentum = inertia @ twist[3:]
+    energy = 0.5 * mass * twist[:3] @ twist[:3] + 0.5 * twist[3:] @ momentum
+    return com, twist[:3], momentum, energy
+
+
+def test_non_root_free_joints_use_com_twists(test, device, **solver_kwargs):
+    """Reference every FREE and DISTANCE joint's twist at its child COM, not only the articulation root's.
+
+    The forward pass must reproduce eval_fk's body twists at the solve origin, and each such joint's motion
+    subspace, moved to its child COM, must be the parent anchor's axes.
+    """
+    for kind, layout in itertools.product(
+        ("free", "distance"), ("after_fixed_root", "second_free_root", "below_moving_link")
+    ):
+        with test.subTest(kind=kind, layout=layout):
+            model, body = _build_non_root_free(device, layout, kind)
+            state = _fk_state(model, model.joint_q.numpy(), model.joint_qd.numpy())
+            origin, v_s, _, motion = _stage1_motion(SolverSteel(model, **solver_kwargs), model, state)
+            np.testing.assert_allclose(v_s, _spatial_velocity_at(model, state, origin), rtol=0.0, atol=1e-5)
+
+            joint = int(np.flatnonzero(model.joint_child.numpy() == body)[0])
+            parent = int(model.joint_parent.numpy()[joint])
+            anchor = wp.transform(*model.joint_X_p.numpy()[joint])
+            if parent >= 0:
+                anchor = wp.transform(*state.body_q.numpy()[parent]) * anchor
+            rotation = np.asarray(wp.quat_to_matrix(wp.transform_get_rotation(anchor))).reshape(3, 3)
+            com = _rigid_body_invariants(model, state, body)[0]
+            start = int(model.joint_qd_start.numpy()[joint])
+            columns = motion[start : start + 6].astype(np.float64)
+            at_com = columns.copy()
+            at_com[:, :3] += np.cross(columns[:, 3:], com - origin)
+            expected = np.zeros((6, 6))
+            expected[:3, :3] = rotation.T
+            expected[3:, 3:] = rotation.T
+            np.testing.assert_allclose(at_com, expected, rtol=0.0, atol=1e-5)
+
+
+def _non_root_free_drift(device, layout, dt, duration, **solver_kwargs):
+    """Step a torque-free non-root FREE body; return its relative drift from the exact rigid-body motion.
+
+    Without gravity or contacts the body's COM moves in a straight line at its initial velocity and its angular
+    momentum and kinetic energy stay constant, whatever its articulation's other bodies do. The drifts are the
+    COM velocity, COM position, angular momentum and energy errors, each relative to its own initial scale.
+    """
+    model, body = _build_non_root_free(device, layout)
+    solver = SolverSteel(model, **solver_kwargs)
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    control = model.control()
+    com_0, velocity_0, momentum_0, energy_0 = _rigid_body_invariants(model, state_0, body)
+    steps = round(duration / dt)
+    for _ in range(steps):
+        solver.step(state_0, state_1, control, None, dt)
+        state_0, state_1 = state_1, state_0
+    com, velocity, momentum, energy = _rigid_body_invariants(model, state_0, body)
+    speed = np.linalg.norm(velocity_0)
+    return np.array(
+        (
+            np.linalg.norm(velocity - velocity_0) / speed,
+            np.linalg.norm(com - com_0 - velocity_0 * steps * dt) / (speed * steps * dt),
+            np.linalg.norm(momentum - momentum_0) / np.linalg.norm(momentum_0),
+            abs(energy / energy_0 - 1.0),
+        )
+    )
+
+
+def test_non_root_free_joint_conserves_momentum(test, device, **solver_kwargs):
+    """Converge a torque-free body on a non-root FREE joint to its exact rigid-body motion as the step shrinks.
+
+    The integrator is first order, so quartering the step must cut every drift about fourfold (or leave it at
+    float32 roundoff). A twist read at the articulation origin instead adds a step-independent acceleration,
+    ``-(alpha x r + omega x (omega x r))`` for the lever ``r`` from that origin to the body's COM.
+    """
+    for layout in ("after_fixed_root", "second_free_root", "below_moving_link"):
+        with test.subTest(layout=layout):
+            coarse = _non_root_free_drift(device, layout, 1.0 / 240.0, 0.5, **solver_kwargs)
+            fine = _non_root_free_drift(device, layout, 1.0 / 960.0, 0.5, **solver_kwargs)
+            np.testing.assert_array_less(fine, np.maximum(0.35 * coarse, 1.0e-4), err_msg=f"coarse drift {coarse}")
+
+
 class TestSteelJointMotion(unittest.TestCase):
     pass
 
@@ -3713,8 +3865,25 @@ for _name, _func in (
     ("test_translated_d6_motion_matches_fk", test_translated_d6_motion_matches_fk),
     ("test_translated_d6_spin_holds_position", test_translated_d6_spin_holds_position),
     ("test_free_and_distance_roots_use_com_twists", test_free_and_distance_roots_use_com_twists),
+    ("test_non_root_free_joints_use_com_twists", test_non_root_free_joints_use_com_twists),
+    ("test_non_root_free_joint_conserves_momentum", test_non_root_free_joint_conserves_momentum),
 ):
     add_function_test(TestSteelJointMotion, _name, _func, devices=get_test_devices(), solve_mode="serial")
+for _mode in ("propagation", "colored"):
+    add_function_test(
+        TestSteelJointMotion,
+        f"test_non_root_free_joint_conserves_momentum_{_mode}",
+        test_non_root_free_joint_conserves_momentum,
+        devices=get_cuda_test_devices(),
+        **steel_mode_options(_mode),
+    )
+add_function_test(
+    TestSteelJointMotion,
+    "test_non_root_free_joint_conserves_momentum_parallel_tree",
+    test_non_root_free_joint_conserves_momentum,
+    devices=get_cuda_test_devices(),
+    parallel_tree=True,
+)
 add_function_test(
     TestSteelJointMotion,
     "test_translated_d6_spin_holds_position_propagation",
@@ -4899,13 +5068,13 @@ def test_sparse_direct_closure_solve_sizes_shared_memory_from_the_device(test, d
             run(steps=1)
 
 
-def _build_scissor_linkage(device, units, angle=0.0):
+def _build_scissor_linkage(device, units, angle=0.0, worlds=1):
     """A planar scissor linkage (lazy tongs) of ``units`` crossed bar pairs on a free root, without gravity.
 
     Bars are 0.1 m long (0.1 kg, thin-rod inertia) at ``angle`` [rad] to the x axis; ``angle = 0`` is the flat, fully
     extended pose. Bar A of unit 0 is the free root; the tree runs along the bars' ends (A_i carries B_(i+1), B_i carries
     A_(i+1)) and the centre pivots of units 1 to ``units - 1`` are the revolute closures: ``6 + 2 * units - 1`` tree
-    DOFs and ``units - 1`` closures (29 DOFs and 11 closures for 12 units).
+    DOFs and ``units - 1`` closures (29 DOFs and 11 closures for 12 units). ``worlds`` copies sit 3 m apart.
     """
     b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     inertia = wp.mat33(np.diag([1.0e-6, 8.4e-5, 8.4e-5]))
@@ -4936,6 +5105,10 @@ def _build_scissor_linkage(device, units, angle=0.0):
     b.add_articulation(joints)
     for i in range(1, units):
         hinge(bars[i][0], bars[i][1], 0.0, 0.0, qa, qb)
+    if worlds > 1:
+        scene = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        scene.replicate(b, worlds, spacing=(3.0, 3.0, 0.0))
+        b = scene
     return b.finalize(device=device)
 
 
@@ -4994,7 +5167,7 @@ def _scissor_run(device, units, steps, eps=1.0e-3, speed=0.0, angle=0.0, overrid
     return solver, model, state_0, np.asarray(gaps)
 
 
-def _scissor_float64_step(solver, cap, shift=0.0):
+def _scissor_float64_step(solver, cap, shift=0.0, world=0):
     """Velocity change of one sparse direct solve (one solve plus one refinement) from a float64 dense solve.
 
     ``K = H + J^T W J`` is rebuilt from the solve's own rows and mass matrix; ``shift`` adds ``shift * K_jj`` to the
@@ -5004,14 +5177,14 @@ def _scissor_float64_step(solver, cap, shift=0.0):
     plan, D, KL, MAXR, KJ = buf.plan, buf.D, buf.KL, buf.MAXR, buf.KJ
     sup_dof, sup_count = buf.sup_dof.numpy().reshape(KL, KJ), buf.sup_count.numpy()
     rows_local = buf.rows_local.numpy()
-    Ha = cap["Ha"][0].astype(np.float64)
+    Ha = cap["Ha"][world].astype(np.float64)
     H = np.zeros((D, D))
     for d in range(D):
         for k in range(int(plan.na[d])):
             a = int(plan.ancestors[d, k])
             H[d, a] = H[a, d] = Ha[d, k]
-    Jt = cap["Jw"][0].astype(np.float64).reshape(KL, MAXR, KJ)
-    q = cap["qrow"][0].astype(np.float64).reshape(KL, MAXR)
+    Jt = cap["Jw"][world].astype(np.float64).reshape(KL, MAXR, KJ)
+    q = cap["qrow"][world].astype(np.float64).reshape(KL, MAXR)
     K, g0 = H.copy(), np.zeros(D)
     for k in range(KL):
         for r in range(rows_local[k]):
@@ -5429,6 +5602,113 @@ def test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction(
             SolverSteel(model, iterations=2, articulation_constraint_max=256, **options)
 
 
+def test_dense_direct_closure_solve_matches_the_block_solve(test, device):
+    """The dense per-thread closure solve writes what the sparse block solve writes, to float32 rounding.
+
+    The landing four-bar (9 DOFs) takes the dense kernel by default. At every solve of its 240-step landing, both
+    kernels run from the same inputs: the scaled rows, weights and ``diag(K)`` agree to float32 rounding, the contact
+    responses and diagonals to 2e-4, the velocity change to 2e-3 and the closure impulses (a difference of two terms
+    of order ``1 / eps``) to 1e-2, all relative to their largest entry. The two trajectories agree to 0.1 mm.
+    """
+    from newton._src.solvers.steel import closure_direct_sparse  # noqa: PLC0415
+
+    buffers = ("Jw", "qrow", "swrow", "kdiag", "cY", "status")
+    arrays = ("_v_out", "_impulses", "_diag")
+    tolerances = {"Jw": 1e-5, "qrow": 5e-5, "swrow": 1e-5, "kdiag": 1e-5, "cY": 2e-4, "_diag": 2e-4}
+    tolerances.update({"_v_out": 2e-3, "_impulses": 1e-2})
+    worst = dict.fromkeys(tolerances, 0.0)
+    original = closure_direct_sparse.launch_solve
+
+    def both(s, rhs, n, dt):
+        buf = s._closure_direct_sparse
+        test.assertTrue(buf.dense)
+        before = {k: getattr(buf, k).numpy().copy() for k in buffers}
+        before.update({k: getattr(s, k).numpy().copy() for k in arrays})
+        out = {}
+        for dense in (False, True):
+            for k in buffers:
+                getattr(buf, k).assign(before[k])
+            for k in arrays:
+                getattr(s, k).assign(before[k])
+            buf.dense = dense
+            original(s, rhs, n, dt)
+            out[dense] = {k: getattr(buf, k).numpy().astype(np.float64) for k in buffers}
+            out[dense].update({k: getattr(s, k).numpy().astype(np.float64) for k in arrays})
+        np.testing.assert_array_equal(out[True]["status"], out[False]["status"])
+        for k in tolerances:
+            a, b = out[False][k], out[True][k]
+            if k == "_v_out":
+                a, b = a - before[k], b - before[k]
+            worst[k] = max(worst[k], float(np.abs(a - b).max() / max(np.abs(a).max(), 1.0e-12)))
+
+    overrides = {**_SPARSE_ELIM, "closure_direct_eps": 1.0e-3, "closure_direct_contact_sweeps": 4}
+    with mock.patch.object(closure_direct_sparse, "launch_solve", both):
+        solver, dense, _ = _four_bar_drop(device, overrides, iterations=2)
+    for k, tol in tolerances.items():
+        test.assertLess(worst[k], tol, msg=k)
+    np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+    solver, block, _ = _four_bar_drop(device, {**overrides, "closure_direct_dense_max_dofs": 0}, iterations=2)
+    test.assertFalse(solver._closure_direct_sparse.dense)
+    test.assertLess(np.linalg.norm(dense - block, axis=2).max(), 1.0e-4)
+
+
+def test_dense_direct_closure_solve_is_as_accurate_as_the_block_solve(test, device):
+    """On an ill-conditioned closure system the dense solve is about as close to float64 as the block solve.
+
+    Sixty-four 9-unit scissor linkages (23 DOFs, the dense kernel by default) folded to 35 deg, every joint at up to
+    0.5 rad/s, follow the block solve for 30 steps. At every solve both kernels run from the same inputs and each
+    world's velocity change is compared with a float64 solve of that kernel's own rows. ``K``'s scaled condition
+    number is about 1e6, so both are off by about 1% on average. The dense kernel once added each closure row into
+    ``K`` separately and was 1.4x to 1.5x further off; summing each closure's rows first, as the block solve does,
+    brings it to 1.1x.
+    """
+    from newton._src.solvers.steel import closure_direct_sparse  # noqa: PLC0415
+
+    model = _build_scissor_linkage(device, 9, angle=float(np.radians(35.0)), worlds=64)
+    with kernel_overrides({"closure_direct_factor": "sparse", "closure_direct_eps": 1.0e-3}):
+        solver = SolverSteel(model, iterations=2, update_mass_matrix_interval=1, articulation_constraint_max=72)
+    buf = solver._closure_direct_sparse
+    test.assertTrue(buf.dense)
+    test.assertEqual(buf.D, 23)
+    buffers = ("Jw", "qrow", "swrow", "kdiag", "status")
+    arrays = ("_v_out", "_impulses")
+    errors = {True: [], False: []}
+    original = closure_direct_sparse.launch_solve
+
+    def both(s, rhs, n, dt):
+        before = {k: getattr(buf, k).numpy().copy() for k in buffers}
+        before.update({k: getattr(s, k).numpy().copy() for k in arrays})
+        cap = {"Ha": buf.Ha.numpy()}
+        dofs = s._world_dof_indices.numpy()
+        for dense in (True, False):  # the block solve last: the trajectory follows it
+            for k in buffers:
+                getattr(buf, k).assign(before[k])
+            for k in arrays:
+                getattr(s, k).assign(before[k])
+            buf.dense = dense
+            original(s, rhs, n, dt)
+            cap.update(Jw=buf.Jw.numpy(), qrow=buf.qrow.numpy())
+            dv = s._v_out.numpy().astype(np.float64) - before["_v_out"].astype(np.float64)
+            for w in range(buf.W):
+                ref = _scissor_float64_step(solver, cap, world=w)
+                errors[dense].append(np.abs(dv[dofs[w]] - ref).max() / np.abs(ref).max())
+        buf.dense = True
+
+    state_0, state_1 = model.state(), model.state()
+    qd = np.random.default_rng(0).uniform(-0.5, 0.5, model.joint_dof_count).astype(np.float32)
+    state_0.joint_qd.assign(qd)
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    control = model.control()
+    with mock.patch.object(closure_direct_sparse, "launch_solve", both):
+        for _ in range(30):
+            solver.step(state_0, state_1, control, None, 1.0 / 400.0)
+            state_0, state_1 = state_1, state_0
+    dense, block = np.asarray(errors[True]), np.asarray(errors[False])
+    test.assertEqual(len(dense), 30 * 64)
+    test.assertTrue(np.all(np.isfinite(dense)) and np.all(np.isfinite(block)))
+    test.assertLess(dense.mean() / block.mean(), 1.25)
+
+
 class TestSteelRevoluteLoop(unittest.TestCase):
     pass
 
@@ -5458,6 +5738,32 @@ class TestSteelSparseDirectClosureSolve(unittest.TestCase):
     pass
 
 
+def _on_the_block_solve(func):
+    """``func`` with the sparse block solve for every articulation size (no dense per-thread solve by default)."""
+
+    @functools.wraps(func)
+    def run(*args, **kwargs):
+        from newton._src.solvers.steel import closure_direct_dense  # noqa: PLC0415
+
+        with mock.patch.object(closure_direct_dense, "DENSE_MAX_DOFS", 0):
+            return func(*args, **kwargs)
+
+    return run
+
+
+def _on_the_dense_solve(func):
+    """``func`` with the dense per-thread solve for articulations of up to 32 DOFs."""
+
+    @functools.wraps(func)
+    def run(*args, **kwargs):
+        from newton._src.solvers.steel import closure_direct_dense  # noqa: PLC0415
+
+        with mock.patch.object(closure_direct_dense, "DENSE_MAX_DOFS", 32):
+            return func(*args, **kwargs)
+
+    return run
+
+
 for _name in (
     "test_sparse_direct_closure_solve_matches_float64",
     "test_sparse_direct_closure_solve_matches_the_serial_sweep",
@@ -5472,8 +5778,40 @@ for _name in (
     "test_sparse_direct_contact_responses_match_float64",
     "test_sparse_direct_contact_elim_is_translation_invariant",
     "test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction",
+    "test_dense_direct_closure_solve_matches_the_block_solve",
+    "test_dense_direct_closure_solve_is_as_accurate_as_the_block_solve",
 ):
     add_function_test(TestSteelSparseDirectClosureSolve, _name, globals()[_name], devices=get_cuda_test_devices())
+
+
+# The small mechanisms above take the dense per-thread solve by default; run the block solve's tests on it as well.
+for _name in (
+    "test_sparse_direct_closure_solve_matches_float64",
+    "test_sparse_direct_closure_solve_matches_the_serial_sweep",
+    "test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve",
+    "test_sparse_direct_closure_solve_keeps_moving_scissors_finite",
+    "test_sparse_direct_contact_elim_matches_the_serial_sweep",
+    "test_sparse_direct_contact_responses_match_float64",
+    "test_sparse_direct_contact_elim_is_translation_invariant",
+):
+    add_function_test(
+        TestSteelSparseDirectClosureSolve,
+        _name + "_on_the_block_solve",
+        _on_the_block_solve(globals()[_name]),
+        devices=get_cuda_test_devices(),
+    )
+# The 12-unit scissors (29 DOFs) take the block solve by default; run them on the dense solve too, up to its 32-DOF
+# override.
+for _name in (
+    "test_sparse_direct_closure_solve_refactors_a_flat_scissor",
+    "test_sparse_direct_closure_solve_keeps_folded_scissors_unshifted",
+):
+    add_function_test(
+        TestSteelSparseDirectClosureSolve,
+        _name + "_on_the_dense_solve",
+        _on_the_dense_solve(globals()[_name]),
+        devices=get_cuda_test_devices(),
+    )
 for _name, _func in (
     ("test_sparse_direct_closure_rows_are_translation_invariant", test_closure_rows_are_translation_invariant),
     (
