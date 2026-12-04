@@ -1639,7 +1639,7 @@ def _view_as_2d(arr: wp.array, view_kind: str, row_width: int) -> wp.array:
 
 def _make_property_snapshot(name: str, value: wp.array, arts: wp.array):
     n = int(value.shape[0])
-    scalar = wp.types.type_scalar_type(value.dtype)
+    scalar = getattr(value.dtype, "_type_", value.dtype)
     row_bytes = (int(value.size) // n) * wp.types.type_size_in_bytes(value.dtype)
     if scalar is wp.float32:
         view_kind, row_width = "f32", row_bytes // 4
