@@ -8307,7 +8307,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._diagonal_inverse_mass,
                 self._cfm,
                 self._compliance.dense_gamma if self._compliance is not None else self._compliance_off_gamma,
-                self._world_symmetric_momentum,
                 int(iterations),
                 self._relaxation,
                 int(friction_start_iteration),
