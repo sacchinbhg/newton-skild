@@ -121,7 +121,6 @@ from .kernels import (
     allocate_connect_slots,
     allocate_joint_velocity_limit_slots,
     allocate_mimic_slots,
-    detect_active_mimic_stars,
     allocate_physx_drive_slots,
     allocate_rigid_velocity_limit_slots,
     allocate_world_contact_slots,
@@ -176,6 +175,7 @@ from .kernels import (
     copy_unarticulated_body_state,
     count_propagation_joint_split,
     crba_fill_par_dof,
+    detect_active_mimic_stars,
     diag_from_JY_par_art,
     diag_from_JY_world,
     eval_augmented_drives,
@@ -17444,7 +17444,9 @@ def _get_pgs_solve_local_owned_kernel(
     }}"""
         else:
             local_sym_prologue = "\n    const bool sym_world = world_symmetric_momentum.data[world] != 0;\n    const int internal_end = row_count;"
-        local_sym_iter_init = "\n        const bool reverse_internal = sym_world && ((iteration_offset + iteration) & 1) != 0;"
+        local_sym_iter_init = (
+            "\n        const bool reverse_internal = sym_world && ((iteration_offset + iteration) & 1) != 0;"
+        )
         mom_step = f"        if (!sym_world || ((iteration & 1) == 0 && (iteration == 0 || iteration + 1 < iterations))) {{\n{mom_step}\n        }}"
         local_row_loop = (
             "for (int step_row = 0; step_row < row_count; ++step_row) {\n"
@@ -18578,7 +18580,7 @@ def _get_pgs_solve_mf_gs_kernel(
                 }} else {{
                     reapply = beta != 0.0f && __any_sync(MASK, reapply_impulses);
                     affine_pending = dense_affine && (affine_pending || beta != 0.0f);
-                    const bool refresh = reapply || (iter >> 1) % {_MOMENTUM_REBUILD_INTERVAL} == 0 || iter == iterations - 1;
+                    const bool refresh = reapply || mom_iter % {_MOMENTUM_REBUILD_INTERVAL} == 0 || iter == iterations - 1;
                     rebuild = dense_affine && (rebuild_each_sweep || (affine_pending && refresh));
                 }}
                 if (rebuild) {{{dense_rebuild}

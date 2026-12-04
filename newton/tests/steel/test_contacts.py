@@ -4627,7 +4627,10 @@ def test_nesterov_momentum_keeps_a_large_mimic_star_stable(test, device):
             j0 = builder.add_joint_revolute(parent=-1, child=l0, axis=(0.0, 0.0, 1.0))
             l1 = builder.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
             j1 = builder.add_joint_revolute(
-                parent=l0, child=l1, parent_xform=wp.transform((0.1, 0.0, 0.0), wp.quat_identity()), axis=(0.0, 0.0, 1.0)
+                parent=l0,
+                child=l1,
+                parent_xform=wp.transform((0.1, 0.0, 0.0), wp.quat_identity()),
+                axis=(0.0, 0.0, 1.0),
             )
             joints.extend((j0, j1))
         slider_joints = []
@@ -4844,6 +4847,73 @@ def test_nesterov_momentum_tracks_runtime_equality_enabled(test, device):
     test.assertLess(np.max(np.abs(qd - 4.8333)), 5.0e-3)
 
 
+def test_nesterov_momentum_deferred_rebuild_cadence_is_per_world(test, device):
+    """Unflagged worlds keep their 32-sweep deferred-rebuild cadence when another world has a mimic star."""
+    inertia = wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-2)
+    n_chain = 40
+
+    def add_revolute_chain_world(parent_builder):
+        wb = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        newton.solvers.SolverMuJoCo.register_custom_attributes(wb)
+        joints = []
+        parent = -1
+        for _ in range(n_chain):
+            link = wb.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
+            j = wb.add_joint_revolute(
+                parent=parent,
+                child=link,
+                axis=(0.0, 0.0, 1.0),
+                parent_xform=wp.transform(wp.vec3(0.1, 0.0, 0.0), wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(-0.1, 0.0, 0.0), wp.quat_identity()),
+            )
+            joints.append(j)
+            parent = link
+        wb.add_articulation(joints)
+        for i in range(n_chain - 1):
+            newton.solvers.mujoco.add_equality_joint(wb, joints[i + 1], joints[i])
+        parent_builder.add_world(wb)
+
+    def add_four_slider_star_world(parent_builder):
+        wb = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        joints = []
+        for _ in range(4):
+            link = wb.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
+            joints.append(wb.add_joint_prismatic(parent=-1, child=link, axis=(1.0, 0.0, 0.0)))
+        wb.add_articulation(joints)
+        for j in joints[1:]:
+            wb.set_joint_mimic(j, joints[0])
+        parent_builder.add_world(wb)
+
+    solo_b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    newton.solvers.SolverMuJoCo.register_custom_attributes(solo_b)
+    add_revolute_chain_world(solo_b)
+    solo_model = solo_b.finalize(device=device)
+
+    mixed_b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    newton.solvers.SolverMuJoCo.register_custom_attributes(mixed_b)
+    add_revolute_chain_world(mixed_b)
+    add_four_slider_star_world(mixed_b)
+    mixed_model = mixed_b.finalize(device=device)
+
+    qd0 = np.linspace(-2.0, 2.0, n_chain, dtype=np.float32)
+    for sweeps in (48, 64, 96, 150):
+        with test.subTest(sweeps=sweeps):
+            solo_solver = SolverSteel(solo_model, iterations=sweeps, nesterov_momentum=True)
+            mixed_solver = SolverSteel(mixed_model, iterations=sweeps, nesterov_momentum=True)
+            s_a0, s_a1 = solo_model.state(), solo_model.state()
+            s_a0.joint_qd.assign(qd0)
+            newton.eval_fk(solo_model, s_a0.joint_q, s_a0.joint_qd, s_a0)
+            solo_solver.step(s_a0, s_a1, solo_model.control(), None, 1.0 / 60.0)
+
+            s_m0, s_m1 = mixed_model.state(), mixed_model.state()
+            s_m0.joint_qd.assign(np.concatenate([qd0, np.array([1.0, -1.0, 0.5, -0.5], dtype=np.float32)]))
+            newton.eval_fk(mixed_model, s_m0.joint_q, s_m0.joint_qd, s_m0)
+            mixed_solver.step(s_m0, s_m1, mixed_model.control(), None, 1.0 / 60.0)
+
+            test.assertEqual(mixed_solver._world_symmetric_momentum.numpy().tolist(), [0, 1])
+            np.testing.assert_array_equal(s_m1.joint_qd.numpy()[:n_chain], s_a1.joint_qd.numpy())
+
+
 class TestSteelNesterovMomentum(unittest.TestCase):
     pass
 
@@ -4858,6 +4928,7 @@ for _name in (
     "test_nesterov_momentum_keeps_a_large_mimic_star_stable",
     "test_nesterov_momentum_mimic_star_is_per_world",
     "test_nesterov_momentum_tracks_runtime_equality_enabled",
+    "test_nesterov_momentum_deferred_rebuild_cadence_is_per_world",
 ):
     add_function_test(TestSteelNesterovMomentum, _name, globals()[_name], devices=cuda_devices)
 
