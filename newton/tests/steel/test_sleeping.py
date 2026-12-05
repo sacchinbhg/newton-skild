@@ -3328,9 +3328,7 @@ def test_sleeping_notify_float16_attributes(test, device):
     eager_masks = _run_sequence(use_graph=False)
     if wp.get_device(device).is_cuda:
         graphed_masks = _run_sequence(use_graph=True)
-        for (e_tag, e_ch, e_art, e_body), (g_tag, g_ch, g_art, g_body) in zip(
-            eager_masks, graphed_masks, strict=True
-        ):
+        for (e_tag, e_ch, e_art, e_body), (g_tag, g_ch, g_art, g_body) in zip(eager_masks, graphed_masks, strict=True):
             test.assertEqual(e_tag, g_tag)
             np.testing.assert_array_equal(g_ch, e_ch, err_msg=f"{e_tag} changed")
             np.testing.assert_array_equal(g_art, e_art, err_msg=f"{e_tag} art_awake")
