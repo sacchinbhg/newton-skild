@@ -38,11 +38,13 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
     PGS_CONSTRAINT_TYPE_MIMIC,
     ROW_SLOTS_COUNT,
+    SweepField,
     _contact_points_world,
     contact_restitution_fires,
     contact_row_points,
     joint_limit_effective_gap,
     reserve_world_rows,
+    warp_momentum,
 )
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
@@ -602,7 +604,19 @@ def ds_compact_contact_restitution(
 
 @cache
 def get_compact_pgs_kernel(
-    D: int, C: int, KS: int, KZ: int, NA: int, M_D: int, SIDES: int, KL: int, MAXR: int, KJ: int, CF: int, G: int = 1
+    D: int,
+    C: int,
+    KS: int,
+    KZ: int,
+    NA: int,
+    M_D: int,
+    SIDES: int,
+    KL: int,
+    MAXR: int,
+    KJ: int,
+    CF: int,
+    G: int = 1,
+    NES: bool = False,
 ) -> wp.Kernel:
     """Projected Gauss-Seidel over a world's compact contact rows, ``G`` worlds per warp.
 
@@ -652,6 +666,18 @@ def get_compact_pgs_kernel(
         for k in range(SIDES)
     )
     mask = "0xFFFFFFFFu" if G == 1 else f"(0x{(1 << L) - 1:X}u << (sub * {L}))"
+    # nesterov_momentum: Steel's Nesterov momentum with gradient restart on the impulses and their affine velocity
+    # image v = v0 + sum_r Y_r lambda_r, both kept in this world's shared memory.
+    mom_decl, mom_step = warp_momentum(
+        NES,
+        [
+            SweepField("s_lam[i]", "nc", C, True, patch_rows=("(s_meta[i] & 0xFF)", "((s_meta[{row}] >> 8) - 1)")),
+            SweepField("s_v[i]", str(D), D),
+        ],
+        lanes=L,
+        iteration="iter",
+        restart="iter == friction_start_iteration",
+    )
     snippet = f"""
 #if defined(__CUDA_ARCH__)
 {FRICTION_PAIR_CUDA}
@@ -702,8 +728,10 @@ def get_compact_pgs_kernel(
         return warp_sum(acc);
     }};
 {decl}
+{mom_decl}
     for (int iter = 0; iter < iterations; iter++) {{
         int iteration_changed = 0;
+{mom_step}
         {{
 {prefetch_first}
         }}
@@ -899,7 +927,7 @@ def get_compact_pgs_kernel(
             impulses,
         )
 
-    name = f"closure_ds_compact_pgs_{D}_{C}_{KS}_{KZ}_{NA}_{M_D}_{SIDES}_{KL}_{MAXR}_{KJ}_g{G}"
+    name = f"closure_ds_compact_pgs_{D}_{C}_{KS}_{KZ}_{NA}_{M_D}_{SIDES}_{KL}_{MAXR}_{KJ}_g{G}{'_nes' if NES else ''}"
     compact_pgs.__name__ = name
     compact_pgs.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(compact_pgs)
@@ -1077,6 +1105,7 @@ def launch_sweeps(solver, rhs: wp.array, iterations: int, friction_start_iterati
         buf.KJ,
         CLOSURE_FLOATS,
         buf.compact_g,
+        solver._nesterov_momentum,
     )
     wp.launch_tiled(
         kernel,

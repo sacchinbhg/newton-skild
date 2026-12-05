@@ -5478,7 +5478,7 @@ def _build_landing_four_bar(device, worlds=2, heights=None):
     return model
 
 
-def _four_bar_drop(device, overrides, iterations, steps=240, rest=40, worlds=2, heights=None):
+def _four_bar_drop(device, overrides, iterations, steps=240, rest=40, worlds=2, heights=None, nesterov_momentum=None):
     """Drop the floating four-bar; return the solver, the body origins [m] per step and the resting impulses.
 
     Per world: ``"contact"`` the last step's normal rows; ``"closure"`` the loop-closure rows and ``"parent_f"`` the
@@ -5493,6 +5493,7 @@ def _four_bar_drop(device, overrides, iterations, steps=240, rest=40, worlds=2, 
             update_mass_matrix_interval=1,
             articulation_constraint_max=256,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            nesterov_momentum=nesterov_momentum,
         )
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
@@ -5551,6 +5552,37 @@ def test_sparse_direct_contact_elim_matches_the_serial_sweep(test, device):
         test.assertLess(np.linalg.norm(a - b), 1.0e-2 * np.linalg.norm(b), msg=f"world {w}: {a} vs {b}")
     f_elim, f_serial = elim_last["parent_f"], serial_last["parent_f"]
     test.assertLess(np.linalg.norm(f_elim - f_serial), 5.0e-2 * np.linalg.norm(f_serial))
+
+
+def test_sparse_direct_contact_elim_with_nesterov_matches_the_serial_sweep(test, device):
+    """elim with ``nesterov_momentum=True``: the accelerated compact sweep lands the four-bar closer to the serial sweep.
+
+    The landing of :func:`test_sparse_direct_contact_elim_matches_the_serial_sweep` with 8 contact sweeps instead of
+    64. Against 256 serial iterations the body origins stay within 0.3 mm through the landing and 0.05 mm at rest (on
+    an RTX PRO 6000: 0.22 and 0.032 mm), at most half the plain sweep's deviations at the same count (0.53 and
+    0.096 mm). Two worlds per warp keep their own momentum history and land where one world per warp does, and every
+    foot carries load.
+    """
+    _, serial, _ = _four_bar_drop(device, {}, iterations=256)
+
+    def landing(g, nesterov):
+        overrides = {**_SPARSE_ELIM, "closure_direct_contact_sweeps": 8, "closure_compact_worlds_per_warp": g}
+        solver, bodies, last = _four_bar_drop(device, overrides, iterations=2, nesterov_momentum=nesterov)
+        test.assertEqual(solver._nesterov_momentum, nesterov)
+        np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+        return bodies, last, np.linalg.norm(bodies - serial, axis=2).max(axis=1)
+
+    _, _, plain = landing(1, False)
+    bodies, last, accelerated = landing(1, True)
+    test.assertLess(accelerated.max(), 3.0e-4)
+    test.assertLess(accelerated[-1], 5.0e-5)
+    test.assertLess(accelerated.max(), 0.5 * plain.max())
+    test.assertLess(accelerated[-1], 0.5 * plain[-1])
+    for w, a in enumerate(last["contact"]):
+        test.assertEqual(len(a), 4, msg=f"world {w}")
+        test.assertTrue(np.all(a > 0.0), msg=f"world {w}: {a}")
+    packed, _, _ = landing(2, True)
+    np.testing.assert_allclose(packed, bodies, rtol=0.0, atol=1.0e-6)
 
 
 def _joint_rows_scene(device, case):
@@ -5650,7 +5682,7 @@ def _joint_rows_scene(device, case):
     return model, mimic
 
 
-def _joint_rows_run(device, case, overrides, iterations, steps=360):
+def _joint_rows_run(device, case, overrides, iterations, steps=360, nesterov_momentum=False):
     """Step a :func:`_joint_rows_scene`; returns joint q per step, limit penetration [rad], mimic error [rad] after
     the first 0.25 s, the closure gap [m] and the linear momentum [kg m/s] per step, and the solver."""
     model, mimic = _joint_rows_scene(device, case)
@@ -5660,7 +5692,7 @@ def _joint_rows_run(device, case, overrides, iterations, steps=360):
             iterations=iterations,
             enable_joint_limits=True,
             update_mass_matrix_interval=1,
-            nesterov_momentum=False,
+            nesterov_momentum=nesterov_momentum,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
         )
     solver._default_angular_damping.fill_(0.0)
@@ -5705,7 +5737,8 @@ def test_sparse_direct_joint_rows_match_the_serial_sweep(test, device):
 
     The direct solve factors the loop closure and sweeps the limit and mimic rows (with contacts, in elim's compact
     rows) using responses through the closure factor; ``closure_direct_mimic="factor"`` factors the mimic rows with the
-    closure instead. Against 256 plain serial iterations: trajectories within 5e-4 rad, limits held to float32 rounding,
+    closure instead, and ``nesterov_momentum=True`` accelerates the compact sweep. Against 256 plain serial
+    iterations: trajectories within 5e-4 rad, limits held to float32 rounding,
     mimic rows as exact as the serial sweep's, the same linear momentum (the floating cases' only leak is the implicit
     drives', shared by both). A limit pushing through the four-bar loads the closure; with ``closure_direct_eps =
     1e-4`` its compliance in the regularized factor leaves the loop open by about 2e-5 m (serial: 2e-7 m), while the
@@ -5713,11 +5746,12 @@ def test_sparse_direct_joint_rows_match_the_serial_sweep(test, device):
     """
     for case in ("limit", "mimic", "fourbar_limit", "fourbar_mimic"):
         traj, pen, mim, _gap, mom, _ = _joint_rows_run(device, case, {}, iterations=256)
-        modes = ["sweep", "factor"] if case.endswith("mimic") else ["sweep"]
+        modes = ["sweep", "factor", "sweep_nesterov"] if case.endswith("mimic") else ["sweep", "sweep_nesterov"]
         for mode in modes:
             with test.subTest(case=case, mimic=mode):
+                overrides = {**_SPARSE_JOINT_ROWS, "closure_direct_mimic": mode.split("_")[0]}
                 d_traj, d_pen, d_mim, d_gap, d_mom, solver = _joint_rows_run(
-                    device, case, {**_SPARSE_JOINT_ROWS, "closure_direct_mimic": mode}, iterations=2
+                    device, case, overrides, iterations=2, nesterov_momentum=mode == "sweep_nesterov"
                 )
                 buf = solver._closure_direct_sparse
                 np.testing.assert_array_equal(buf.status.numpy(), 0)
@@ -5907,7 +5941,6 @@ def test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction(
     """
     model = _build_landing_four_bar(device)
     for options in (
-        {"nesterov_momentum": True},
         {"friction_mode": "bisection", "friction_anchor_beta": 0.0},
         {"enable_joint_velocity_limits": True},
     ):
@@ -6368,6 +6401,7 @@ for _name in (
     "test_sparse_direct_closure_solve_sizes_shared_memory_from_the_device",
     "test_sparse_direct_closure_solve_rejects_mimic_rows",
     "test_sparse_direct_contact_elim_matches_the_serial_sweep",
+    "test_sparse_direct_contact_elim_with_nesterov_matches_the_serial_sweep",
     "test_sparse_direct_joint_rows_match_the_serial_sweep",
     "test_sparse_direct_contact_responses_match_float64",
     "test_sparse_direct_contact_elim_is_translation_invariant",
@@ -6390,6 +6424,7 @@ for _name in (
     "test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve",
     "test_sparse_direct_closure_solve_keeps_moving_scissors_finite",
     "test_sparse_direct_contact_elim_matches_the_serial_sweep",
+    "test_sparse_direct_contact_elim_with_nesterov_matches_the_serial_sweep",
     "test_sparse_direct_joint_rows_match_the_serial_sweep",
     "test_sparse_direct_contact_responses_match_float64",
     "test_sparse_direct_contact_elim_is_translation_invariant",

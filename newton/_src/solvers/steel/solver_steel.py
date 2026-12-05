@@ -3110,7 +3110,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 preserves the selected mass factorization, row ownership, scheduling and propagation fusion.
                 Defaults to enabled on CUDA. CPU uses plain sweeps, so at a fixed iteration count the
                 device defaults can produce different trajectories. Pass ``False`` for plain Gauss-Seidel
-                sweeps on CUDA. Construction-only.
+                sweeps on CUDA. With the experimental sparse direct closure solve's contact rows
+                (kernel overrides ``closure_direct_factor="sparse"`` and ``closure_direct_contacts="elim"``)
+                it defaults to disabled; ``True`` applies it to their compact sweep. Construction-only.
             drive_stiffness_theta: Weight ``theta`` in ``[0, 1]`` of the end-of-step position in the
                 spring force of ``drive_mode="augmented"`` drives,
                 ``-ke * (q + theta * dt * qd_next - target)``; damping stays implicit. For an
@@ -3412,8 +3414,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
         self._articulated_contact_response = articulated_contact_response
         if nesterov_momentum is None:
-            # The sparse direct solve's compact contact rows run their own plain sweep, so its default is off;
-            # requesting momentum explicitly is rejected at construction.
+            # The sparse direct solve's compact contact rows default to a plain sweep; requesting momentum
+            # explicitly accelerates that sweep.
             elim = self._kernel_overrides.get("closure_direct_contacts", "off") == "elim"
             nesterov_momentum = model.device.is_cuda and not elim
         self._nesterov_momentum = bool(nesterov_momentum)
@@ -14555,7 +14557,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ("contact torsion", self._contact_torsion_enabled),
                 ("contact_compliance", self._contact_compliance),
                 ("steel:adhesion", self._adhesion_enabled),
-                ("nesterov_momentum", self._nesterov_momentum),
                 ("joint friction rows", bool(self._joint_friction_warp_kernels)),
                 ("joint velocity limits", self._enable_joint_velocity_limits),
                 (
