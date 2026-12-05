@@ -1520,6 +1520,32 @@ def _model_array(model, name):
 
 
 @wp.kernel(enable_backward=False)
+def _diff_update_f16(
+    current: wp.array2d[wp.float16],
+    snapshot: wp.array2d[wp.float16],
+    arts: wp.array[int],
+    row_width: int,
+    changed: wp.array[int],
+    unowned: wp.array[int],
+):
+    i = wp.tid()
+    diff = int(0)
+    for j in range(row_width):
+        raw_a = current[i, j]
+        a = wp.float32(raw_a)
+        b = wp.float32(snapshot[i, j])
+        if a != b and not (wp.isnan(a) and wp.isnan(b)):
+            diff = 1
+        snapshot[i, j] = raw_a
+    if diff != 0:
+        owner = arts[i]
+        if owner >= 0:
+            changed[owner] = 1
+        else:
+            unowned[0] = 1
+
+
+@wp.kernel(enable_backward=False)
 def _diff_update_f32(
     current: wp.array2d[wp.float32],
     snapshot: wp.array2d[wp.float32],
@@ -1623,11 +1649,13 @@ def _wake_bodies_if_unowned(unowned: wp.array[int], body_awake: wp.array[int]):
 
 
 _DIFF_UPDATE_KERNELS = {
+    "f16": _diff_update_f16,
     "f32": _diff_update_f32,
     "f64": _diff_update_f64,
     "u8": _diff_update_u8,
 }
 _VIEW_DTYPES = {
+    "f16": wp.float16,
     "f32": wp.float32,
     "f64": wp.float64,
     "u8": wp.uint8,
@@ -1635,10 +1663,13 @@ _VIEW_DTYPES = {
 
 
 def _scalar_view_kind(dtype) -> str:
+    scalar = getattr(dtype, "_wp_scalar_type_", None) or dtype
+    if scalar is wp.float16:
+        return "f16"
     ctype = getattr(dtype, "_type_", None)
-    if ctype is ctypes.c_float or dtype is wp.float32:
+    if scalar is wp.float32 or ctype is ctypes.c_float:
         return "f32"
-    if ctype is ctypes.c_double or dtype is wp.float64:
+    if scalar is wp.float64 or ctype is ctypes.c_double:
         return "f64"
     return "u8"
 
@@ -1659,7 +1690,9 @@ def _make_property_snapshot(name: str, value: wp.array, arts: wp.array):
     n = int(value.shape[0])
     view_kind = _scalar_view_kind(value.dtype)
     row_bytes = (int(value.size) // n) * wp.types.type_size_in_bytes(value.dtype)
-    if view_kind == "f32":
+    if view_kind == "f16":
+        row_width = row_bytes // 2
+    elif view_kind == "f32":
         row_width = row_bytes // 4
     elif view_kind == "f64":
         row_width = row_bytes // 8
