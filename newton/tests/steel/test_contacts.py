@@ -4460,6 +4460,7 @@ def test_nesterov_momentum_on_articulated_rows(test, device):
         "_local_internal_fast_path",
         "_paired_factor_coordinates",
         "_sparse_diagonal_contact_solve",
+        "_sparse_mass_matrix_active",
         "_sparse_mass_matrix_size",
     ):
         test.assertEqual(getattr(plain_solver, name), getattr(accelerated_solver, name), name)

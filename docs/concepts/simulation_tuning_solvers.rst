@@ -417,13 +417,15 @@ repository examples spend tuning effort, not a shared solver API.
        nearly closed at low iteration counts. The regularization leaves a small
        residual (it is not exact elimination), and an unsupported articulation
        disables elimination for the whole solver with a warning. On CUDA,
-       branched articulations of one shared
-       topology select sparse mass factors automatically from the model's
-       structure when contacts use hard point friction or persistent friction
-       patches and the configuration meets the conditions in the
+       branched articulations with up to 128 DOFs—including batches that mix
+       multiple articulation sizes or topologies—select sparse mass factors
+       automatically from the model's structure when every articulated topology
+       qualifies, contacts use hard point friction or persistent friction
+       patches, and the configuration meets the conditions in the
        :class:`~newton.solvers.SolverSteel` docstring, not from a performance
        estimate (depending on the topology and the world count they can be
-       faster or markedly slower); warm-started contacts
+       faster or markedly slower); any serial-chain, diagonal, or >128-DOF
+       articulation, warm-started contacts
        (``contact_warmstart=True``), a finite ``contact_friction_gap_max``,
        and shapes with a positive restitution coefficient
        keep the dense factors;

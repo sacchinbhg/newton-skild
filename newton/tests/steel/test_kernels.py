@@ -1403,7 +1403,7 @@ def test_flags_are_ignored_where_they_do_not_apply(test, device):
     builder.add_articulation(joints)
     model = builder.finalize(device=device)
     solver = SolverSteel(model, friction_anchor_beta=0.0, use_parallel_streams=True, double_buffer=True)
-    test.assertIsNotNone(solver._sparse_mass_matrix_size)
+    test.assertTrue(solver._sparse_mass_matrix_active)
     test.assertFalse(solver._double_buffered)
     # One size group needs no extra streams.
     test.assertEqual(solver._size_streams, {})
