@@ -13,7 +13,7 @@ from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
     gather_contact_warmstart,
-    prepare_world_impulses,
+    prepare_world_dense_rows,
 )
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_selected_cuda_test_devices
 
@@ -141,10 +141,29 @@ def test_noncontact_dense_cache_is_cold_initialized(test, device):
     """Clear every row in the warm-started dense initializer, so no row without an identity carries."""
     impulses = wp.array([[1.0, 2.0, 3.0, 4.0]], dtype=wp.float32, device=device)
     wp.launch(
-        prepare_world_impulses,
-        dim=1,
-        inputs=[wp.array([2], dtype=wp.int32, device=device), 4, 1],
-        outputs=[impulses],
+        prepare_world_dense_rows,
+        dim=4,
+        inputs=[
+            wp.array([2], dtype=wp.int32, device=device),
+            4,
+            wp.zeros((1, 4), dtype=wp.float32, device=device),
+            wp.zeros((1, 4), dtype=wp.int32, device=device),
+            wp.zeros((1, 4), dtype=wp.float32, device=device),
+            wp.full((1, 4), wp.inf, dtype=wp.float32, device=device),
+            0.0,
+            0.2,
+            0.2,
+            1.0,
+            1.0,
+            1.0 / 240.0,
+            1,
+        ],
+        outputs=[
+            wp.zeros((1, 4), dtype=wp.float32, device=device),
+            wp.zeros((1, 4), dtype=wp.float32, device=device),
+            wp.ones((1, 4), dtype=wp.float32, device=device),
+            impulses,
+        ],
         device=device,
     )
     np.testing.assert_array_equal(impulses.numpy()[0], np.zeros(4, dtype=np.float32))
