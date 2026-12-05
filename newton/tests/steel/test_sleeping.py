@@ -3049,12 +3049,112 @@ def test_sleeping_notify_graphable_and_device_only(test: unittest.TestCase, devi
     test.assertEqual(int(changed[0]), 1)
     test.assertEqual(int(changed[1:].sum()), 0)
 
-    # CUDA-graph capture of select_body_variants + notify_model_changed with sleeping enabled.
+    # Scalar view dispatch selects f32/f64 for Warp float scalars/vectors/matrices and u8 for integers.
+    from newton._src.solvers.steel.sleeping import _scalar_view_kind  # noqa: PLC0415
+
+    for dt_f32 in (wp.float32, wp.vec2f, wp.vec3f, wp.mat33f, wp.transformf):
+        test.assertEqual(_scalar_view_kind(dt_f32), "f32")
+    for dt_f64 in (wp.float64, wp.vec3d):
+        test.assertEqual(_scalar_view_kind(dt_f64), "f64")
+    for dt_int in (wp.int32, wp.uint8, wp.bool):
+        test.assertEqual(_scalar_view_kind(dt_int), "u8")
+
+    # Signed zero (+0.0 -> -0.0) and distinct NaN payloads must NOT wake sleeping islands.
+    orig_com = model.body_com.numpy().copy()
+    z_com = np.zeros_like(orig_com, dtype=np.float32)
+    model.body_com.assign(z_com)
+    solver._sleeping.notify(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+    solver._sleeping.changed.zero_()
+    neg_z_com = z_com.copy()
+    neg_z_com[0, 0] = np.float32(-0.0)
+    model.body_com.assign(neg_z_com)
+    solver._sleeping.notify(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+    test.assertEqual(int(solver._sleeping.changed.numpy().sum()), 0, "Signed zero must not wake islands")
+
+    nan1 = np.frombuffer(bytes.fromhex("0100c07f"), dtype=np.float32)[0]
+    nan2 = np.frombuffer(bytes.fromhex("0200c07f"), dtype=np.float32)[0]
+    nan_com = z_com.copy()
+    nan_com[0, 0] = nan1
+    model.body_com.assign(nan_com)
+    solver._sleeping.notify(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+    solver._sleeping.changed.zero_()
+    nan_com[0, 0] = nan2
+    model.body_com.assign(nan_com)
+    solver._sleeping.notify(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+    test.assertEqual(int(solver._sleeping.changed.numpy().sum()), 0, "Distinct NaN payloads must not wake islands")
+    model.body_com.assign(orig_com)
+    solver._sleeping.notify(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+
+    # Non-contiguous replacement array must keep backing memory alive and selectively wake only modified body.
+    orig_mass_arr = model.body_mass
+    cur_masses = orig_mass_arr.numpy().copy()
+    doubled = np.zeros(cur_masses.shape[0] * 2, dtype=np.float32)
+    doubled[::2] = cur_masses
+    doubled[2 * 2] *= 1.4  # body 2 only
+    strided_wp = wp.array(doubled, dtype=wp.float32, device=device)[::2]
+    test.assertFalse(strided_wp.is_contiguous)
+    model.body_mass = strided_wp
+    solver._sleeping.changed.zero_()
+    solver._sleeping.notify(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+    changed_nc = solver._sleeping.changed.numpy()
+    test.assertEqual(int(changed_nc[2]), 1)
+    test.assertEqual(int(changed_nc.sum()), 1)
+    # Restore contiguous array
+    orig_mass_arr.assign(doubled[::2])
+    model.body_mass = orig_mass_arr
+    solver._sleeping.notify(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+
+    # CUDA-graph capture of tracked-only flags (BODY_INERTIAL_PROPERTIES & SHAPE_PROPERTIES) and variant swap.
     if wp.get_device(device).is_cuda:
+        # 1) Tracked BODY_INERTIAL_PROPERTIES graph: selective waking & snapshot advancement across replays.
+        with wp.ScopedCapture(device=device) as cap_inertial:
+            solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+
+        solver._sleeping.changed.zero_()
+        m_edit = model.body_mass.numpy().copy()
+        m_edit[0] *= 1.15
+        model.body_mass.assign(m_edit)
+        wp.capture_launch(cap_inertial.graph)
+        wp.synchronize_device(device)
+        ch1 = solver._sleeping.changed.numpy()
+        test.assertEqual(int(ch1[0]), 1)
+        test.assertEqual(int(ch1[1:].sum()), 0)
+
+        # Replay with no further edits: snapshot must have advanced inside the graph.
+        solver._sleeping.changed.zero_()
+        wp.capture_launch(cap_inertial.graph)
+        wp.synchronize_device(device)
+        test.assertEqual(int(solver._sleeping.changed.numpy().sum()), 0)
+
+        # Replay after editing body 2 only.
+        m_edit[2] *= 1.15
+        model.body_mass.assign(m_edit)
+        wp.capture_launch(cap_inertial.graph)
+        wp.synchronize_device(device)
+        ch3 = solver._sleeping.changed.numpy()
+        test.assertEqual(int(ch3[2]), 1)
+        test.assertEqual(int(ch3.sum()), 1)
+
+        # 2) Tracked SHAPE_PROPERTIES graph: unowned static ground shape edit wakes every sleeping island.
+        with wp.ScopedCapture(device=device) as cap_shape:
+            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+
+        solver._sleeping.art_awake.zero_()
+        solver._sleeping.body_awake.zero_()
+        mu_edit = model.shape_material_mu.numpy().copy()
+        ground_shapes = np.flatnonzero(model.shape_body.numpy() < 0)
+        test.assertGreater(ground_shapes.size, 0)
+        mu_edit[int(ground_shapes[0])] += 0.1
+        model.shape_material_mu.assign(mu_edit)
+        wp.capture_launch(cap_shape.graph)
+        wp.synchronize_device(device)
+        test.assertTrue(bool(np.all(solver._sleeping.art_awake.numpy() == 1)))
+        test.assertTrue(bool(np.all(solver._sleeping.body_awake.numpy() == 1)))
+
+        # 3) Variant swap (wake-all path) under CUDA graph capture.
         slot_bodies = wp.array(np.array([0, 2, 4, 6], dtype=np.int32), dtype=wp.int32, device=device)
         sel = wp.array(np.array([1, 0, 1, 0], dtype=np.int32), dtype=wp.int32, device=device)
         wmask = wp.array(np.ones(5, dtype=bool), dtype=wp.bool, device=device)
-        # Warmup once before capture
         f = model.select_body_variants(sel, bodies=slot_bodies)
         solver.notify_model_changed(f, world_mask=wmask)
         with wp.ScopedCapture(device=device) as capture:

@@ -3,6 +3,7 @@
 
 """Experimental passive-island sleeping with collision-driven wake propagation."""
 
+import ctypes
 import math
 
 import numpy as np
@@ -146,6 +147,7 @@ class _SleepState:
             flag: [_make_property_snapshot(name, value, arts) for name, value in _entity_arrays(model, kind, arts.size)]
             for flag, (kind, arts) in entity_arts.items()
         }
+        self._last_notify_owners: list[wp.array] = []
 
     @property
     def patch_frozen_bodies(self):
@@ -241,15 +243,20 @@ class _SleepState:
             return
         device = self.model.device
         self._unowned_changed.zero_()
+        live_owners: list[wp.array] = []
         for flag, entries in self.property_arrays.items():
             if not flags & int(flag):
                 continue
-            for name, orig_shape, view_kind, row_width, _snap_buf, snap_view, arts in entries:
+            for name, orig_shape, orig_dtype, view_kind, row_width, _snap_buf, snap_view, arts in entries:
                 # Read the model's current allocation: callers may replace an array instead of assigning into it.
                 current = _model_array(self.model, name)
                 if current.shape != orig_shape:
                     raise ValueError(f"Model array {name!r} changed shape from {orig_shape} to {current.shape}.")
-                cur_view = _view_as_2d(current, view_kind, row_width)
+                if current.dtype != orig_dtype:
+                    raise ValueError(f"Model array {name!r} changed dtype from {orig_dtype} to {current.dtype}.")
+                owner, cur_view = _view_as_2d(current, view_kind, row_width)
+                if owner is not current:
+                    live_owners.append(owner)
                 kernel = _DIFF_UPDATE_KERNELS[view_kind]
                 wp.launch(
                     kernel,
@@ -258,6 +265,8 @@ class _SleepState:
                     outputs=[self.changed, self._unowned_changed],
                     device=device,
                 )
+        if live_owners:
+            self._last_notify_owners = live_owners
         wp.launch(
             _wake_arts_if_unowned,
             dim=self.art_awake.size,
@@ -1625,28 +1634,37 @@ _VIEW_DTYPES = {
 }
 
 
-def _view_as_2d(arr: wp.array, view_kind: str, row_width: int) -> wp.array:
-    if not arr.is_contiguous:
-        arr = arr.contiguous()
-    return wp.array(
-        ptr=arr.ptr,
+def _scalar_view_kind(dtype) -> str:
+    ctype = getattr(dtype, "_type_", None)
+    if ctype is ctypes.c_float or dtype is wp.float32:
+        return "f32"
+    if ctype is ctypes.c_double or dtype is wp.float64:
+        return "f64"
+    return "u8"
+
+
+def _view_as_2d(arr: wp.array, view_kind: str, row_width: int) -> tuple[wp.array, wp.array]:
+    owner = arr if arr.is_contiguous else arr.contiguous()
+    view = wp.array(
+        ptr=owner.ptr,
         dtype=_VIEW_DTYPES[view_kind],
-        shape=(arr.shape[0], row_width),
-        device=arr.device,
+        shape=(owner.shape[0], row_width),
+        device=owner.device,
         copy=False,
     )
+    return owner, view
 
 
 def _make_property_snapshot(name: str, value: wp.array, arts: wp.array):
     n = int(value.shape[0])
-    scalar = getattr(value.dtype, "_type_", value.dtype)
+    view_kind = _scalar_view_kind(value.dtype)
     row_bytes = (int(value.size) // n) * wp.types.type_size_in_bytes(value.dtype)
-    if scalar is wp.float32:
-        view_kind, row_width = "f32", row_bytes // 4
-    elif scalar is wp.float64:
-        view_kind, row_width = "f64", row_bytes // 8
+    if view_kind == "f32":
+        row_width = row_bytes // 4
+    elif view_kind == "f64":
+        row_width = row_bytes // 8
     else:
-        view_kind, row_width = "u8", row_bytes
+        row_width = row_bytes
     snap_buf = wp.clone(value)
-    snap_view = _view_as_2d(snap_buf, view_kind, row_width)
-    return (name, tuple(value.shape), view_kind, row_width, snap_buf, snap_view, arts)
+    _, snap_view = _view_as_2d(snap_buf, view_kind, row_width)
+    return (name, tuple(value.shape), value.dtype, view_kind, row_width, snap_buf, snap_view, arts)
