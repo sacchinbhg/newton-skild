@@ -32,7 +32,7 @@ from ...sim import (
     StateFlags,
 )
 from ...sim.articulation import eval_fk, eval_jacobian, eval_mass_matrix
-from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
+from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
 from ...utils.deprecation import warn_deprecation
 from ..coupled.interface import CouplingInterface
 from ..coupled.model_view import ModelView
@@ -45,7 +45,6 @@ from .contact_adhesion import (
     configure_contact_adhesion,
     net_row_impulses,
     prepare_contact_adhesion,
-    validate_contact_adhesion,
 )
 from .contact_angular_friction import (
     accumulate_free_rigid_angular_wrenches,
@@ -315,6 +314,8 @@ _LEGACY_JOINT_FRICTION_LOAD_COEFFICIENT_USD = "newton:steel:joint_friction_load_
 _ROW_SLOT_UNBOUNDED = 2**31 - 1
 # Sentinel of the first-invalid-shape flags, larger than any shape index.
 _NO_INVALID_SHAPE = 2**31 - 1
+_VALID_FRICTION_MODE_MASK = sum(1 << int(mode) for mode in ShapeFrictionMode)
+_ANGULAR_FRICTION_BITS = FRICTION_ROLLING_BIT | FRICTION_TORSIONAL_BIT
 _CONTACT_BUILD_THREAD_CAP = 65536
 _CONTACT_JACOBIAN_WORKER_CAP = 4096
 _CONTACT_JACOBIAN_MAX_DOF = 10
@@ -955,6 +956,65 @@ def _warn_preeliminated_closure_reactions(connect_slot: wp.array[int], warning_e
             "Warning: Steel BODY_PARENT_F leaves out pre-eliminated loop-closure reactions; "
             "set enable_bilateral_preelimination=False to include them.\n"
         )
+
+
+@wp.kernel(enable_backward=False)
+def _check_shape_notify_status(
+    shape_count: int,
+    check_shape_props: int,
+    mu_invalid: wp.array[wp.int32],
+    angular_invalid: wp.array[wp.int32],
+    has_modes: int,
+    check_angular_modes: int,
+    modes: wp.array[wp.int32],
+    valid_mode_mask: int,
+    angular_bits: int,
+    has_adhesion: int,
+    adhesion: wp.array[wp.float32],
+    no_invalid_shape: int,
+    # output: [mu_inv, ang_tors_inv, ang_roll_inv, bad_mode, has_ang_mode, adh_flags]
+    status: wp.array[wp.int32],
+):
+    """Aggregate eager shape-notification validation checks into one 6-int status buffer."""
+    i = wp.tid()
+    if i == 0:
+        if check_shape_props != 0:
+            status[0] = mu_invalid[0]
+            status[1] = angular_invalid[0]
+            status[2] = angular_invalid[1]
+        else:
+            status[0] = no_invalid_shape
+            status[1] = no_invalid_shape
+            status[2] = no_invalid_shape
+    if i >= shape_count:
+        return
+    if has_modes != 0:
+        m = modes[i]
+        if check_angular_modes != 0:
+            if m < 0 or m >= 31 or ((valid_mode_mask >> m) & 1) == 0:
+                status[3] = 1
+        if (m & angular_bits) != 0:
+            status[4] = 1
+    if check_shape_props != 0 and has_adhesion != 0:
+        a = adhesion[i]
+        if not wp.isfinite(a) or a < 0.0:
+            wp.atomic_or(status, 5, 1)
+        elif a > 0.0:
+            wp.atomic_or(status, 5, 2)
+
+
+@wp.kernel(enable_backward=False)
+def _check_adhesion_array_status(
+    adhesion: wp.array[wp.float32],
+    status: wp.array[wp.int32],
+):
+    """Check compact variant adhesion entries for invalid (<0/non-finite) or positive values."""
+    i = wp.tid()
+    a = adhesion[i]
+    if not wp.isfinite(a) or a < 0.0:
+        wp.atomic_or(status, 5, 1)
+    elif a > 0.0:
+        wp.atomic_or(status, 5, 2)
 
 
 @wp.kernel
@@ -3818,6 +3878,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Free-rigid angular coefficients, clamped; the kernels read them only when the rows are enabled.
         self._free_rigid_mu_torsional = wp.zeros(max(model.shape_count, 1), dtype=wp.float32, device=model.device)
         self._free_rigid_mu_rolling = wp.zeros(max(model.shape_count, 1), dtype=wp.float32, device=model.device)
+        self._shape_notify_status = wp.zeros(6, dtype=wp.int32, device=model.device)
+        self._notify_dummy_i32 = wp.zeros(1, dtype=wp.int32, device=model.device)
+        self._notify_dummy_f32 = wp.zeros(1, dtype=wp.float32, device=model.device)
         self._refresh_shape_materials()
         self._validate_shape_friction()
 
@@ -4269,19 +4332,84 @@ class SolverSteel(SolverBase, CouplingInterface):
         capturing = self.model.device.is_capturing
         if self._enable_joint_friction and flags & dof_force and not capturing:
             self._validate_joint_friction()
-        if flags & ModelFlags.SHAPE_PROPERTIES and not self.model.device.is_capturing:
-            self._validate_shape_friction()
         joint_inputs = ModelFlags.JOINT_PROPERTIES | dof_force | dof_inertial
         if flags & joint_inputs and not (self.model.device.is_cuda and wp.get_stream(self.model.device).is_capturing):
             self._warn_ignored_revolute_loop_inputs(stacklevel=3)
             if flags & dof_force:
                 self._warn_ignored_spring_stiffness(stacklevel=3)
-        if flags & ModelFlags.SHAPE_PROPERTIES and not capturing:
-            validate_free_rigid_angular_friction(self)
-            validate_contact_adhesion(self)
         if flags & (ModelFlags.SHAPE_PROPERTIES | ModelFlags.SHAPE_TYPE_AND_SOURCE) and not capturing:
-            # A body-variant selection or material edit can change which pairs get rolling or torsional friction.
-            self._warn_unsupported_friction_modes(self.model)
+            has_angular_mode = self._validate_eager_shape_notify(flags)
+            if has_angular_mode:
+                # A body-variant selection or material edit can change which pairs get rolling or torsional friction.
+                self._warn_unsupported_friction_modes(self.model)
+
+    def _validate_eager_shape_notify(self, flags: int) -> bool:
+        """Validate shape friction, modes, and adhesion on device with one 6-int host readback."""
+        model = self.model
+        check_shape_props = bool(flags & ModelFlags.SHAPE_PROPERTIES)
+        adhesion = getattr(getattr(model, "steel", None), "adhesion", None) if check_shape_props else None
+        if adhesion is not None and adhesion.shape != (model.shape_count,):
+            raise ValueError(f"steel:adhesion has shape {adhesion.shape}, expected ({model.shape_count},)")
+        modes = model.shape_material_friction_mode
+        has_modes = modes is not None and model.shape_count > 0
+        check_angular_modes = check_shape_props and self._free_rigid_angular_rows and has_modes
+
+        self._shape_notify_status.zero_()
+        wp.launch(
+            _check_shape_notify_status,
+            dim=max(model.shape_count, 1),
+            inputs=[
+                model.shape_count,
+                int(check_shape_props),
+                self._shape_mu_invalid,
+                self._angular_mu_invalid,
+                int(has_modes),
+                int(check_angular_modes),
+                modes if has_modes else self._notify_dummy_i32,
+                _VALID_FRICTION_MODE_MASK,
+                _ANGULAR_FRICTION_BITS,
+                int(adhesion is not None),
+                adhesion if adhesion is not None else self._notify_dummy_f32,
+                _NO_INVALID_SHAPE,
+            ],
+            outputs=[self._shape_notify_status],
+            device=model.device,
+        )
+        if check_shape_props and adhesion is not None:
+            variant = model._variant_shape_custom.get("steel:adhesion")
+            if variant is not None and variant[0].shape[0] > 0:
+                wp.launch(
+                    _check_adhesion_array_status,
+                    dim=variant[0].shape[0],
+                    inputs=[variant[0]],
+                    outputs=[self._shape_notify_status],
+                    device=model.device,
+                )
+
+        st = self._shape_notify_status.numpy()
+        if check_shape_props:
+            shape = int(st[0])
+            if shape != _NO_INVALID_SHAPE:
+                raise ValueError(f"Steel: shape_material_mu * contact_friction_scale is not finite for shape {shape}")
+            if self._free_rigid_angular_rows:
+                for component, shape in zip(("torsional", "rolling"), (int(st[1]), int(st[2])), strict=True):
+                    if shape != _NO_INVALID_SHAPE:
+                        raise ValueError(
+                            f"shape_material_mu_{component} * contact_friction_scale must be finite in float32 "
+                            f"and its coefficient non-negative for shape {shape}"
+                        )
+            if int(st[3]) != 0:
+                validate_free_rigid_angular_friction(self)
+            adh_flags = int(st[5])
+            if adh_flags & 1:
+                raise ValueError("steel:adhesion must be finite and non-negative [N]")
+            if not self._adhesion_enabled and (adh_flags & 2):
+                warnings.warn(
+                    "steel:adhesion is ignored by a solver built without adhesive shapes; reconstruct the solver",
+                    NewtonWarning,
+                    stacklevel=3,
+                )
+        return int(st[4]) != 0
 
     @override
     def _non_graphable_model_flags(self) -> int:
