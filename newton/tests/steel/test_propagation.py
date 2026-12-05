@@ -3958,7 +3958,7 @@ class TestPropagationLevelParallelTree(unittest.TestCase):
             self.assertEqual(solver._propagation_tree_level[solver._propagation_tree_sizes[0]], level)
             state_0, state_1 = model.state(), model.state()
             newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
-            pipeline = newton.CollisionPipeline(model, deterministic=True)
+            pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
             contacts = pipeline.contacts()
             control = model.control()
             history = []
@@ -4063,7 +4063,7 @@ class TestSteelLatencyFused(unittest.TestCase):
         model = builder.finalize(device="cuda:0")
         state = model.state()
         newton.eval_fk(model, state.joint_q, state.joint_qd, state)
-        pipeline = newton.CollisionPipeline(model, deterministic=True)
+        pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts = pipeline.contacts()
         pipeline.collide(state, contacts)
         self.assertEqual(contacts.rigid_contact_count.numpy()[0], model.body_count)
@@ -4142,7 +4142,7 @@ class TestSteelLatencyFused(unittest.TestCase):
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
         )
         self.assertTrue(solver._latency_fused)
-        pipeline = newton.CollisionPipeline(model, deterministic=True)
+        pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts = pipeline.contacts()
         state_0, state_1, control = model.state(), model.state(), model.control()
 

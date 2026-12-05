@@ -671,7 +671,9 @@ class _Run:
     def __init__(self, device, skip, interval, velocity_limits, graph, arm, options):
         self.model = _dynamics_scene(device, arm)
         # The bitwise comparison needs the same contact and row order in both runs.
-        self.pipeline = newton.CollisionPipeline(self.model, rigid_contact_max=512, deterministic=True)
+        self.pipeline = newton.CollisionPipeline(
+            self.model, rigid_contact_max=512, deterministic=wp.DeterministicMode.RUN_TO_RUN
+        )
         options = dict(options)
         overrides = options.pop("kernel_overrides", {})
         with kernel_overrides(overrides):
@@ -1525,7 +1527,10 @@ def test_replicated_stacks_sleep(test, device):
     for deterministic, options, steps in ((True, {}, 960), (False, {"sleep_angular_threshold": 0.3}, 480)):
         with test.subTest(deterministic=deterministic, **options):
             model = builder.finalize(device=device)
-            pipeline = newton.CollisionPipeline(model, deterministic=deterministic)
+            pipeline = newton.CollisionPipeline(
+                model,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED,
+            )
             solver = SolverSteel(model, enable_sleeping=True, **options)
             observables = solver.observables({SolverSteel.ObservableKind.BODY_AWAKE})
             contacts = pipeline.contacts()

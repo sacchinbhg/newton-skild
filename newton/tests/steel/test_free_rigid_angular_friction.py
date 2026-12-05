@@ -2030,7 +2030,7 @@ def _warm_started_impulses(test, response_options, route):
         **_BOTH,
         **response_options,
     )
-    pipeline = newton.CollisionPipeline(model, deterministic=True, contact_matching="sticky")
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN, contact_matching="sticky")
     contacts = pipeline.contacts()
     states = [model.state(), model.state()]
     qd = states[0].joint_qd.numpy()
@@ -2328,7 +2328,7 @@ def _mixed_rollout(test, seconds=0.8, **solver_kwargs):
         **solver_kwargs,
     }
     solver = SolverSteel(model, **options)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     qd = state_0.joint_qd.numpy()
@@ -2429,7 +2429,7 @@ def _pile_rollout(spins, steps, graph_at=None, overrides=None, **solver_kwargs):
     }
     with kernel_overrides(overrides or {}):
         solver = SolverSteel(model, **options)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state_in, state_out = model.state(), model.state()
     state_in.joint_qd.assign(qd)

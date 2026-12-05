@@ -3052,7 +3052,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 stacked scenes it converges more slowly at a fixed iteration count.
                 ``"rotating"`` walks the contact-index order in a different deterministic
                 permutation every step. Gauss-Seidel favours the contacts it solves last, so a
-                fixed order over a sorted contact stream (``CollisionPipeline(deterministic=True)``
+                fixed order over a sorted contact stream (a ``RUN_TO_RUN`` ``CollisionPipeline``
                 or contact matching) can favour the same contacts every step and twist a symmetric
                 grasp; rotating spreads that over the contacts. Equal contact streams and step
                 counts give equal orders; reproducible runs still need ``deterministic`` and a
