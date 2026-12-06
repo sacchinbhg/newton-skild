@@ -4560,13 +4560,12 @@ def _accumulate_angular_jacobian_row(
 
 
 CONNECT_BASIS_WORLD = 0
-"""``closure_row_basis="world"``: point rows (and a FIXED closure's rotation rows) along the world axes."""
+"""``closure_row_basis="world"``: point rows (and a FIXED closure's rotation rows) along the world axes, REVOLUTE
+hinge rows along the parent frame's two hinge normals."""
 CONNECT_BASIS_EIG = 1
-"""``closure_row_basis="eig"``: every point-row group and FIXED rotation-row group in its Gram eigenbasis."""
-CONNECT_BASIS_AUTO = 2
-"""``closure_row_basis="auto"``: REVOLUTE point rows in the hinge frame, BALL and FIXED row groups in the eigenbasis."""
+"""``closure_row_basis="eig"``: every closure row group in the eigenbasis of its Gram matrix."""
 CONNECT_ROW_REL_TOL = 1.0e-5
-"""Relative row-norm floor of the non-world bases: a row is inert below this fraction of its group's largest norm."""
+"""Relative row-norm floor of the eigenbasis: a row is inert below this fraction of its group's largest norm."""
 SYM3_EIG_SWEEPS = 4
 """Cyclic Jacobi sweeps of the 3x3 row Gram eigenbasis (float32 converges in three)."""
 
@@ -4681,16 +4680,7 @@ def rebasis_connect_rows_for_size(
     kinematic_dof_mask: wp.array[int],
     connect_slot: wp.array[int],
     connect_art: wp.array[int],
-    connect_joint: wp.array[int],
-    connect_body_p: wp.array[int],
-    connect_body_c: wp.array[int],
     connect_rows: wp.array[int],
-    joint_axis: wp.array[wp.vec3],
-    joint_qd_start: wp.array[int],
-    joint_X_p: wp.array[wp.transform],
-    joint_X_c: wp.array[wp.transform],
-    body_q: wp.array[wp.transform],
-    basis: int,
     rel_tol: float,
     # outputs
     J_group: wp.array3d[float],
@@ -4699,19 +4689,20 @@ def rebasis_connect_rows_for_size(
     connect_row_inv_norm: wp.array2d[float],
     connect_row_dir: wp.array2d[wp.vec3],
 ):
-    """Rotate a closure's raw world-axis point rows (and a FIXED closure's rotation rows) into ``basis`` and normalize.
+    """Rotate a closure's raw rows into the eigenbasis of each row group's Gram matrix and normalize them.
 
-    One thread per closure, after :func:`populate_connect_J_for_size` wrote those rows unnormalized (``defer``). The
-    rows of a group ``R`` (3 x DOFs), their position errors and targets are rotated by the same orthonormal ``E``
-    (``R' = E R``), so the constraint set is unchanged and only the row directions move. ``E`` is the live hinge axis
-    and its two normals for a REVOLUTE closure's point rows under :data:`CONNECT_BASIS_AUTO`, otherwise the
-    eigenvectors of the group's Gram matrix ``R R^T``. On a planar loop the out-of-plane direction is then exactly
-    a null row of the group however the loop is oriented, instead of a world-axis row that the tilt makes weak
-    but nonzero and the normalization below scales up into a near copy of an in-plane row. The Gram matrix and the
-    relative floor use only the DOFs that respond (not kinematic): a direction the closure can move only through a
-    kinematic DOF is a null row too. A row is inert when ``|J|^2 <= 1e-8`` or when the norm of its responding part
-    is at most ``rel_tol`` times the largest of its group. Rows are normalized by their full norm, as
-    :func:`populate_connect_J_for_size` normalizes them. ``connect_row_dir`` keeps each row's direction for the
+    One thread per closure, after :func:`populate_connect_J_for_size` wrote the rows unnormalized (``defer``). The
+    groups are the three point rows, a FIXED closure's three rotation rows and a REVOLUTE closure's two hinge rows.
+    The rows of a group ``R`` (n x DOFs), their position errors and targets are rotated by the same orthonormal ``E``
+    (``R' = E R``), the eigenvectors of ``R R^T``, so the constraint set is unchanged and only the row directions
+    move. A direction the tree cannot move the closure along is then an exactly null row of its group however the
+    loop is oriented: on a planar loop the plane normal, and on a spatial loop such as a Sarrus linkage the hinge
+    normal that no joint turns. Built along fixed directions, such a row is weak but nonzero once the loop turns,
+    and the normalization below scales it into a near copy of a live row with a conflicting target. The Gram matrix
+    and the relative floor use only the DOFs that respond (not kinematic): a direction the closure can move only
+    through a kinematic DOF is a null row too. A row is inert when ``|J|^2 <= 1e-8`` or when the norm of its
+    responding part is at most ``rel_tol`` times the largest of its group. Rows are normalized by their full norm,
+    as :func:`populate_connect_J_for_size` normalizes them. ``connect_row_dir`` keeps each row's direction for the
     force report.
     """
     k = wp.tid()
@@ -4727,28 +4718,18 @@ def rebasis_connect_rows_for_size(
     world = art_to_world[art]
     dof_start = articulation_dof_start[art]
     rows = connect_rows[k]
-    body_p = connect_body_p[k]
-    body_c = connect_body_c[k]
-    joint = connect_joint[k]
     n_groups = 1
     if rows == 6:
         n_groups = 2
     for grp in range(n_groups):
         b0 = 3 * grp
         s0 = base_slot + b0
-        E = wp.identity(n=3, dtype=float)
-        if basis == CONNECT_BASIS_AUTO and rows == 5:
-            a_p, _a_c, h1, h2 = _connect_hinge_frame(
-                body_p, body_c, joint, joint_axis[joint_qd_start[joint]], joint_X_p, joint_X_c, body_q
-            )
-            E = wp.matrix_from_rows(wp.normalize(a_p), h1, h2)
-        elif basis != CONNECT_BASIS_WORLD:
-            G = wp.mat33(0.0)
-            for d in range(n_dofs):
-                if kinematic_dof_mask[dof_start + d] == 0:
-                    x = wp.vec3(J_group[group_idx, s0, d], J_group[group_idx, s0 + 1, d], J_group[group_idx, s0 + 2, d])
-                    G += wp.outer(x, x)
-            E = _sym3_eig_rows(G)
+        G = wp.mat33(0.0)
+        for d in range(n_dofs):
+            if kinematic_dof_mask[dof_start + d] == 0:
+                x = wp.vec3(J_group[group_idx, s0, d], J_group[group_idx, s0 + 1, d], J_group[group_idx, s0 + 2, d])
+                G += wp.outer(x, x)
+        E = _sym3_eig_rows(G)
         phi = E * wp.vec3(world_phi[world, s0], world_phi[world, s0 + 1], world_phi[world, s0 + 2])
         tgt = E * wp.vec3(
             world_target_velocity[world, s0], world_target_velocity[world, s0 + 1], world_target_velocity[world, s0 + 2]
@@ -4774,6 +4755,56 @@ def rebasis_connect_rows_for_size(
             world_target_velocity[world, s0 + i] = tgt[i] * inv
             connect_row_inv_norm[k, b0 + i] = inv
             connect_row_dir[k, b0 + i] = wp.vec3(E[i, 0], E[i, 1], E[i, 2])
+    if rows == 5:
+        # The two hinge rows, in the hinge-normal plane: one Jacobi rotation diagonalizes their 2x2 Gram.
+        s3 = base_slot + 3
+        g00 = float(0.0)
+        g11 = float(0.0)
+        g01 = float(0.0)
+        for d in range(n_dofs):
+            if kinematic_dof_mask[dof_start + d] == 0:
+                x3 = J_group[group_idx, s3, d]
+                x4 = J_group[group_idx, s3 + 1, d]
+                g00 += x3 * x3
+                g11 += x4 * x4
+                g01 += x3 * x4
+        th = 0.5 * wp.atan2(2.0 * g01, g00 - g11)
+        c = wp.cos(th)
+        sn = wp.sin(th)
+        d3 = connect_row_dir[k, 3]
+        d4 = connect_row_dir[k, 4]
+        p3 = world_phi[world, s3]
+        p4 = world_phi[world, s3 + 1]
+        t3 = world_target_velocity[world, s3]
+        t4 = world_target_velocity[world, s3 + 1]
+        msq = wp.vec2(0.0)
+        msq_free = wp.vec2(0.0)
+        for d in range(n_dofs):
+            x3 = J_group[group_idx, s3, d]
+            x4 = J_group[group_idx, s3 + 1, d]
+            y3 = c * x3 + sn * x4
+            y4 = -sn * x3 + c * x4
+            J_group[group_idx, s3, d] = y3
+            J_group[group_idx, s3 + 1, d] = y4
+            msq += wp.vec2(y3 * y3, y4 * y4)
+            if kinematic_dof_mask[dof_start + d] == 0:
+                msq_free += wp.vec2(y3 * y3, y4 * y4)
+        floor_free = rel_tol * rel_tol * wp.max(msq_free[0], msq_free[1])
+        for i in range(2):
+            inv = float(0.0)
+            if msq[i] > 1.0e-8 and msq_free[i] > floor_free:
+                inv = 1.0 / wp.sqrt(msq[i])
+            for d in range(n_dofs):
+                J_group[group_idx, s3 + i, d] *= inv
+            ci = c
+            si = sn
+            if i == 1:
+                ci = -sn
+                si = c
+            world_phi[world, s3 + i] = (ci * p3 + si * p4) * inv
+            world_target_velocity[world, s3 + i] = (ci * t3 + si * t4) * inv
+            connect_row_inv_norm[k, 3 + i] = inv
+            connect_row_dir[k, 3 + i] = ci * d3 + si * d4
 
 
 @wp.func
@@ -4950,9 +4981,9 @@ def populate_connect_J_for_size(
     and only then the offsets are added. The world poses of an articulation far from the origin
     carry the float32 rounding of its position, which the gap of two nearby anchors would
     inherit and the normalization above would amplify.
-    With ``defer`` nonzero the three point rows (and a FIXED closure's three rotation rows) are
-    written along the world axes but not normalized, and :func:`rebasis_connect_rows_for_size`
-    rotates them into the selected basis and normalizes them. ``connect_row_dir`` keeps each
+    With ``defer`` nonzero every row is written unnormalized (the point rows and a FIXED
+    closure's rotation rows along the world axes), and :func:`rebasis_connect_rows_for_size`
+    rotates each row group into its eigenbasis and normalizes it. ``connect_row_dir`` keeps each
     row's world direction for the force report.
     """
     tid = wp.tid()
@@ -5111,7 +5142,7 @@ def populate_connect_J_for_size(
         J_group,
     )
     connect_row_dir[k, 3 + i] = e
-    if defer != 0 and rows == 6:
+    if defer != 0 and (rows == 6 or rows == 5):
         _write_raw_connect_row(
             slot,
             world,

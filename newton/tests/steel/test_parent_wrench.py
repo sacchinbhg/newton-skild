@@ -476,9 +476,8 @@ def test_parent_wrench_includes_loop_closure_reactions(test, device):
 def test_parent_wrench_of_a_tilted_driven_loop(test, device, overrides=None):
     """A driven planar four-bar in a tilted plane reports no axis torque at its undriven hinges, in every row basis.
 
-    The closure force is the sum of its rows' impulses along their directions. With the rows in the hinge frame or
-    the Gram eigenbasis, a report that assumed world-axis rows put up to the crank's whole torque on the passive
-    hinges.
+    The closure force is the sum of its rows' impulses along their directions. With the rows in the Gram eigenbasis,
+    a report that assumed world-axis rows put up to the crank's whole torque on the passive hinges.
     """
     from newton._src.solvers.steel._testing import kernel_overrides  # noqa: PLC0415
 
@@ -487,7 +486,7 @@ def test_parent_wrench_of_a_tilted_driven_loop(test, device, overrides=None):
     axis = wp.vec3(0.0, 0.0, 1.0)
     inertia = wp.mat33(np.eye(3) * 0.01)
     for closure in ("ball", "revolute"):
-        for basis in ("auto", "eig", "world"):
+        for basis in ("eig", "world"):
             with test.subTest(closure=closure, basis=basis):
                 b = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
 

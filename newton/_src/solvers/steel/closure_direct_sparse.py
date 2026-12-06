@@ -41,8 +41,6 @@ import warp as wp
 from .closure_direct_symbolic import SparseCholeskyPlan
 from .friction_patches import WARP_DETERMINISM_OFF
 from .kernels import (
-    CONNECT_BASIS_AUTO,
-    CONNECT_BASIS_EIG,
     CONNECT_BASIS_WORLD,
     CONNECT_MAX_ROWS,
     CONNECT_ROW_REL_TOL,
@@ -51,7 +49,6 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_FRICTION,
     SYM3_EIG_SWEEPS,
     _closure_anchor_parts,
-    _connect_hinge_frame,
     _connect_rotation_rows,
     _walk_has_free_dof,
 )
@@ -587,7 +584,6 @@ def ds_connect_geometry(
     articulation_ref_t: wp.array[wp.vec3],
     articulation_start: wp.array[int],
     joint_child: wp.array[int],
-    basis: int,
     # outputs
     geom_row: wp.array2d[float],
     geom_closure: wp.array2d[float],
@@ -656,24 +652,9 @@ def ds_connect_geometry(
     target = float(0.0)
     angular = float(0.0)
     if r < 3:
-        if basis == CONNECT_BASIS_AUTO and connect_rows[k] == 5:
-            # Point rows along the live hinge axis and its two normals: on a planar linkage the axial row is
-            # structurally zero however the linkage is oriented, instead of a world-axis row that a tilt makes weak
-            # but nonzero (see ``rebasis_connect_rows_for_size``).
-            a_p, _a_c, h1, h2 = _connect_hinge_frame(
-                body_p, body_c, joint, joint_axis[joint_qd_start[joint]], joint_X_p, joint_X_c, body_q
-            )
-            if r == 0:
-                e = wp.normalize(a_p)
-            elif r == 1:
-                e = h1
-            else:
-                e = h2
-            phi = wp.dot(e, delta)
-        else:
-            # World axes; under "eig" and "auto" the rows kernel rotates BALL and FIXED groups into their eigenbasis.
-            e[r] = 1.0
-            phi = delta[r]
+        # World axes; under "eig" the rows kernel rotates each row group into its eigenbasis.
+        e[r] = 1.0
+        phi = delta[r]
         if prescribed:
             target = -wp.dot(e, v_a)
     else:
@@ -743,23 +724,18 @@ _SYM3_EIG_C = r"""
 
 
 @cache
-def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0, REL: int = 0) -> wp.Kernel:
-    """Return the rows kernel; ``EIG`` 1 rotates every point and FIXED rotation group into its Gram eigenbasis, 2
-    every group except a REVOLUTE closure's point rows (``closure_row_basis="auto"``), 0 none. ``REL`` 1 adds the
-    relative row floor of the non-world bases, on the rows' responding (not kinematic) DOFs; 0 keeps the world-axis
-    rows' absolute floor only."""
+def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
+    """Return the rows kernel; ``EIG`` 1 rotates every row group into the eigenbasis of its Gram matrix (as
+    :func:`~newton._src.solvers.steel.kernels.rebasis_connect_rows_for_size`) and adds the relative row floor on the
+    rows' responding (not kinematic) DOFs; 0 keeps the world-axis rows and their absolute floor only."""
     WPB = ROWS_WPB
     SL = (KJ + 31) // 32
     eig_block = ""
     if EIG:
-        skip_revolute = (
-            "if (rows == 5) continue;  // auto: REVOLUTE point rows are in the hinge frame" if EIG == 2 else ""
-        )
         eig_block = f"""
     // Eigenbasis of each row group: point rows 0-2 (and a FIXED closure's rotation rows 3-5). The geometry kernel wrote
     // them along the world axes, so (phi, target) of the group are world vectors and rotate with E.
     for (int grp = 0; grp < (rows == 6 ? 2 : 1); grp++) {{
-        {skip_revolute}
         float g6[6] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f}};
         #pragma unroll
         for (int sl = 0; sl < {SL}; sl++) {{
@@ -781,6 +757,35 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0, REL: int = 0)
             ph[b0 + i] = Eg[i][0] * p0 + Eg[i][1] * p1 + Eg[i][2] * p2;
             tg[b0 + i] = Eg[i][0] * t0 + Eg[i][1] * t1 + Eg[i][2] * t2;
         }}
+    }}
+"""
+    if EIG and MAXR >= 5:
+        eig_block += f"""
+    // A REVOLUTE closure's two hinge rows in the eigenbasis of their 2x2 Gram (one Jacobi rotation in the hinge-normal
+    // plane): a hinge normal that no joint of the loop turns is then an exactly null row however the parent turns.
+    if (rows == 5) {{
+        float h00 = 0.f, h11 = 0.f, h01 = 0.f;
+        #pragma unroll
+        for (int sl = 0; sl < {SL}; sl++) {{
+            const float sp = (side[sl] & 1) ? 1.0f : 0.0f, sc = (side[sl] & 2) ? 1.0f : 0.0f;
+            const float w3 = ed[3][0] * ang[sl][0] + ed[3][1] * ang[sl][1] + ed[3][2] * ang[sl][2];
+            const float w4 = ed[4][0] * ang[sl][0] + ed[4][1] * ang[sl][1] + ed[4][2] * ang[sl][2];
+            const float x3 = fr[sl] * (sp - sc) * w3, x4 = fr[sl] * (sp - sc) * w4;
+            h00 += x3 * x3; h11 += x4 * x4; h01 += x3 * x4;
+        }}
+        for (int o = 16; o > 0; o >>= 1) {{
+            h00 += __shfl_xor_sync(0xFFFFFFFF, h00, o);
+            h11 += __shfl_xor_sync(0xFFFFFFFF, h11, o);
+            h01 += __shfl_xor_sync(0xFFFFFFFF, h01, o);
+        }}
+        const float th = 0.5f * atan2f(2.0f * h01, h00 - h11);
+        const float c = cosf(th), s = sinf(th);
+        float e3[3], e4[3];
+        for (int q = 0; q < 3; q++) {{ e3[q] = c * ed[3][q] + s * ed[4][q]; e4[q] = -s * ed[3][q] + c * ed[4][q]; }}
+        for (int q = 0; q < 3; q++) {{ ed[3][q] = e3[q]; ed[4][q] = e4[q]; }}
+        const float p3 = ph[3], p4 = ph[4], t3 = tg[3], t4 = tg[4];
+        ph[3] = c * p3 + s * p4; ph[4] = -s * p3 + c * p4;
+        tg[3] = c * t3 + s * t4; tg[4] = -s * t3 + c * t4;
     }}
 """
     # A row's entry on a support DOF is e . (point velocity at the parent's lever arm), minus e . (at the child's),
@@ -849,19 +854,19 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0, REL: int = 0)
         angr[r] = live && g[5] != 0.0f;
     }}
 {eig_block}
-    // Squared row norms, then the floor: |J|^2 > 1e-8 and, with REL, the norm on the responding DOFs above rel_tol
-    // times the largest of the row's group (point rows 0-2; a FIXED closure's rotation rows 3-5; each REVOLUTE hinge
-    // row alone).
+    // Squared row norms, then the floor: |J|^2 > 1e-8 and, with EIG, the norm on the responding DOFs above rel_tol
+    // times the largest of the row's group (point rows 0-2; a FIXED closure's rotation rows 3-5; a REVOLUTE closure's
+    // hinge rows 3-4).
     float sq[{MAXR}], sqf[{MAXR}];
     for (int r = 0; r < {MAXR}; r++) {{
         float s = 0.0f, sf = 0.0f;
         #pragma unroll
         for (int sl = 0; sl < {SL}; sl++) {{{row_value}
             s += x * x;
-            if ({REL}) sf += fr[sl] * x * x;
+            if ({EIG}) sf += fr[sl] * x * x;
         }}
         for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xFFFFFFFF, s, o);
-        if ({REL}) for (int o = 16; o > 0; o >>= 1) sf += __shfl_xor_sync(0xFFFFFFFF, sf, o);
+        if ({EIG}) for (int o = 16; o > 0; o >>= 1) sf += __shfl_xor_sync(0xFFFFFFFF, sf, o);
         sq[r] = s;
         sqf[r] = sf;
     }}
@@ -871,12 +876,14 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0, REL: int = 0)
         const bool live = r < rows;
         const float s = sq[r];
         float inv = s > 1.0e-8f ? 1.0f / sqrtf(s) : 0.0f;
-        if ({REL}) {{
+        if ({EIG}) {{
             float gmax = sqf[r];
             if (r < 3) {{
                 for (int i = 0; i < 3 && i < {MAXR}; i++) gmax = fmaxf(gmax, sqf[i]);
             }} else if (rows == 6) {{
                 for (int i = 3; i < 6 && i < {MAXR}; i++) gmax = fmaxf(gmax, sqf[i]);
+            }} else if (rows == 5) {{
+                for (int i = 3; i < 5 && i < {MAXR}; i++) gmax = fmaxf(gmax, sqf[i]);
             }}
             if (!(sqf[r] > tol2 * gmax)) inv = 0.0f;
         }}
@@ -990,7 +997,7 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0, REL: int = 0)
             connect_row_dir,
         )
 
-    name = f"closure_ds_rows_{KJ}_{MAXR}_{M_D}_{EIG}_{REL}"
+    name = f"closure_ds_rows_{KJ}_{MAXR}_{M_D}_{EIG}"
     ds_rows.__name__ = name
     ds_rows.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(ds_rows)
@@ -1002,15 +1009,8 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
     model = solver.model
     nk = solver._connect_count
     size = buf.size
-    basis = solver._connect_basis
-    rel_tol = 0.0 if basis == CONNECT_BASIS_WORLD else CONNECT_ROW_REL_TOL
-    # Eigenbasis code in the rows kernel: every group for "eig"; for "auto" only when a BALL or FIXED closure
-    # exists, since an all-REVOLUTE model takes its point rows from the hinge frame.
-    eig_mode = 0
-    if basis == CONNECT_BASIS_EIG:
-        eig_mode = 1
-    elif basis == CONNECT_BASIS_AUTO and bool((solver._connect_rows_np != 5).any()):
-        eig_mode = 2
+    eig = int(solver._connect_basis != CONNECT_BASIS_WORLD)
+    rel_tol = CONNECT_ROW_REL_TOL if eig else 0.0
     wp.launch(
         ds_connect_geometry,
         dim=nk * CONNECT_MAX_ROWS,
@@ -1042,13 +1042,12 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
             solver._articulation_ref_t,
             model.articulation_start,
             model.joint_child,
-            basis,
         ],
         outputs=[buf.geom_row, buf.geom_closure, solver._connect_at_midpoint],
         device=model.device,
     )
     wp.launch_tiled(
-        get_ds_rows_kernel(buf.KJ, buf.MAXR, buf.M_D, eig_mode, int(basis != CONNECT_BASIS_WORLD)),
+        get_ds_rows_kernel(buf.KJ, buf.MAXR, buf.M_D, eig),
         dim=[(nk + ROWS_WPB - 1) // ROWS_WPB],
         inputs=[
             nk,

@@ -83,7 +83,6 @@ from .implicit_velocity import (
     store_velocity_derivative_correction,
 )
 from .kernels import (
-    CONNECT_BASIS_AUTO,
     CONNECT_BASIS_EIG,
     CONNECT_BASIS_WORLD,
     CONNECT_MAX_ROWS,
@@ -1891,8 +1890,8 @@ class SolverSteel(SolverBase, CouplingInterface):
       child belongs to an articulation): three bilateral rows pin the joint's parent and
       child anchors together, a REVOLUTE closure adds two rows that keep the child's
       hinge axis on the parent's hinge line, and a FIXED (weld) closure adds three rows that
-      hold the two anchor frames' relative rotation at zero. ``closure_row_basis`` sets the directions of the
-      point rows and of a FIXED closure's rotation rows. A closure has no joint coordinate, so the
+      hold the two anchor frames' relative rotation at zero. ``closure_row_basis`` sets the directions of
+      these rows. A closure has no joint coordinate, so the
       limits, drive gains, damping, armature, velocity limit and
       :attr:`~newton.Control.joint_f` of a loop-closing REVOLUTE joint's DOF are ignored.
       The solver warns at construction, and on an eager joint or joint DOF notification,
@@ -2493,7 +2492,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         nesterov_momentum: bool | None = None,
         drive_stiffness_theta: float = 1.0,
         velocity_terms_theta: float = 0.0,
-        closure_row_basis: Literal["auto", "world", "eig"] = "auto",
+        closure_row_basis: Literal["eig", "world"] = "eig",
     ):
         """Create a Steel solver for a finalized model.
 
@@ -3154,24 +3153,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                 articulations whose input velocity is, bitwise, the one the previous step published; a written
                 velocity or a :meth:`reset` of their world drops it. Single free rigid bodies keep their own
                 gyroscopic update. Construction-only.
-            closure_row_basis: Directions of the three point rows of a loop-closing joint, and of the three
-                rotation rows of a FIXED closure. Each row is normalized, and a row whose norm is below ``1e-4``
-                is inert. ``"auto"`` (the default) builds a REVOLUTE closure's point rows along its live hinge
-                axis and the axis's two normals, and the point rows of a BALL or FIXED closure and the rotation rows
-                of a FIXED closure along the eigenvectors of the group's 3x3 Gram matrix ``R R^T`` (``R`` the
-                group's three world-axis rows over the articulation's DOFs). On a planar loop the out-of-plane
-                direction is then an exactly null row in every orientation of the loop, and it stays inert. In
-                ``"auto"`` and ``"eig"``, a row is also inert below ``1e-5`` of the largest row norm of its
-                group. ``"eig"`` uses the eigenbasis for every group, including REVOLUTE point rows. ``"world"``
-                builds the rows along the world axes. On a planar loop that tilts out of a world-axis plane, the
-                world-axis row normal to the plane then has a norm of the order of the tilt angle times the norm of
-                the in-plane rows. Normalization scales it into a near copy of an in-plane row, which makes the
-                closure's ``J H^-1 J^T`` singular, and an out-of-plane gap that the tree cannot close (float
-                rounding or an authored anchor offset ``dn``) turns into an in-plane miss of about
-                ``0.5 * baumgarte * dn / tan(tilt)``. ``"world"`` keeps the rows of earlier releases for
-                reproducing their results. REVOLUTE hinge-alignment rows are built from the hinge axis in every
-                basis. The basis applies to the matrix-free, pre-elimination and sparse direct closure rows, and
-                the closure forces in
+            closure_row_basis: Directions of a loop-closing joint's rows: its three point rows, a FIXED
+                closure's three rotation rows and a REVOLUTE closure's two hinge-alignment rows. Each row is
+                normalized, and a row whose norm is below ``1e-4`` is inert. ``"eig"`` (the default) builds each
+                group along the eigenvectors of its Gram matrix ``R R^T`` (``R`` the group's rows over the
+                articulation's DOFs, taken along the world axes or, for the hinge rows, the parent frame's two hinge
+                normals), and a row is also inert below ``1e-5`` of the largest row norm of its group. A direction
+                the tree cannot move the closure along is then an exactly null row in every orientation of the
+                loop, and it stays inert: the plane normal of a planar loop, or on a spatial loop such as a Sarrus
+                linkage a hinge normal that no joint of the loop turns. ``"world"`` builds the point and FIXED
+                rotation rows along the world axes and the hinge rows along the parent frame's hinge normals. Such a
+                row has a small but nonzero norm once the loop turns away from it, and normalization scales it into
+                a near copy of a live row, which makes the closure's ``J H^-1 J^T`` singular. An error that the tree
+                cannot correct (float rounding or an authored anchor offset ``dn``) then turns into a miss along
+                the live row: on a planar loop tilted by ``tilt`` out of a world-axis plane, an in-plane miss of
+                about ``0.5 * baumgarte * dn / tan(tilt)``. ``"world"`` keeps the rows of earlier releases for
+                reproducing their results. The basis applies to the matrix-free, pre-elimination and sparse direct
+                closure rows, and the closure forces in
                 :attr:`~newton.solvers.SolverBase.Observables.body_parent_f` use each row's direction. Other values
                 raise :class:`ValueError`. Construction-only.
 
@@ -3341,12 +3339,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 # NaN never compares equal, so the first step applies no delayed correction.
                 "qd_published": wp.full(dofs, float("nan"), dtype=wp.float32, device=model.device),
             }
-        if closure_row_basis not in ("auto", "world", "eig"):
-            raise ValueError(f"closure_row_basis must be 'auto', 'world' or 'eig', got {closure_row_basis!r}")
+        if closure_row_basis not in ("eig", "world"):
+            raise ValueError(f"closure_row_basis must be 'eig' or 'world', got {closure_row_basis!r}")
         self._closure_row_basis = closure_row_basis
-        self._connect_basis = {"auto": CONNECT_BASIS_AUTO, "world": CONNECT_BASIS_WORLD, "eig": CONNECT_BASIS_EIG}[
-            closure_row_basis
-        ]
+        self._connect_basis = CONNECT_BASIS_EIG if closure_row_basis == "eig" else CONNECT_BASIS_WORLD
         self._has_drive_rows = drive_mode == "rows" and model.joint_dof_count > 0
         # The fused clamp replaces the velocity-limit rows of driven DOFs, so it only
         # engages where both exist; an inf activation fraction disables velocity limits.
@@ -5960,16 +5956,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                             self._kinematic_dof_mask,
                             self._connect_slot,
                             self._connect_art,
-                            self._connect_joint,
-                            self._connect_body_p,
-                            self._connect_body_c,
                             self._connect_rows,
-                            model.joint_axis,
-                            model.joint_qd_start,
-                            model.joint_X_p,
-                            model.joint_X_c,
-                            state_in.body_q,
-                            basis,
                             CONNECT_ROW_REL_TOL,
                         ],
                         outputs=[

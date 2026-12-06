@@ -1538,7 +1538,7 @@ def test_mimic_held_at_low_iterations(test, device):
     rounding of the joint angles (about 6e-8 rad per ulp at 0.6 rad): within 16 ulp with world-axis closure rows, and
     within 64 ulp with the default rows, whose in-plane directions the elimination regularizes differently.
     """
-    for basis, bound in (("world", 1.0e-6), ("auto", 4.0e-6)):
+    for basis, bound in (("world", 1.0e-6), ("eig", 4.0e-6)):
         errors = []
         for enabled in (False, True):
             builder = _build_four_bar()
@@ -5015,7 +5015,7 @@ def check_tilted_closure_point_rows(test, device, closure, overrides=None):
     dn = 1.0e-4
     for tilt in _TILTS:
         orientation = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), tilt)
-        for basis in ("default", "eig", "world"):
+        for basis in ("default", "world"):
             with test.subTest(tilt=tilt, basis=basis):
                 kwargs = {} if basis == "default" else {"closure_row_basis": basis}
                 point, _, normal = _tilted_linkage_misses(device, closure, orientation, overrides, offset=dn, **kwargs)
@@ -5046,7 +5046,7 @@ def test_tilted_weld_closure_keeps_out_of_plane_error_out_of_plane(test, device,
     for tilt in _TILTS:
         # Local z (the plane normal) to (cos(tilt), 0, sin(tilt)); local x to (sin(tilt), 0, -cos(tilt)).
         orientation = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.5 * np.pi - tilt)
-        for basis in ("default", "eig", "world"):
+        for basis in ("default", "world"):
             with test.subTest(tilt=tilt, basis=basis, rows="rotation"):
                 kwargs = {} if basis == "default" else {"closure_row_basis": basis}
                 _, angular, normal = _tilted_linkage_misses(device, "fixed", orientation, overrides, twist=dr, **kwargs)
@@ -5061,10 +5061,10 @@ def test_tilted_weld_closure_keeps_out_of_plane_error_out_of_plane(test, device,
 def test_tumbling_revolute_closure_keeps_out_of_plane_error_out_of_plane(test, device, overrides=None):
     """A free planar four-bar closed by a REVOLUTE joint tumbles through every tilt; its in-plane rows stay solved.
 
-    The closure's anchors are ``dn`` apart along the hinge axis, which the tree cannot reach. With hinge-frame point
-    rows the in-plane miss of every step is what the same tumble shows without ``dn``, the convergence of the sweep;
-    world-axis rows turn ``dn`` into in-plane misses of up to ``0.5 * beta * dn / tan(tilt)`` at the small tilts the
-    tumble passes through.
+    The closure's anchors are ``dn`` apart along the hinge axis, which the tree cannot reach. With the default rows the
+    in-plane miss of every step is what the same tumble shows without ``dn``, the convergence of the sweep; world-axis
+    rows turn ``dn`` into in-plane misses of up to ``0.5 * beta * dn / tan(tilt)`` at the small tilts the tumble passes
+    through.
     """
     dn = 1.0e-4
 
@@ -5088,16 +5088,70 @@ def test_tumbling_revolute_closure_keeps_out_of_plane_error_out_of_plane(test, d
 
     reference = worst_in_plane(0.0)
     test.assertLess(worst_in_plane(dn), reference + 1.0e-3 * _BETA * dn)
-    test.assertLess(worst_in_plane(dn, closure_row_basis="eig"), reference + 1.0e-3 * _BETA * dn)
     test.assertGreater(worst_in_plane(dn, closure_row_basis="world"), 10.0 * _BETA * dn)
 
 
+def test_revolute_closure_keeps_an_unreachable_hinge_error_out_of_its_live_hinge_row(test, device, overrides=None):
+    """A REVOLUTE closure whose loop turns only one hinge normal leaves an authored misalignment about the other alone.
+
+    A fixed root carries the closure's parent on a hinge about y and, on a second hinge about y, a link that turns
+    the child about x; the REVOLUTE closure joins parent and child about y, and every joint axis and both anchors
+    pass through the origin. The loop can turn the child about y and about ``x' = Ry(psi) x``, ``psi`` the second
+    hinge's angle, but not about ``z' = Ry(psi) z``: a Sarrus linkage's cut hinge sees the same. The child's
+    anchor frame is turned ``dr`` about its z axis, a hinge misalignment about ``z'`` that the tree cannot correct.
+
+    The parent frame's two hinge normals (x and z) both read the one live rate about ``x'``, with weights ``cos psi``
+    and ``sin psi``; normalized, they are two copies of one row whose targets are ``-dr * tan(psi)`` and
+    ``dr / tan(psi)``, and their compromise turns the child about ``x'`` by up to ``beta * dr / tan(psi)`` per step.
+    In the hinge rows' eigenbasis the ``z'`` row is null and inert, and the ``x'`` row has no error, so the child does
+    not turn about ``x'``.
+    """
+    dr = 1.0e-4
+    for psi in (0.05, 0.3):
+        for basis in ("default", "world"):
+            with test.subTest(psi=psi, basis=basis):
+                b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                inertia = wp.mat33(np.eye(3) * 0.01)
+                y_axis = wp.vec3(0.0, 1.0, 0.0)
+                root = b.add_link(mass=1.0, inertia=inertia)
+                parent = b.add_link(mass=1.0, inertia=inertia)
+                link = b.add_link(mass=1.0, inertia=inertia)
+                child = b.add_link(mass=1.0, inertia=inertia)
+                joints = [
+                    b.add_joint_fixed(-1, root),
+                    b.add_joint_revolute(root, parent, axis=y_axis),
+                    b.add_joint_revolute(root, link, axis=y_axis),
+                    b.add_joint_revolute(link, child, axis=wp.vec3(1.0, 0.0, 0.0)),
+                ]
+                b.add_articulation(joints)
+                b.add_joint_revolute(
+                    parent,
+                    child,
+                    axis=y_axis,
+                    child_xform=wp.transform(wp.vec3(0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), dr)),
+                )
+                b.joint_q[1] = psi
+                model = b.finalize(device=device)
+                kwargs = {} if basis == "default" else {"closure_row_basis": basis}
+                with kernel_overrides(overrides or {}):
+                    solver = SolverSteel(model, iterations=32, baumgarte=_BETA, **kwargs)
+                state_0, state_1 = model.state(), model.state()
+                newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+                solver.step(state_0, state_1, model.control(), None, _DT)
+                turn = abs(float(state_1.joint_qd.numpy()[2])) * _DT  # about x' this step [rad]
+                if basis == "world":
+                    test.assertGreater(turn, 0.4 * _BETA * dr / np.tan(psi))
+                else:
+                    test.assertLess(turn, 1.0e-2 * _BETA * dr)
+
+
 def test_closure_row_basis_rejects_unknown_values(test, device):
-    """Construction rejects a closure row basis other than "auto", "world" and "eig"."""
+    """Construction rejects a closure row basis other than "eig" and "world"."""
     model = _build_four_bar().finalize(device=device)
-    test.assertEqual(SolverSteel(model).closure_row_basis, "auto")
-    with test.assertRaisesRegex(ValueError, "closure_row_basis"):
-        SolverSteel(model, closure_row_basis="hinge")
+    test.assertEqual(SolverSteel(model).closure_row_basis, "eig")
+    for value in ("auto", "hinge"):
+        with test.assertRaisesRegex(ValueError, "closure_row_basis"):
+            SolverSteel(model, closure_row_basis=value)
 
 
 _SPARSE_DIRECT = {"closure_direct_factor": "sparse", "closure_direct_eps": 1.0e-3}
@@ -5633,7 +5687,10 @@ def test_sparse_direct_contact_elim_matches_the_serial_sweep(test, device):
 
     The serial sweep at 256 iterations solves closure and contact rows together; elim solves the closures directly and
     sweeps the contact rows with responses through the closure factor. Through the landing the body origins agree to
-    2 mm (the serial sweep at 64 iterations is 0.5 mm off) and at rest to 0.1 mm. The four feet share the weight
+    2 mm (the serial sweep at 64 iterations is 0.5 mm off) and at rest to 0.2 mm, the sag of the direct solve's
+    regularization (``closure_direct_eps = 1e-4``) under the resting load: it scales with ``eps`` (about 1 mm at
+    ``1e-3``), and world-axis closure rows about halve it only because the tilted loop's out-of-plane row is a near copy of
+    an in-plane one, which counts that direction twice. The four feet share the weight
     indeterminately, so only their total impulse is compared (to 2%), and every foot must carry load: every contact
     row of every world is solved, including the first one past the closure rows. At rest the closure rows' impulses
     (1%) and ``body_parent_f`` (5%), medians over the resting steps, match too: they carry the closure's reaction to
@@ -5645,7 +5702,7 @@ def test_sparse_direct_contact_elim_matches_the_serial_sweep(test, device):
     np.testing.assert_array_equal(buf.status.numpy(), 0)
     deviation = np.linalg.norm(elim - serial, axis=2).max(axis=1)
     test.assertLess(deviation.max(), 2.0e-3)
-    test.assertLess(deviation[-1], 1.0e-4)
+    test.assertLess(deviation[-1], 2.0e-4)
     for w, (a, b) in enumerate(zip(elim_last["contact"], serial_last["contact"], strict=True)):
         test.assertEqual(len(a), 4, msg=f"world {w}")
         test.assertTrue(np.all(a > 0.0), msg=f"world {w}: {a}")
@@ -6682,6 +6739,7 @@ add_function_test(
     devices=get_cuda_test_devices(),
 )
 
+
 class TestSteelClosureRowBasis(unittest.TestCase):
     pass
 
@@ -6690,6 +6748,7 @@ for _name in (
     "test_tilted_ball_closure_keeps_out_of_plane_error_out_of_plane",
     "test_tilted_weld_closure_keeps_out_of_plane_error_out_of_plane",
     "test_tumbling_revolute_closure_keeps_out_of_plane_error_out_of_plane",
+    "test_revolute_closure_keeps_an_unreachable_hinge_error_out_of_its_live_hinge_row",
     "test_closure_row_basis_rejects_unknown_values",
 ):
     add_function_test(TestSteelClosureRowBasis, _name, globals()[_name], devices=get_test_devices())
@@ -6697,6 +6756,7 @@ for _name in (
     "test_tilted_ball_closure_keeps_out_of_plane_error_out_of_plane",
     "test_tilted_weld_closure_keeps_out_of_plane_error_out_of_plane",
     "test_tumbling_revolute_closure_keeps_out_of_plane_error_out_of_plane",
+    "test_revolute_closure_keeps_an_unreachable_hinge_error_out_of_its_live_hinge_row",
 ):
     add_function_test(
         TestSteelClosureRowBasis,
