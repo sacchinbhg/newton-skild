@@ -1236,6 +1236,43 @@ def test_rigid_velocity_limit_edits_follow_body_notifications(test, device):
         solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
 
 
+def test_unnotified_finite_rigid_velocity_limit_raises_on_step(test, device):
+    """Writing a first finite velocity limit without notification raises on eager step and flags captured replay."""
+    unbounded = _free_boxes(device, [(np.inf, np.inf)])
+    solver = SolverSteel(unbounded)
+    state_0, state_1 = unbounded.state(), unbounded.state()
+    ctrl = unbounded.control()
+    newton.eval_fk(unbounded, state_0.joint_q, state_0.joint_qd, state_0)
+
+    # Eager step raises ValueError for unnotified linear and angular limits, and recovers if restored to inf.
+    unbounded.steel.rigid_body_max_linear_velocity.fill_(0.5)
+    with test.assertRaisesRegex(ValueError, "velocity limits"):
+        solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    unbounded.steel.rigid_body_max_linear_velocity.fill_(np.inf)
+    solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+
+    unbounded.steel.rigid_body_max_angular_velocity.fill_(1.0)
+    with test.assertRaisesRegex(ValueError, "velocity limits"):
+        solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    unbounded.steel.rigid_body_max_angular_velocity.fill_(np.inf)
+    solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+
+    # Captured CUDA graph replay flags check_constraint_capacity() when a finite limit is written in place.
+    if wp.get_device(device).is_cuda:
+        with wp.ScopedCapture(device=device) as cap:
+            solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+        wp.capture_launch(cap.graph)
+        solver.check_constraint_capacity()
+        unbounded.steel.rigid_body_max_linear_velocity.fill_(0.5)
+        wp.capture_launch(cap.graph)
+        with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+            solver.check_constraint_capacity()
+        unbounded.steel.rigid_body_max_linear_velocity.fill_(np.inf)
+        solver.reset()
+        wp.capture_launch(cap.graph)
+        solver.check_constraint_capacity()
+
+
 class TestSteelVelocityLimitActivationFraction(unittest.TestCase):
     pass
 
@@ -1277,6 +1314,7 @@ for _func in (
     test_unbounded_rigid_velocity_limits_add_no_rows,
     test_one_finite_rigid_velocity_limit_adds_rows,
     test_rigid_velocity_limit_edits_follow_body_notifications,
+    test_unnotified_finite_rigid_velocity_limit_raises_on_step,
 ):
     add_function_test(TestSteelVelocityLimitActivationFraction, _func.__name__, _func, devices=get_test_devices())
 
