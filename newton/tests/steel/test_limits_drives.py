@@ -1268,7 +1268,7 @@ def test_unnotified_finite_rigid_velocity_limit_raises_on_step(test, device):
         with test.assertRaisesRegex(RuntimeError, "velocity limits"):
             solver.check_constraint_capacity()
         unbounded.steel.rigid_body_max_linear_velocity.fill_(np.inf)
-        solver.reset()
+        solver.reset(state_0)
         wp.capture_launch(cap.graph)
         solver.check_constraint_capacity()
 
