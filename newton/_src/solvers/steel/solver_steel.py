@@ -2155,7 +2155,6 @@ class SolverSteel(SolverBase, CouplingInterface):
     enable_bilateral_preelimination = _ConstructionOption()
     bilateral_preelimination_include_mimics = _ConstructionOption()
     parallel_tree = _ConstructionOption()
-    parallel_tree_ab_factor_max_articulations = _ConstructionOption()
     shared_articulation_model = _ConstructionOption()
     use_parallel_streams = _ConstructionOption()
     double_buffer = _ConstructionOption()
@@ -2427,7 +2426,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         enable_bilateral_preelimination: bool = False,
         bilateral_preelimination_include_mimics: bool = True,
         parallel_tree: bool = False,
-        parallel_tree_ab_factor_max_articulations: int | None = None,
         shared_articulation_model: bool = True,
         reuse_kinematics: bool = False,
         use_parallel_streams: bool = False,
@@ -2692,12 +2690,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 articulations, models whose joints are not ordered parent before child, and CPU
                 devices keep the serial traversal. Broad trees can benefit; narrow trees can be
                 slower, so measure the full step before enabling it.
-            parallel_tree_ab_factor_max_articulations: With ``parallel_tree``, factor the
-                articulations of one DOF count over their trees only while there are at most this
-                many of them; more keep the serial articulated-body factor, one thread per
-                articulation, whose fuller warps are faster once the articulations fill the device.
-                The tree tau solve is unaffected, and both factors give the same result bit for bit.
-                ``None`` (default) always uses the tree factor. Must be non-negative.
             shared_articulation_model: Read the model layout of replicated articulations once for
                 all of them. ``True`` (default) turns this on whenever every articulation shares one
                 layout and keeps the per-articulation kernels otherwise; ``False`` always keeps the
@@ -3616,7 +3608,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._setup_passive_joint_forces(model)
         self._compute_world_response_dof_mapping(model)
         self._parallel_tree = bool(parallel_tree)
-        ab_cap = parallel_tree_ab_factor_max_articulations
+        ab_cap = self._kernel_overrides.get("parallel_tree_ab_factor_max_articulations")
         if ab_cap is not None:
             if isinstance(ab_cap, bool) or int(ab_cap) != ab_cap or ab_cap < 0:
                 raise ValueError(

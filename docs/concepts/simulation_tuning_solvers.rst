@@ -260,7 +260,6 @@ repository examples spend tuning effort, not a shared solver API.
        ``contact_speculative_scale``, ``contact_gap_gate``,
        ``contact_torsion_device``,
        ``contact_compliance``, ``parallel_tree``,
-       ``parallel_tree_ab_factor_max_articulations``,
        ``shared_articulation_model``, ``enable_sleeping``,
        ``sleep_linear_threshold``, ``sleep_angular_threshold``,
        ``sleep_quiet_time``, ``sleep_skip_constraints``,
@@ -419,11 +418,8 @@ repository examples spend tuning effort, not a shared solver API.
        keep the dense factors;
        ``parallel_tree`` traverses independent tree branches in parallel and is
        worth measuring on broad trees such as hands and on articulations with
-       many loop closures, whose spanning tree it traverses. With many worlds,
-       ``parallel_tree_ab_factor_max_articulations`` keeps the serial
-       articulated-body factor once the articulations fill the device; both
-       factors give the same result bit for bit. When every articulation is a
-       copy of one layout, forward kinematics and the loop closures'
+       many loop closures, whose spanning tree it traverses. When every
+       articulation is a copy of one layout, forward kinematics and the loop closures'
        root-relative poses read that layout, and while the copies match their
        joint frames and body inertial data, once per warp
        (``shared_articulation_model``, on by default; ``False`` turns it off);

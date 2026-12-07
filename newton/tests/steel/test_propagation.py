@@ -2939,15 +2939,19 @@ def _build_looped_fingers(device="cpu", *, worlds=2, free_root=False):
 
 
 class TestSteelTreePlan(unittest.TestCase):
-    def test_ab_factor_cap_is_keyword_only_and_validated(self):
-        """Default to no cap and reject values that are not non-negative integers."""
-        parameter = inspect.signature(SolverSteel.__init__).parameters["parallel_tree_ab_factor_max_articulations"]
-        self.assertIsNone(parameter.default)
-        self.assertEqual(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
+    def test_ab_factor_cap_is_a_validated_kernel_override(self):
+        """Keep the cap out of the constructor, default to no cap and reject overrides that are not
+        non-negative integers."""
+        self.assertNotIn("parallel_tree_ab_factor_max_articulations", inspect.signature(SolverSteel).parameters)
         model = _build_fingers(articulations=2)
+        self.assertIsNone(SolverSteel(model)._parallel_tree_ab_factor_max_articulations)
         for value in (-1, 1.5, True):
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "non-negative integer"):
-                SolverSteel(model, parallel_tree_ab_factor_max_articulations=value)
+            with (
+                self.subTest(value=value),
+                kernel_overrides({"parallel_tree_ab_factor_max_articulations": value}),
+                self.assertRaisesRegex(ValueError, "non-negative integer"),
+            ):
+                SolverSteel(model)
 
     def test_parallel_tree_is_keyword_only_and_defaults_to_serial(self):
         """Require an explicit keyword-only opt-in."""
@@ -3400,10 +3404,8 @@ def test_tree_ab_factor_cap_keeps_the_serial_factor(test, device):
     model = _build_looped_fingers(device, worlds=3)
     outputs = {}
     for cap in (None, 3, 2, 0):
-        with kernel_overrides({"mass_solve": "articulated_body"}):
-            solver = _solver(
-                model, enabled=True, articulation_constraint_max=64, parallel_tree_ab_factor_max_articulations=cap
-            )
+        with kernel_overrides({"mass_solve": "articulated_body", "parallel_tree_ab_factor_max_articulations": cap}):
+            solver = _solver(model, enabled=True, articulation_constraint_max=64)
         test.assertTrue(solver._ab_tree_launches_by_size)
         state, following = model.state(), model.state()
         newton.eval_fk(model, state.joint_q, state.joint_qd, state)
