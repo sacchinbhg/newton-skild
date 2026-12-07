@@ -3544,6 +3544,68 @@ def test_shared_model_follows_model_edits(test, device):
             _shared_model_sources(test, shared, own=False)
 
 
+def _build_jointless_parent_loop(device, worlds=2):
+    """Build a hanging parallelogram whose second pivot is a massless link that no joint moves.
+
+    The root link hangs from the world and carries the coupler and a side branch; the second link hangs
+    from the jointless link, whose body index lies between the articulation's bodies, and a BALL closure
+    joins the coupler to it. Each world is a spaced copy.
+    """
+    template = newton.ModelBuilder()
+    inertia = wp.mat33(0.01, 0.0, 0.0, 0.0, 0.02, 0.0, 0.0, 0.0, 0.03)
+    root = template.add_link(mass=1.0, inertia=inertia, com=wp.vec3(0.0, 0.0, -0.2))
+    pivot = template.add_link(mass=0.0, xform=wp.transform(wp.vec3(0.4, 0.0, 1.0), wp.quat_identity()))
+    coupler = template.add_link(mass=0.5, inertia=inertia, com=wp.vec3(0.2, 0.0, 0.0))
+    branch = template.add_link(mass=0.3, inertia=inertia, com=wp.vec3(0.0, 0.0, -0.1))
+    follower = template.add_link(mass=1.0, inertia=inertia, com=wp.vec3(0.0, 0.0, -0.2))
+
+    def revolute(parent, child, offset):
+        return template.add_joint_revolute(
+            parent, child, axis=newton.Axis.Y, parent_xform=wp.transform(wp.vec3(*offset), wp.quat_identity())
+        )
+
+    template.add_articulation(
+        [
+            revolute(-1, root, (0.0, 0.0, 1.0)),
+            revolute(root, coupler, (0.0, 0.0, -0.4)),
+            revolute(root, branch, (0.0, 0.0, -0.1)),
+            revolute(pivot, follower, (0.0, 0.0, 0.0)),
+        ]
+    )
+    template.add_joint_ball(
+        coupler,
+        follower,
+        parent_xform=wp.transform(wp.vec3(0.4, 0.0, 0.0), wp.quat_identity()),
+        child_xform=wp.transform(wp.vec3(0.0, 0.0, -0.4), wp.quat_identity()),
+    )
+    builder = newton.ModelBuilder()
+    builder.replicate(template, worlds, spacing=(2.0, 0.0, 0.0))
+    model = builder.finalize(device=device)
+    model.joint_q.assign(np.linspace(-0.2, 0.3, model.joint_coord_count, dtype=np.float32))
+    return model
+
+
+def test_shared_model_skips_parents_outside_the_articulation(test, device):
+    """Keep the per-articulation kernels when a joint's parent is not moved by the articulation's own joints.
+
+    The per-articulation closure poses take such a parent in world coordinates; the shared layout would read
+    a relative pose that no articulation writes, even though the parent's index lies inside the copy's body
+    range. Every stage-1 output and closure pose must match ``shared_articulation_model=False`` bit for bit.
+    """
+    model = _build_jointless_parent_loop(device)
+    for parallel in _shared_model_variants(device):
+        with test.subTest(parallel_tree=parallel):
+            solvers = []
+            for value in (False, None):
+                solver = SolverSteel(model, iterations=8, parallel_tree=parallel, shared_articulation_model=value)
+                solver._prepare_augmented_state(model.state())
+                solvers.append(solver)
+            test.assertTrue(solvers[1]._connect_count)
+            expected = _shared_model_pass_outputs(solvers[0], model)
+            _assert_same_outputs(test, _shared_model_pass_outputs(solvers[1], model), expected, "default")
+            test.assertIsNone(solvers[1]._shared_model)
+
+
 def test_shared_model_turns_on_for_one_layout(test, device):
     """Share the layout by default and with ``True`` when every articulation copies it; keep the
     per-articulation kernels with ``False`` or when the articulations' layouts differ."""
@@ -3573,6 +3635,7 @@ for _name in (
     "test_shared_model_matches_per_articulation_bitwise",
     "test_shared_model_follows_model_edits",
     "test_shared_model_turns_on_for_one_layout",
+    "test_shared_model_skips_parents_outside_the_articulation",
 ):
     add_function_test(TestSteelSharedModel, _name, globals()[_name], devices=get_test_devices())
 
