@@ -401,6 +401,9 @@ class DirectSparseBuffers:
         if self.dense_lanes not in (1, 2, 4, 8, 16, 32):
             raise ValueError("closure_dd_lanes must be one of 1, 2, 4, 8, 16, 32")
         self.dense_key = None
+        # The dense kernel stores only the factor's fill pattern; False stores the whole triangle (same outputs bit
+        # for bit), the reference the tests compare it with.
+        self.dense_pattern = True
         self.info = {
             "n": D,
             "nnz": p.nnz,
