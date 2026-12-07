@@ -422,12 +422,12 @@ repository examples spend tuning effort, not a shared solver API.
        many loop closures, whose spanning tree it traverses. With many worlds,
        ``parallel_tree_ab_factor_max_articulations`` keeps the serial
        articulated-body factor once the articulations fill the device; both
-       factors give the same result bit for bit. For replicated articulations,
-       ``shared_articulation_model`` reads their shared layout, joint frames
-       and body inertial data once per warp in forward kinematics and the loop
-       closures' root-relative poses, which helps once the per-world copies of
-       that data no longer fit in the L2 cache; results are bitwise unchanged.
-       The opt-in
+       factors give the same result bit for bit. When every articulation is a
+       copy of one layout, forward kinematics and the loop closures'
+       root-relative poses read that layout, and while the copies match their
+       joint frames and body inertial data, once per warp
+       (``shared_articulation_model``, on by default; ``False`` turns it off);
+       results are bitwise unchanged. The opt-in
        ``reuse_kinematics`` (off by default) carries the kinematics a step
        publishes into the next step on CUDA when none of the restrictions in
        the option's docstring apply (gradients, joint velocity limits, sleeping,

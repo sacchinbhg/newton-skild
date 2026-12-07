@@ -3475,13 +3475,13 @@ def test_shared_model_matches_per_articulation_bitwise(test, device):
     """Match the per-articulation forward kinematics, inverse dynamics and closure poses bit for bit.
 
     The worlds are spaced apart, so the copies' root frames differ (REVOLUTE root) or their root coordinates
-    do (FREE root); the serial and the tree traversal both read the first articulation's model data.
+    do (FREE root); the serial and the tree traversal both read the first articulation's model data by default.
     """
     for free_root, parallel in itertools.product((False, True), _shared_model_variants(device)):
         with test.subTest(free_root=free_root, parallel_tree=parallel):
             model = _build_looped_fingers(device, worlds=3, free_root=free_root)
             baseline, shared = (
-                _solver(model, enabled=parallel, shared_articulation_model=value) for value in (False, True)
+                _solver(model, enabled=parallel, shared_articulation_model=value) for value in (False, None)
             )
             test.assertIsNone(baseline._shared_model)
             test.assertIsNotNone(shared._shared_model)
@@ -3501,7 +3501,7 @@ def test_shared_model_follows_model_edits(test, device):
     for parallel in _shared_model_variants(device):
         with test.subTest(parallel_tree=parallel):
             model = _build_looped_fingers(device, worlds=3)
-            solvers = [_solver(model, enabled=parallel, shared_articulation_model=value) for value in (False, True)]
+            solvers = [_solver(model, enabled=parallel, shared_articulation_model=value) for value in (False, None)]
             shared = solvers[1]
             starts = model.articulation_start.numpy()
             last_body = int(model.joint_child.numpy()[starts[2] + 2])
@@ -3544,28 +3544,35 @@ def test_shared_model_follows_model_edits(test, device):
             _shared_model_sources(test, shared, own=False)
 
 
-def test_shared_model_requires_one_layout(test, device):
-    """Keep the per-articulation kernels when the option is off or the articulations' layouts differ."""
+def test_shared_model_turns_on_for_one_layout(test, device):
+    """Share the layout by default and with ``True`` when every articulation copies it; keep the
+    per-articulation kernels with ``False`` or when the articulations' layouts differ."""
     model = _build_fingers(device, articulations=3)
+    test.assertIsNotNone(SolverSteel(model)._shared_model)
     test.assertIsNotNone(SolverSteel(model, shared_articulation_model=True)._shared_model)
-    test.assertIsNone(SolverSteel(model)._shared_model)
+    test.assertIsNone(SolverSteel(model, shared_articulation_model=False)._shared_model)
     for options in ({"ragged": True}, {"include_chain": True}):
         with test.subTest(**options):
             model = _build_fingers(device, articulations=3, **options)
-            test.assertIsNone(SolverSteel(model, shared_articulation_model=True)._shared_model)
+            for value in (None, True):
+                test.assertIsNone(SolverSteel(model, shared_articulation_model=value)._shared_model)
 
 
 class TestSteelSharedModel(unittest.TestCase):
-    def test_shared_model_is_keyword_only_and_off_by_default(self):
+    def test_shared_model_is_keyword_only_and_automatic_by_default(self):
         parameter = inspect.signature(SolverSteel.__init__).parameters["shared_articulation_model"]
-        self.assertIs(parameter.default, False)
+        self.assertIsNone(parameter.default)
         self.assertEqual(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
+        model = _build_fingers(articulations=2)
+        for value in (0, 1, "auto"):
+            with self.subTest(value=value), self.assertRaisesRegex(TypeError, "None, True or False"):
+                SolverSteel(model, shared_articulation_model=value)
 
 
 for _name in (
     "test_shared_model_matches_per_articulation_bitwise",
     "test_shared_model_follows_model_edits",
-    "test_shared_model_requires_one_layout",
+    "test_shared_model_turns_on_for_one_layout",
 ):
     add_function_test(TestSteelSharedModel, _name, globals()[_name], devices=get_test_devices())
 
