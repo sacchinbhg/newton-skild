@@ -9951,7 +9951,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         input, while a failing eager step raised from :meth:`step`. Torsion rows dropped for
         capacity are a capacity loss of their worlds. With ``contact_compliance``,
         also raises if a captured step rejected its compliant contacts since the last :meth:`reset`;
-        discard the output of the replays since the last check.
+        discard the output of the replays since the last check. Also raises if a captured step saw
+        a finite positive ``steel:rigid_body_max_linear_velocity`` or
+        ``steel:rigid_body_max_angular_velocity`` on a solver constructed without velocity-limit slots;
+        reconstruct the solver with a finite limit (or restore unbounded limits and :meth:`reset`).
 
         Reads the status on the host, so call it outside CUDA graph capture, for example at
         an observation boundary. Kernels can read :attr:`constraint_overflow` directly without
