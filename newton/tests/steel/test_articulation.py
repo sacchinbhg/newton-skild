@@ -5822,10 +5822,13 @@ def _packed_sweeps(test, G, record=None):
 
     Both launches start from the same velocities and impulses; the packed one runs last, so the step continues from
     it. ``record`` collects the per-world velocity changes and impulses of both launches and the status counters.
+    Each sweep must be one tiled launch of ``ceil(W / g)`` warps for ``W`` worlds at ``g`` worlds per warp, so a
+    sweep that ignores the packing fails here rather than solving the same rows one world per warp.
     """
     from newton._src.solvers.steel import closure_direct_compact  # noqa: PLC0415
 
     original = closure_direct_compact.launch_sweeps
+    launch_tiled = wp.launch_tiled
 
     def run(s, rhs, iterations, friction_start_iteration):
         buf = s._closure_direct_sparse
@@ -5837,7 +5840,15 @@ def _packed_sweeps(test, G, record=None):
                 getattr(s, k).assign(v)
             buf.status.assign(status)
             buf.compact_g = g
-            original(s, rhs, iterations, friction_start_iteration)
+            dims = []
+
+            def recorded(*args, dims=dims, **kwargs):
+                dims.append(list(kwargs["dim"] if "dim" in kwargs else args[1]))
+                return launch_tiled(*args, **kwargs)
+
+            with mock.patch.object(wp, "launch_tiled", recorded):
+                original(s, rhs, iterations, friction_start_iteration)
+            test.assertEqual(dims, [[-(-buf.W // g)]], msg=f"G={g} sweep launch over {buf.W} worlds")
             out[g] = {k: getattr(s, k).numpy().astype(np.float64) for k in before}
             out[g]["_v_out"] -= before["_v_out"]
             out[g]["status"] = buf.status.numpy()
@@ -5855,7 +5866,8 @@ def test_packed_contact_sweep_matches_the_unpacked_sweep(test, device):
     per warp (8 lanes each) and with 16 (2 lanes each). A contact row's support is at most 8 DOFs, one per lane at 8
     lanes, so the sub-warp sums add the same nonzero terms in the same order: velocities, impulses and status are
     bitwise equal. At 2 lanes the sums group the terms differently and agree to float32 rounding: velocity changes
-    to 1e-5 and impulses to 1e-4, relative to their largest entry, with equal status.
+    to 1e-5 and impulses to 1e-4, relative to their largest entry, with equal status. Every packed sweep launches
+    ``ceil(W / G)`` warps.
     """
     from newton._src.solvers.steel import closure_direct_compact  # noqa: PLC0415
 
