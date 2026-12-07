@@ -260,7 +260,8 @@ repository examples spend tuning effort, not a shared solver API.
        ``contact_speculative_scale``, ``contact_gap_gate``,
        ``contact_torsion_device``,
        ``contact_compliance``, ``parallel_tree``,
-       ``parallel_tree_ab_factor_max_articulations``, ``enable_sleeping``,
+       ``parallel_tree_ab_factor_max_articulations``,
+       ``shared_articulation_model``, ``enable_sleeping``,
        ``sleep_linear_threshold``, ``sleep_angular_threshold``,
        ``sleep_quiet_time``, ``sleep_skip_constraints``,
        ``articulated_contact_response``, ``propagation_same_articulation_rows``,
@@ -421,7 +422,12 @@ repository examples spend tuning effort, not a shared solver API.
        many loop closures, whose spanning tree it traverses. With many worlds,
        ``parallel_tree_ab_factor_max_articulations`` keeps the serial
        articulated-body factor once the articulations fill the device; both
-       factors give the same result bit for bit. The opt-in
+       factors give the same result bit for bit. For replicated articulations,
+       ``shared_articulation_model`` reads their shared layout, joint frames
+       and body inertial data once per warp in forward kinematics and the loop
+       closures' root-relative poses, which helps once the per-world copies of
+       that data no longer fit in the L2 cache; results are bitwise unchanged.
+       The opt-in
        ``reuse_kinematics`` (off by default) carries the kinematics a step
        publishes into the next step on CUDA when none of the restrictions in
        the option's docstring apply (gradients, joint velocity limits, sleeping,

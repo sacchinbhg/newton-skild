@@ -35,6 +35,7 @@ from newton._src.solvers.steel.solver_steel import (
 from newton.solvers import SolverSteel
 from newton.tests.steel._fixtures import (
     CONTACT_MAX,
+    POISON,
     _build_branched_model,
     _build_contact_model,
     _build_model,
@@ -2876,26 +2877,31 @@ def _tree_ends(model):
     return model.articulation_start.numpy()[1:]
 
 
-def _build_looped_fingers(device="cpu", *, worlds=2):
+def _build_looped_fingers(device="cpu", *, worlds=2, free_root=False):
     """Build a palm with four three-link fingers per world, whose fingertips are closed by loop joints.
 
     Each finger starts with a BALL joint, so the tree has 1- and 3-DOF joints. Neighbouring fingertips are
     joined by BALL closures and the last tip to the palm by a REVOLUTE closure. The closure anchors need
-    not coincide: the tests compare single passes, not trajectories.
+    not coincide: the tests compare single passes, not trajectories. The palm hangs from a REVOLUTE
+    joint, or with ``free_root`` from a FREE joint; the worlds are spaced apart either way.
     """
     template = newton.ModelBuilder(gravity=(0.7, -1.2, -9.1))
     inertia = wp.mat33(0.3, 0.02, 0.01, 0.02, 0.4, 0.03, 0.01, 0.03, 0.5)
     palm = template.add_link(mass=1.0, inertia=inertia, com=wp.vec3(0.03, -0.02, 0.01))
-    joints = [
-        template.add_joint_revolute(
-            parent=-1,
-            child=palm,
-            axis=newton.Axis.Z,
-            parent_xform=wp.transform(wp.vec3(0.0, -0.3, 0.8), wp.quat_rpy(0.2, -0.1, 0.3)),
-            target_ke=40.0,
-            target_kd=2.0,
-        )
-    ]
+    root_xform = wp.transform(wp.vec3(0.0, -0.3, 0.8), wp.quat_rpy(0.2, -0.1, 0.3))
+    if free_root:
+        joints = [template.add_joint_free(parent=-1, child=palm, parent_xform=root_xform)]
+    else:
+        joints = [
+            template.add_joint_revolute(
+                parent=-1,
+                child=palm,
+                axis=newton.Axis.Z,
+                parent_xform=root_xform,
+                target_ke=40.0,
+                target_kd=2.0,
+            )
+        ]
     tips = []
     for finger in range(4):
         parent = palm
@@ -3418,6 +3424,150 @@ def test_tree_ab_factor_cap_keeps_the_serial_factor(test, device):
     for cap in (3, 2, 0):
         for name, value in outputs[None].items():
             np.testing.assert_array_equal(outputs[cap][name], value, err_msg=f"cap {cap}: {name}")
+
+
+def _shared_model_pass_outputs(solver, model):
+    """Run stage 1 and the root-relative closure poses from a poisoned state; return their outputs as host arrays."""
+    state, following = model.state(), model.state()
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    fields = _dynamics_fields(solver, state)
+    _poison(fields, keep=("body_q",))
+    # Loop-closing joints' DOF slots are written by neither pass.
+    solver._joint_tau.fill_(POISON)
+    solver._body_ft_s.fill_(POISON)
+    solver._fk_id_valid.zero_()
+    _run_stage1(solver, state, following)
+    out = {name: array.numpy().copy() for name, array in fields.items()}
+    out["_body_ft_s"] = solver._body_ft_s.numpy().copy()
+    out["_joint_tau"] = solver._joint_tau.numpy().copy()
+    if solver._connect_count:
+        solver._body_rel_t.fill_(POISON)
+        solver._articulation_ref_t.fill_(POISON)
+        solver._launch_body_relative_poses(state)
+        out["_body_rel_t"] = solver._body_rel_t.numpy().copy()
+        out["_articulation_ref_t"] = solver._articulation_ref_t.numpy().copy()
+    return out
+
+
+def _assert_same_outputs(test, actual, expected, label):
+    test.assertEqual(actual.keys(), expected.keys())
+    for name, value in expected.items():
+        np.testing.assert_array_equal(actual[name], value, err_msg=f"{label}: {name}")
+
+
+def _shared_model_sources(test, solver, own):
+    """Assert that every articulation reads articulation 0's model data, or with ``own`` its own."""
+    shared = solver._shared_model
+    for base, source in (("joint_base", "source_joint"), ("body_base", "source_body")):
+        bases = shared[base].numpy()
+        expected = bases if own else np.full_like(bases, bases[0])
+        np.testing.assert_array_equal(shared[source].numpy(), expected, err_msg=source)
+
+
+def _shared_model_variants(device):
+    variants = [False]
+    if wp.get_device(device).is_cuda:
+        variants.append(True)
+    return variants
+
+
+def test_shared_model_matches_per_articulation_bitwise(test, device):
+    """Match the per-articulation forward kinematics, inverse dynamics and closure poses bit for bit.
+
+    The worlds are spaced apart, so the copies' root frames differ (REVOLUTE root) or their root coordinates
+    do (FREE root); the serial and the tree traversal both read the first articulation's model data.
+    """
+    for free_root, parallel in itertools.product((False, True), _shared_model_variants(device)):
+        with test.subTest(free_root=free_root, parallel_tree=parallel):
+            model = _build_looped_fingers(device, worlds=3, free_root=free_root)
+            baseline, shared = (
+                _solver(model, enabled=parallel, shared_articulation_model=value) for value in (False, True)
+            )
+            test.assertIsNone(baseline._shared_model)
+            test.assertIsNotNone(shared._shared_model)
+            test.assertEqual(shared._shared_model["tree"] is not None, parallel)
+            test.assertTrue(shared._connect_count)
+            _shared_model_sources(test, shared, own=False)
+            expected = _shared_model_pass_outputs(baseline, model)
+            _assert_same_outputs(test, _shared_model_pass_outputs(shared, model), expected, "shared")
+
+
+def test_shared_model_follows_model_edits(test, device):
+    """Switch to each articulation's own data when a copy's frames or inertia differ, and back when they match.
+
+    Edits to the root frame, which places each copy, keep the shared data. The CUDA variant replays a captured
+    notification after in-place edits.
+    """
+    for parallel in _shared_model_variants(device):
+        with test.subTest(parallel_tree=parallel):
+            model = _build_looped_fingers(device, worlds=3)
+            solvers = [_solver(model, enabled=parallel, shared_articulation_model=value) for value in (False, True)]
+            shared = solvers[1]
+            starts = model.articulation_start.numpy()
+            last_body = int(model.joint_child.numpy()[starts[2] + 2])
+            mass = model.body_mass.numpy().copy()
+            X_c = model.joint_X_c.numpy().copy()
+            X_p = model.joint_X_p.numpy().copy()
+            flags = newton.ModelFlags
+            edits = (
+                ("mass", model.body_mass, mass, last_body, flags.BODY_INERTIAL_PROPERTIES, True),
+                ("child frame", model.joint_X_c, X_c, starts[2] + 3, flags.JOINT_PROPERTIES, True),
+                ("root frame", model.joint_X_p, X_p, starts[1], flags.JOINT_PROPERTIES, False),
+            )
+            for label, array, original, index, flag, own in edits:
+                edited = original.copy()
+                if edited.ndim == 2:
+                    edited[index, :3] += 0.125
+                else:
+                    edited[index] *= 1.25
+                array.assign(edited)
+                for solver in solvers:
+                    solver.notify_model_changed(flag)
+                _shared_model_sources(test, shared, own=own)
+                expected = _shared_model_pass_outputs(solvers[0], model)
+                _assert_same_outputs(test, _shared_model_pass_outputs(shared, model), expected, label)
+                array.assign(original)
+                for solver in solvers:
+                    solver.notify_model_changed(flag)
+                _shared_model_sources(test, shared, own=False)
+            if not wp.get_device(device).is_cuda:
+                continue
+            with wp.ScopedCapture(device) as capture:
+                shared.notify_model_changed(flags.BODY_INERTIAL_PROPERTIES)
+            edited = mass.copy()
+            edited[last_body] *= 2.0
+            model.body_mass.assign(edited)
+            wp.capture_launch(capture.graph)
+            _shared_model_sources(test, shared, own=True)
+            model.body_mass.assign(mass)
+            wp.capture_launch(capture.graph)
+            _shared_model_sources(test, shared, own=False)
+
+
+def test_shared_model_requires_one_layout(test, device):
+    """Keep the per-articulation kernels when the option is off or the articulations' layouts differ."""
+    model = _build_fingers(device, articulations=3)
+    test.assertIsNotNone(SolverSteel(model, shared_articulation_model=True)._shared_model)
+    test.assertIsNone(SolverSteel(model)._shared_model)
+    for options in ({"ragged": True}, {"include_chain": True}):
+        with test.subTest(**options):
+            model = _build_fingers(device, articulations=3, **options)
+            test.assertIsNone(SolverSteel(model, shared_articulation_model=True)._shared_model)
+
+
+class TestSteelSharedModel(unittest.TestCase):
+    def test_shared_model_is_keyword_only_and_off_by_default(self):
+        parameter = inspect.signature(SolverSteel.__init__).parameters["shared_articulation_model"]
+        self.assertIs(parameter.default, False)
+        self.assertEqual(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
+
+
+for _name in (
+    "test_shared_model_matches_per_articulation_bitwise",
+    "test_shared_model_follows_model_edits",
+    "test_shared_model_requires_one_layout",
+):
+    add_function_test(TestSteelSharedModel, _name, globals()[_name], devices=get_test_devices())
 
 
 class TestSteelTreeExecution(unittest.TestCase):
