@@ -2428,7 +2428,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         bilateral_preelimination_include_mimics: bool = True,
         parallel_tree: bool = False,
         parallel_tree_ab_factor_max_articulations: int | None = None,
-        shared_articulation_model: bool | None = None,
+        shared_articulation_model: bool = True,
         reuse_kinematics: bool = False,
         use_parallel_streams: bool = False,
         double_buffer: bool = False,
@@ -2699,22 +2699,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                 The tree tau solve is unaffected, and both factors give the same result bit for bit.
                 ``None`` (default) always uses the tree factor. Must be non-negative.
             shared_articulation_model: Read the model layout of replicated articulations once for
-                all of them. ``None`` (default) and ``True`` turn this on whenever the articulations
-                share one layout; ``False`` keeps the per-articulation kernels. The layout is the
-                joint count, types, DOF dimensions, parents and children, and coordinate and DOF
-                offsets, relative to the articulation's first joint, body, coordinate and DOF. With
-                it, forward kinematics and the root-relative poses of loop closures read the layout
-                once for all articulations, in the serial traversal and in ``parallel_tree`` when
-                every articulation is in one tree group. While every articulation's joint frames,
-                body COM, mass, inertia and gravity flag equal the first one's bit for bit, those
-                are read from the first articulation too, so the threads of a warp read one address
-                and only the state is per world. The root joint's parent frame, which places each
-                copy, and the joint axes stay per articulation. Joint, body and body-inertial
-                notifications re-compare the copies on the device, also inside CUDA graph capture,
-                so per-world edits such as mass randomization switch every articulation back to its
-                own data. Results match the per-articulation kernels bit for bit, so the option only
-                changes speed. Models whose articulations differ in layout keep the
-                per-articulation kernels.
+                all of them. ``True`` (default) turns this on whenever every articulation shares one
+                layout and keeps the per-articulation kernels otherwise; ``False`` always keeps the
+                per-articulation kernels. The layout is the joint count, types, DOF dimensions,
+                parents and children, and coordinate and DOF offsets, relative to the articulation's
+                first joint, body, coordinate and DOF; the root joint's parent must be the world and
+                every other parent the world or a body moved by one of the articulation's own joints.
+                With it, forward kinematics and the root-relative poses of loop closures read the
+                layout once for all articulations, in the serial traversal and in ``parallel_tree``
+                when every articulation is in one tree group. While every articulation's joint
+                frames, body COM, mass, inertia and gravity flag equal the first one's bit for bit,
+                those are read from the first articulation too, so the threads of a warp read one
+                address and only the state is per world. The root joint's parent frame, which places each copy, and the
+                joint axes stay per articulation. Joint, body and body-inertial notifications
+                re-compare the copies on the device, also inside CUDA graph capture, so per-world
+                edits such as mass randomization switch every articulation back to its own data.
+                Results match the per-articulation kernels bit for bit, so the option only changes
+                speed.
             reuse_kinematics: Opt in to carrying the kinematics and inverse-dynamics terms the solver
                 forms when it publishes a step's body state into the next step, instead of re-deriving
                 them from the joint coordinates. The carry runs on CUDA only and stays off with
@@ -3623,8 +3624,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
             ab_cap = int(ab_cap)
         self._parallel_tree_ab_factor_max_articulations = ab_cap
-        if shared_articulation_model is not None and not isinstance(shared_articulation_model, bool):
-            raise TypeError(f"shared_articulation_model must be None, True or False, got {shared_articulation_model!r}")
+        if not isinstance(shared_articulation_model, bool):
+            raise TypeError(f"shared_articulation_model must be True or False, got {shared_articulation_model!r}")
         self._shared_articulation_model = shared_articulation_model
         self._use_parallel_streams = bool(use_parallel_streams)
         self._double_buffer = bool(double_buffer)
@@ -5826,7 +5827,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         model edit can change them.
         """
         self._shared_model = None
-        if self._shared_articulation_model is False:
+        if not self._shared_articulation_model:
             return
         model = self.model
         n = int(model.articulation_count)
