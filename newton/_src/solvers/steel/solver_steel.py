@@ -2671,8 +2671,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 nearly dependent on a closure.
             parallel_tree: Traverse the independent branches of each articulation tree in
                 parallel (forward kinematics and dynamics, the inverse-dynamics backward pass,
-                the drive pass, the composite-inertia reduction, the articulated-body factor and
-                solve, the root-relative poses of loop closures and state publication), with up
+                the drive pass, the composite-inertia reduction, the root-relative poses of loop
+                closures and state publication, plus the articulated-body factor and solve, which
+                run only with ``mass_solve="articulated_body"`` set through the internal
+                ``kernel_overrides`` test seam), with up
                 to 32 threads per articulation instead of one. Forward kinematics and inverse
                 dynamics match the serial traversal up to floating-point summation order; the
                 other passes match it bit for bit. Articulations closed by loop joints traverse
