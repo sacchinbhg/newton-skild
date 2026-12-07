@@ -4265,14 +4265,23 @@ def test_revolute_loop_spatial_loop_stays_rigid(test, device):
 
 
 def test_revolute_loop_pre_eliminates_five_rows(test, device):
-    """Pre-eliminate all five rows of a REVOLUTE closure."""
-    gap, misalignment, _, solver = _run_closure(
-        *_build_square_loop("revolute"), device, enable_bilateral_preelimination=True
-    )
-    test.assertTrue(solver._preelim_active)
-    test.assertEqual(int(solver._preelim_nB.numpy()[0]), 5)
-    test.assertLess(gap, 1.0e-4)
-    test.assertLess(misalignment, 0.01)
+    """Pre-eliminate every live row of a REVOLUTE closure.
+
+    No hinge of the square moves the closure's anchor along y, so that point row is null: the default rows drop it and
+    pre-eliminate the other four, both hinge rows included. World-axis rows keep a weak y row once the square sags and
+    pre-eliminate all five.
+    """
+    for basis, live in (("default", 4), ("world", 5)):
+        with test.subTest(basis=basis):
+            kwargs = {} if basis == "default" else {"closure_row_basis": basis}
+            gap, misalignment, _, solver = _run_closure(
+                *_build_square_loop("revolute"), device, enable_bilateral_preelimination=True, **kwargs
+            )
+            test.assertTrue(solver._preelim_active)
+            test.assertEqual(int(solver._preelim_nB.numpy()[0]), live)
+            test.assertTrue(np.all(solver._connect_row_inv_norm.numpy()[0, 3:5] > 0.0), "both hinge rows are live")
+            test.assertLess(gap, 1.0e-4)
+            test.assertLess(misalignment, 0.01)
 
 
 def _check_revolute_loop_axis_edit(test, device, captured):

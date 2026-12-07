@@ -803,6 +803,12 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
             float x = 0.0f;
             if (side[sl] & 1) x += vp;
             if (side[sl] & 2) x -= vc;"""
+
+    def scaled(v: str) -> str:
+        # Under EIG an inert row is written as zeros (not scaled by zero), so a non-finite row stays inert; the
+        # world-axis rows keep their arithmetic.
+        return f"(inv != 0.0f ? {v} * inv : 0.0f)" if EIG else f"{v} * inv"
+
     snippet = f"""
 #if defined(__CUDA_ARCH__)
     const int lane = threadIdx.x & 31;
@@ -890,15 +896,15 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
         #pragma unroll
         for (int sl = 0; sl < {SL}; sl++) {{
             const int a = lane + 32 * sl;{row_value}
-            if (a < {KJ}) Jrow[r * {KJ} + a] = x * inv;
+            if (a < {KJ}) Jrow[r * {KJ} + a] = {scaled("x")};
         }}
         if (live && lane == 0) {{
             const size_t wr = (size_t)world * {M_D} + base + r;
             world_row_type.data[wr] = {PGS_CONSTRAINT_TYPE_CONNECT};
             world_row_parent.data[wr] = -1;
             world_row_mu.data[wr] = 0.0f;
-            world_phi.data[wr] = ph[r] * inv;
-            world_target_velocity.data[wr] = tg[r] * inv;
+            world_phi.data[wr] = {scaled("ph[r]")};
+            world_target_velocity.data[wr] = {scaled("tg[r]")};
             connect_row_inv_norm.data[k * {CONNECT_MAX_ROWS} + r] = inv;
             float* dr = (float*)&connect_row_dir.data[k * {CONNECT_MAX_ROWS} + r];
             dr[0] = ed[r][0]; dr[1] = ed[r][1]; dr[2] = ed[r][2];

@@ -4749,10 +4749,19 @@ def rebasis_connect_rows_for_size(
             inv = float(0.0)
             if nsq[i] > 1.0e-8 and nsq_free[i] > floor_free:
                 inv = 1.0 / wp.sqrt(nsq[i])
+            # An inert row is written as zeros (not scaled by zero), so a non-finite row stays inert.
             for d in range(n_dofs):
-                J_group[group_idx, s0 + i, d] *= inv
-            world_phi[world, s0 + i] = phi[i] * inv
-            world_target_velocity[world, s0 + i] = tgt[i] * inv
+                y = float(0.0)
+                if inv > 0.0:
+                    y = J_group[group_idx, s0 + i, d] * inv
+                J_group[group_idx, s0 + i, d] = y
+            p_i = float(0.0)
+            t_i = float(0.0)
+            if inv > 0.0:
+                p_i = phi[i] * inv
+                t_i = tgt[i] * inv
+            world_phi[world, s0 + i] = p_i
+            world_target_velocity[world, s0 + i] = t_i
             connect_row_inv_norm[k, b0 + i] = inv
             connect_row_dir[k, b0 + i] = wp.vec3(E[i, 0], E[i, 1], E[i, 2])
     if rows == 5:
@@ -4795,14 +4804,22 @@ def rebasis_connect_rows_for_size(
             if msq[i] > 1.0e-8 and msq_free[i] > floor_free:
                 inv = 1.0 / wp.sqrt(msq[i])
             for d in range(n_dofs):
-                J_group[group_idx, s3 + i, d] *= inv
+                y = float(0.0)
+                if inv > 0.0:
+                    y = J_group[group_idx, s3 + i, d] * inv
+                J_group[group_idx, s3 + i, d] = y
             ci = c
             si = sn
             if i == 1:
                 ci = -sn
                 si = c
-            world_phi[world, s3 + i] = (ci * p3 + si * p4) * inv
-            world_target_velocity[world, s3 + i] = (ci * t3 + si * t4) * inv
+            p_i = float(0.0)
+            t_i = float(0.0)
+            if inv > 0.0:
+                p_i = (ci * p3 + si * p4) * inv
+                t_i = (ci * t3 + si * t4) * inv
+            world_phi[world, s3 + i] = p_i
+            world_target_velocity[world, s3 + i] = t_i
             connect_row_inv_norm[k, 3 + i] = inv
             connect_row_dir[k, 3 + i] = ci * d3 + si * d4
 
