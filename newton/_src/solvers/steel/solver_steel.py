@@ -866,7 +866,7 @@ def _check_unexpected_rigid_body_velocity_limits(
     lin = max_linear[body]
     ang = max_angular[body]
     if (wp.isfinite(lin) and lin > 0.0) or (wp.isfinite(ang) and ang > 0.0):
-        flagged[0] = 1
+        wp.atomic_max(flagged, 0, 1)
 
 
 @wp.kernel
@@ -2254,8 +2254,9 @@ class SolverSteel(SolverBase, CouplingInterface):
           bound the velocity of free bodies (``physxRigidBody:maxLinearVelocity`` and
           ``physxRigidBody:maxAngularVelocity``, default unbounded). The solver adds their rows only when
           a free body has a finite limit at construction; notify ``BODY_PROPERTIES`` after editing them.
-          Writing a first finite limit onto a solver constructed without one raises :class:`ValueError` on
-          the next eager step (or is reported by :meth:`check_constraint_capacity` after a captured step).
+          Writing a first finite limit onto a solver constructed without one without notification latches
+          a device flag reported by :meth:`check_constraint_capacity` (and
+          :meth:`snapshot_constraint_status`) until :meth:`reset`; discard affected step outputs.
         - ``steel:rigid_body_max_depenetration_velocity`` [m/s] bounds the Baumgarte correction
           velocity of penetrating contacts on free bodies and articulation links
           (``physxRigidBody:maxDepenetrationVelocity``, default unbounded). A contact takes the
@@ -8681,24 +8682,20 @@ class SolverSteel(SolverBase, CouplingInterface):
         return state_out
 
     def _check_rigid_body_velocity_limit_slots(self) -> None:
-        """Reject finite rigid-body velocity limits written without notification onto a solver without limit slots."""
+        """Latch a device flag if a finite rigid-body velocity limit appears on a solver without limit slots."""
         if not self._has_free_rigid_bodies or self._has_rigid_body_velocity_limits:
             return
         linear = self._namespaced_attribute("rigid_body_max_linear_velocity")
         angular = self._namespaced_attribute("rigid_body_max_angular_velocity")
         if linear is None or angular is None:
             return
-        device = self.model.device
         wp.launch(
             _check_unexpected_rigid_body_velocity_limits,
             dim=self._free_rigid_body_count,
             inputs=[self._free_rigid_body_indices, linear, angular],
             outputs=[self._unexpected_rigid_body_vlim],
-            device=device,
+            device=self.model.device,
         )
-        if not device.is_capturing and int(self._unexpected_rigid_body_vlim.numpy()[0]) != 0:
-            self._unexpected_rigid_body_vlim.zero_()
-            raise ValueError(_RIGID_BODY_VLIM_RECONSTRUCT_ERROR)
 
     def _advance(
         self,
@@ -9951,10 +9948,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         input, while a failing eager step raised from :meth:`step`. Torsion rows dropped for
         capacity are a capacity loss of their worlds. With ``contact_compliance``,
         also raises if a captured step rejected its compliant contacts since the last :meth:`reset`;
-        discard the output of the replays since the last check. Also raises if a captured step saw
-        a finite positive ``steel:rigid_body_max_linear_velocity`` or
-        ``steel:rigid_body_max_angular_velocity`` on a solver constructed without velocity-limit slots;
-        reconstruct the solver with a finite limit (or restore unbounded limits and :meth:`reset`).
+        discard the output of the replays since the last check. Also raises if any eager or captured
+        step since the last :meth:`reset` saw a finite positive ``steel:rigid_body_max_linear_velocity``
+        or ``steel:rigid_body_max_angular_velocity`` on a solver constructed without velocity-limit slots;
+        discard the output of affected steps and reconstruct the solver with a finite limit (or restore
+        unbounded limits and :meth:`reset`).
 
         Reads the status on the host, so call it outside CUDA graph capture, for example at
         an observation boundary. Kernels can read :attr:`constraint_overflow` directly without

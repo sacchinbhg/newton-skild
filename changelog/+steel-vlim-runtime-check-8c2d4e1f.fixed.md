@@ -1,1 +1,1 @@
-Raise `ValueError` on the next eager `SolverSteel.step()` (and report via `check_constraint_capacity()` after a captured CUDA graph replay) when a finite `steel:rigid_body_max_linear_velocity` or `steel:rigid_body_max_angular_velocity` is written without `notify_model_changed(BODY_PROPERTIES)` onto a solver constructed without velocity-limit slots.
+Flag unnotified finite rigid-body velocity limits written onto a ``SolverSteel`` constructed without velocity-limit slots through ``check_constraint_capacity()`` and ``snapshot_constraint_status()``.

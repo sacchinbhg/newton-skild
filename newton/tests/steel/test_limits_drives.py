@@ -1236,28 +1236,44 @@ def test_rigid_velocity_limit_edits_follow_body_notifications(test, device):
         solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
 
 
-def test_unnotified_finite_rigid_velocity_limit_raises_on_step(test, device):
-    """Writing a first finite velocity limit without notification raises on eager step and flags captured replay."""
-    unbounded = _free_boxes(device, [(np.inf, np.inf)])
+def test_unnotified_finite_rigid_velocity_limit_flags_status_check(test, device):
+    """Writing a first finite velocity limit without notification latches check_constraint_capacity() until reset."""
+    unbounded = _free_boxes(device, [(np.inf, np.inf), (np.inf, np.inf)])
     solver = SolverSteel(unbounded)
     state_0, state_1 = unbounded.state(), unbounded.state()
     ctrl = unbounded.control()
     newton.eval_fk(unbounded, state_0.joint_q, state_0.joint_qd, state_0)
 
-    # Eager step raises ValueError for unnotified linear and angular limits, and recovers if restored to inf.
+    # Clean eager step leaves status clear.
+    solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    solver.check_constraint_capacity()
+
+    # Unnotified finite linear limits across multiple bodies latch until reset, even after a later clean step.
     unbounded.steel.rigid_body_max_linear_velocity.fill_(0.5)
-    with test.assertRaisesRegex(ValueError, "velocity limits"):
-        solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+        solver.check_constraint_capacity()
     unbounded.steel.rigid_body_max_linear_velocity.fill_(np.inf)
     solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
-
-    unbounded.steel.rigid_body_max_angular_velocity.fill_(1.0)
-    with test.assertRaisesRegex(ValueError, "velocity limits"):
-        solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
-    unbounded.steel.rigid_body_max_angular_velocity.fill_(np.inf)
+    with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+        solver.check_constraint_capacity()
+    solver.reset(state_0)
     solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    solver.check_constraint_capacity()
 
-    # Captured CUDA graph replay flags check_constraint_capacity() when a finite limit is written in place.
+    # Unnotified finite angular limit is also reported through snapshot_constraint_status().
+    unbounded.steel.rigid_body_max_angular_velocity.fill_(1.0)
+    solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    solver.snapshot_constraint_status()
+    with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+        solver.check_constraint_capacity(snapshot=True)
+    unbounded.steel.rigid_body_max_angular_velocity.fill_(np.inf)
+    solver.reset(state_0)
+    solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    solver.snapshot_constraint_status()
+    solver.check_constraint_capacity(snapshot=True)
+
+    # Captured CUDA graph replay latches both direct and snapshot status checks until reset.
     if wp.get_device(device).is_cuda:
         with wp.ScopedCapture(device=device) as cap:
             solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
@@ -1265,6 +1281,9 @@ def test_unnotified_finite_rigid_velocity_limit_raises_on_step(test, device):
         solver.check_constraint_capacity()
         unbounded.steel.rigid_body_max_linear_velocity.fill_(0.5)
         wp.capture_launch(cap.graph)
+        solver.snapshot_constraint_status()
+        with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+            solver.check_constraint_capacity(snapshot=True)
         with test.assertRaisesRegex(RuntimeError, "velocity limits"):
             solver.check_constraint_capacity()
         unbounded.steel.rigid_body_max_linear_velocity.fill_(np.inf)
@@ -1314,7 +1333,7 @@ for _func in (
     test_unbounded_rigid_velocity_limits_add_no_rows,
     test_one_finite_rigid_velocity_limit_adds_rows,
     test_rigid_velocity_limit_edits_follow_body_notifications,
-    test_unnotified_finite_rigid_velocity_limit_raises_on_step,
+    test_unnotified_finite_rigid_velocity_limit_flags_status_check,
 ):
     add_function_test(TestSteelVelocityLimitActivationFraction, _func.__name__, _func, devices=get_test_devices())
 
