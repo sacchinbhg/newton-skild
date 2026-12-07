@@ -259,7 +259,8 @@ repository examples spend tuning effort, not a shared solver API.
        ``enable_restitution``,
        ``contact_speculative_scale``, ``contact_gap_gate``,
        ``contact_torsion_device``,
-       ``contact_compliance``, ``parallel_tree``, ``enable_sleeping``,
+       ``contact_compliance``, ``parallel_tree``,
+       ``parallel_tree_ab_factor_max_articulations``, ``enable_sleeping``,
        ``sleep_linear_threshold``, ``sleep_angular_threshold``,
        ``sleep_quiet_time``, ``sleep_skip_constraints``,
        ``articulated_contact_response``, ``propagation_same_articulation_rows``,
@@ -417,7 +418,10 @@ repository examples spend tuning effort, not a shared solver API.
        keep the dense factors;
        ``parallel_tree`` traverses independent tree branches in parallel and is
        worth measuring on broad trees such as hands and on articulations with
-       many loop closures, whose spanning tree it traverses. The opt-in
+       many loop closures, whose spanning tree it traverses. With many worlds,
+       ``parallel_tree_ab_factor_max_articulations`` keeps the serial
+       articulated-body factor once the articulations fill the device; both
+       factors give the same result bit for bit. The opt-in
        ``reuse_kinematics`` (off by default) carries the kinematics a step
        publishes into the next step on CUDA when none of the restrictions in
        the option's docstring apply (gradients, joint velocity limits, sleeping,

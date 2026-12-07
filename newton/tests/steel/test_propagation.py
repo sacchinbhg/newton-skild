@@ -2933,6 +2933,16 @@ def _build_looped_fingers(device="cpu", *, worlds=2):
 
 
 class TestSteelTreePlan(unittest.TestCase):
+    def test_ab_factor_cap_is_keyword_only_and_validated(self):
+        """Default to no cap and reject values that are not non-negative integers."""
+        parameter = inspect.signature(SolverSteel.__init__).parameters["parallel_tree_ab_factor_max_articulations"]
+        self.assertIsNone(parameter.default)
+        self.assertEqual(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
+        model = _build_fingers(articulations=2)
+        for value in (-1, 1.5, True):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "non-negative integer"):
+                SolverSteel(model, parallel_tree_ab_factor_max_articulations=value)
+
     def test_parallel_tree_is_keyword_only_and_defaults_to_serial(self):
         """Require an explicit keyword-only opt-in."""
         parameters = inspect.signature(SolverSteel).parameters
@@ -3378,6 +3388,38 @@ def test_mass_passes_match_serial_bitwise(test, device):
             test.assertGreater(float(np.max(np.abs(serial._joint_qdd.numpy()))), 0.1)
 
 
+def test_tree_ab_factor_cap_keeps_the_serial_factor(test, device):
+    """Factor with the serial kernel past the cap, with the tree kernel up to it, bit for bit alike."""
+    dt = 1.0 / 240.0
+    model = _build_looped_fingers(device, worlds=3)
+    outputs = {}
+    for cap in (None, 3, 2, 0):
+        with kernel_overrides({"mass_solve": "articulated_body"}):
+            solver = _solver(
+                model, enabled=True, articulation_constraint_max=64, parallel_tree_ab_factor_max_articulations=cap
+            )
+        test.assertTrue(solver._ab_tree_launches_by_size)
+        state, following = model.state(), model.state()
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        solver._stage1_fk_id(state, solver, following)
+        solver._stage1_joint_tau(state, solver, following, model.control(), dt)
+        solver._stage1_crba(solver, dt)
+        with patch.object(
+            solver_steel, "_get_tree_ab_factor_kernel", wraps=solver_steel._get_tree_ab_factor_kernel
+        ) as tree_factor:
+            for size in sorted(solver._articulated_body_sizes):
+                solver._stage2_factor_articulated_body(size, solver)
+        test.assertEqual(tree_factor.called, cap is None or cap >= model.articulation_count, cap)
+        outputs[cap] = {
+            f"{prefix}[{size}]": getattr(solver, prefix)[size].numpy()
+            for size in solver._articulated_body_sizes
+            for prefix in ("_ab_S_by_size", "_ab_U_by_size", "_ab_Dinv_by_size", "_ab_diag_by_size")
+        }
+    for cap in (3, 2, 0):
+        for name, value in outputs[None].items():
+            np.testing.assert_array_equal(outputs[cap][name], value, err_msg=f"cap {cap}: {name}")
+
+
 class TestSteelTreeExecution(unittest.TestCase):
     pass
 
@@ -3391,6 +3433,7 @@ for _name in (
     "test_contact_trajectory_matches_serial",
     "test_stage1_matches_serial_on_loop_closures",
     "test_mass_passes_match_serial_bitwise",
+    "test_tree_ab_factor_cap_keeps_the_serial_factor",
 ):
     add_function_test(TestSteelTreeExecution, _name, globals()[_name], devices=devices)
 
