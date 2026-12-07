@@ -27,9 +27,7 @@ from newton._src.solvers.steel.kernels import (
     apply_world_contact_restitution,
     compute_mf_effective_mass_and_rhs,
     compute_mf_velocity_rhs,
-    compute_world_contact_bias,
     compute_world_contact_bias_warp,
-    finalize_world_diag_cfm,
     finalize_world_diag_cfm_warp,
     populate_world_J_for_compact_size,
     populate_world_J_for_size,
@@ -258,8 +256,8 @@ def _dense_speculative_rhs(device, scale: float) -> float:
     """Return the dense positive-gap right-hand side for a requested speculative scale."""
     rhs = wp.zeros((1, 1), dtype=wp.float32, device=device)
     wp.launch(
-        compute_world_contact_bias,
-        dim=1,
+        compute_world_contact_bias_warp,
+        dim=(1, 32),
         inputs=[
             wp.array([1], dtype=wp.int32, device=device),
             wp.array([[1.0]], dtype=wp.float32, device=device),
@@ -330,8 +328,8 @@ def _dense_restitution_rhs(device, scale: float) -> float:
     rhs = wp.zeros((1, 1), dtype=wp.float32, device=device)
     row_w = wp.ones((1, 1), dtype=wp.float32, device=device)
     wp.launch(
-        compute_world_contact_bias,
-        dim=1,
+        compute_world_contact_bias_warp,
+        dim=(1, 32),
         inputs=[wp.array([1], dtype=wp.int32, device=device), phi, row_type, target, 0.2, 0.2, scale, 1.0, 0.5],
         outputs=[rhs, row_w],
         device=device,
@@ -753,8 +751,8 @@ def test_speculative_scale_controls_every_position_rhs_family(test, device):
             test.assertAlmostEqual(compute_rhs(device, 1.0), 2.0, places=6)
 
 
-def test_warp_row_bias_and_cfm_match_the_per_world_kernels(test, device):
-    """Split a world's rows over a warp with the per-world kernels' bias, weights and CFM, bit for bit."""
+def test_warp_row_bias_and_cfm_write_each_row_once(test, device):
+    """Split a world's rows over a warp: every row below the count gets its bias, weight and CFM once, no row past it."""
     rng = np.random.default_rng(7)
     worlds, capacity = 5, 77
     counts = np.array([0, 1, 31, 33, 77], dtype=np.int32)
@@ -771,31 +769,57 @@ def test_warp_row_bias_and_cfm_match_the_per_world_kernels(test, device):
     phi = rng.uniform(-0.01, 0.01, size=(worlds, capacity)).astype(np.float32)
     target = rng.uniform(-1.0, 1.0, size=(worlds, capacity)).astype(np.float32)
     diag = rng.uniform(0.1, 2.0, size=(worlds, capacity)).astype(np.float32)
-    inputs = [
-        wp.array(counts, dtype=wp.int32, device=device),
-        wp.array(phi, dtype=wp.float32, device=device),
-        wp.array(row_types, dtype=wp.int32, device=device),
-        wp.array(target, dtype=wp.float32, device=device),
-        0.2,
-        0.1,
-        0.5,
-        0.25,
-        1.0 / 240.0,
-    ]
-    results = []
-    for kernel, dim in ((compute_world_contact_bias, worlds), (compute_world_contact_bias_warp, (worlds, 32))):
-        rhs = wp.full((worlds, capacity), -7.0, dtype=wp.float32, device=device)
-        row_w = wp.full((worlds, capacity), -7.0, dtype=wp.float32, device=device)
-        wp.launch(kernel, dim=dim, inputs=inputs, outputs=[rhs, row_w], device=device)
-        results.append((rhs.numpy(), row_w.numpy()))
-    for kernel, dim in ((finalize_world_diag_cfm, worlds), (finalize_world_diag_cfm_warp, (worlds, 32))):
-        out = wp.array(diag, dtype=wp.float32, device=device)
-        wp.launch(kernel, dim=dim, inputs=[inputs[0], inputs[2], 1.0e-3], outputs=[out], device=device)
-        results.append(out.numpy())
-    for expected, actual in zip(results[0], results[1], strict=True):
-        np.testing.assert_array_equal(actual, expected)
-    np.testing.assert_array_equal(results[3], results[2])
-    test.assertTrue(np.any(results[2] != diag))
+    beta, anchor_beta, speculative, contact_w, dt, cfm = 0.2, 0.1, 0.5, 0.25, 1.0 / 240.0, 1.0e-3
+
+    # Reference: the per-row formulas of compute_world_contact_bias_warp, row by row.
+    sentinel = -7.0
+    rhs_ref = np.full((worlds, capacity), sentinel)
+    row_w_ref = np.full((worlds, capacity), sentinel)
+    diag_ref = diag.astype(np.float64)
+    for world in range(worlds):
+        for i in range(counts[world]):
+            p, kind = float(phi[world, i]), row_types[world, i]
+            bias, weight = 0.0, 1.0
+            if kind == PGS_CONSTRAINT_TYPE_CONTACT:
+                bias, weight = (beta * p / dt, contact_w) if p <= 0.0 else (speculative * p / dt, 1.0)
+            elif kind == PGS_CONSTRAINT_TYPE_FRICTION:
+                bias = anchor_beta * p / dt
+            elif kind == PGS_CONSTRAINT_TYPE_JOINT_LIMIT:
+                bias = beta * p / dt if p < 0.0 else p / dt
+            rhs_ref[world, i] = -float(target[world, i]) + bias
+            row_w_ref[world, i] = weight
+            if kind != PGS_CONSTRAINT_TYPE_JOINT_TARGET:
+                diag_ref[world, i] += cfm
+
+    count_arr = wp.array(counts, dtype=wp.int32, device=device)
+    type_arr = wp.array(row_types, dtype=wp.int32, device=device)
+    rhs = wp.full((worlds, capacity), sentinel, dtype=wp.float32, device=device)
+    row_w = wp.full((worlds, capacity), sentinel, dtype=wp.float32, device=device)
+    wp.launch(
+        compute_world_contact_bias_warp,
+        dim=(worlds, 32),
+        inputs=[
+            count_arr,
+            wp.array(phi, dtype=wp.float32, device=device),
+            type_arr,
+            wp.array(target, dtype=wp.float32, device=device),
+            beta,
+            anchor_beta,
+            speculative,
+            contact_w,
+            dt,
+        ],
+        outputs=[rhs, row_w],
+        device=device,
+    )
+    out = wp.array(diag, dtype=wp.float32, device=device)
+    wp.launch(
+        finalize_world_diag_cfm_warp, dim=(worlds, 32), inputs=[count_arr, type_arr, cfm], outputs=[out], device=device
+    )
+    np.testing.assert_allclose(rhs.numpy(), rhs_ref, rtol=1.0e-5, atol=1.0e-6)
+    np.testing.assert_array_equal(row_w.numpy(), row_w_ref)
+    # One CFM add per row, so a row added twice or skipped is off by 1e-3.
+    np.testing.assert_allclose(out.numpy(), diag_ref, rtol=0.0, atol=1.0e-5)
 
 
 def test_dense_restitution_removes_the_scaled_position_bias(test, device):
@@ -1043,7 +1067,7 @@ for _fn in (
     test_friction_gap_max_applies_to_every_route,
     test_speculative_scale_controls_every_position_rhs_family,
     test_dense_restitution_removes_the_scaled_position_bias,
-    test_warp_row_bias_and_cfm_match_the_per_world_kernels,
+    test_warp_row_bias_and_cfm_write_each_row_once,
     test_gap_gate_prevents_all_route_allocations,
     test_gap_gate_keeps_contacts_at_threshold,
     test_allocator_skips_contacts_without_response_dofs,

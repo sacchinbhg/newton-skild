@@ -4734,67 +4734,6 @@ def prepare_articulation_augmented_drives(
 
 
 @wp.kernel(module=_INVERSE_DYNAMICS_KERNEL_MODULE, enable_backward=False)
-def eval_augmented_drives(
-    articulation_start: wp.array[int],
-    articulation_joint_end: wp.array[int],
-    articulation_H_rows: wp.array[int],
-    joint_type: wp.array[int],
-    joint_qd_start: wp.array[int],
-    joint_q_start: wp.array[int],
-    joint_dof_dim: wp.array2d[int],
-    joint_q: wp.array[float],
-    joint_qd: wp.array[float],
-    joint_damping: wp.array[float],
-    augment_drives: bool,
-    joint_target_ke: wp.array[float],
-    joint_target_kd: wp.array[float],
-    joint_target_pos: wp.array[float],
-    joint_target_q_start: wp.array[int],
-    joint_target_vel: wp.array[float],
-    joint_effort_limit: wp.array[float],
-    max_dofs: int,
-    dt: float,
-    stiffness_theta: float,
-    articulation_active: wp.array[int],
-    row_counts: wp.array[int],
-    row_dof_index: wp.array[int],
-    row_K: wp.array[float],
-    tau: wp.array[float],
-):
-    """Add the augmented drives to an already accumulated ``tau``, one thread per articulation."""
-    if articulation_active[wp.tid()] == 0:
-        return
-    prepare_articulation_augmented_drives(
-        wp.tid(),
-        articulation_start,
-        articulation_joint_end,
-        articulation_H_rows,
-        joint_type,
-        joint_qd_start,
-        joint_q_start,
-        joint_dof_dim,
-        joint_q,
-        joint_qd,
-        joint_damping,
-        augment_drives,
-        joint_target_ke,
-        joint_target_kd,
-        joint_target_pos,
-        joint_target_q_start,
-        joint_target_vel,
-        joint_effort_limit,
-        max_dofs,
-        dt,
-        stiffness_theta,
-        0,
-        row_counts,
-        row_dof_index,
-        row_K,
-        tau,
-    )
-
-
-@wp.kernel(module=_INVERSE_DYNAMICS_KERNEL_MODULE, enable_backward=False)
 def eval_rigid_tau_and_augmented_drives(
     articulation_start: wp.array[int],
     articulation_joint_end: wp.array[int],
@@ -7737,7 +7676,7 @@ def _world_row_bias(
     world_rhs: wp.array2d[float],
     world_row_w: wp.array2d[float],
 ):
-    """Write the bias of dense row ``i`` of ``world`` (see :func:`compute_world_contact_bias`)."""
+    """Write the bias of dense row ``i`` of ``world`` (see :func:`compute_world_contact_bias_warp`)."""
     phi = world_phi[world, i]
     row_type = world_row_type[world, i]
     rhs = -world_target_velocity[world, i]
@@ -7764,7 +7703,7 @@ def _world_row_bias(
 
 
 @wp.kernel
-def compute_world_contact_bias(
+def compute_world_contact_bias_warp(
     world_constraint_count: wp.array[int],
     world_phi: wp.array2d[float],
     world_row_type: wp.array2d[int],
@@ -7780,6 +7719,8 @@ def compute_world_contact_bias(
 ):
     """Compute the bias of each dense row; the solve adds ``J v`` every iteration.
 
+    Launch ``(worlds, 32)``: a world's rows are split over the 32 lanes of a warp.
+
     ``rhs = -target_velocity + bias``. Penetrating contacts and violated joint limits
     get the Baumgarte term ``beta * phi / dt``; separated contacts may close
     ``contact_speculative_scale`` times their gap during the step, and limits within
@@ -7792,41 +7733,6 @@ def compute_world_contact_bias(
     penetrating contacts and 1 otherwise. It is written only when regularization is on
     (``contact_w < 1``).
     """
-    world = wp.tid()
-    inv_dt = 1.0 / dt
-    for i in range(world_constraint_count[world]):
-        _world_row_bias(
-            world,
-            i,
-            world_phi,
-            world_row_type,
-            world_target_velocity,
-            pgs_beta,
-            friction_anchor_beta,
-            contact_speculative_scale,
-            contact_w,
-            inv_dt,
-            world_rhs,
-            world_row_w,
-        )
-
-
-@wp.kernel
-def compute_world_contact_bias_warp(
-    world_constraint_count: wp.array[int],
-    world_phi: wp.array2d[float],
-    world_row_type: wp.array2d[int],
-    world_target_velocity: wp.array2d[float],
-    pgs_beta: float,
-    friction_anchor_beta: float,
-    contact_speculative_scale: float,
-    contact_w: float,
-    dt: float,
-    # outputs
-    world_rhs: wp.array2d[float],
-    world_row_w: wp.array2d[float],
-):
-    """:func:`compute_world_contact_bias` with a world's rows split over 32 lanes; launch ``(worlds, 32)``."""
     world, lane = wp.tid()
     inv_dt = 1.0 / dt
     for i in range(lane, world_constraint_count[world], 32):
@@ -7861,7 +7767,7 @@ def bound_world_contact_depenetration_bias(
 ):
     """Bound the Baumgarte term of each penetrating dense contact by the row's maximum depenetration velocity.
 
-    Must run right after :func:`compute_world_contact_bias`.
+    Must run right after :func:`compute_world_contact_bias_warp`.
     """
     tid = wp.tid()
     world = tid // max_constraints
@@ -9814,7 +9720,7 @@ def compute_mf_world_dof_offsets(
 
 
 @wp.kernel
-def finalize_world_diag_cfm(
+def finalize_world_diag_cfm_warp(
     world_constraint_count: wp.array[int],
     world_row_type: wp.array2d[int],
     pgs_cfm: float,
@@ -9826,22 +9732,9 @@ def finalize_world_diag_cfm(
     A drive row's diagonal is its unit response ``J H^-1 J^T``: the force-drive update
     and the fused velocity clamp divide by the exact response, and the drive is already
     regularized by its own stiffness and damping.
+
+    Launch ``(worlds, 32)``: a world's rows are split over the 32 lanes of a warp.
     """
-    world = wp.tid()
-    for i in range(world_constraint_count[world]):
-        if world_row_type[world, i] != PGS_CONSTRAINT_TYPE_JOINT_TARGET:
-            world_diag[world, i] += pgs_cfm
-
-
-@wp.kernel
-def finalize_world_diag_cfm_warp(
-    world_constraint_count: wp.array[int],
-    world_row_type: wp.array2d[int],
-    pgs_cfm: float,
-    # in/out
-    world_diag: wp.array2d[float],
-):
-    """:func:`finalize_world_diag_cfm` with a world's rows split over 32 lanes; launch ``(worlds, 32)``."""
     world, lane = wp.tid()
     for i in range(lane, world_constraint_count[world], 32):
         if world_row_type[world, i] != PGS_CONSTRAINT_TYPE_JOINT_TARGET:

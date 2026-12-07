@@ -25,7 +25,7 @@ from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PROPAGATION_COLOR_TAIL,
-    compute_world_contact_bias,
+    compute_world_contact_bias_warp,
 )
 from newton.geometry import HydroelasticSDF
 from newton.solvers import SolverSteel
@@ -1701,8 +1701,8 @@ def test_exact_surface_contact_is_regularized(test: unittest.TestCase, device):
     """Treat a zero-gap contact as active and only a strictly positive gap as speculative."""
     row_w = wp.zeros((1, 1), dtype=wp.float32, device=device)
     wp.launch(
-        compute_world_contact_bias,
-        dim=1,
+        compute_world_contact_bias_warp,
+        dim=(1, 32),
         inputs=[
             wp.array([1], dtype=wp.int32, device=device),
             wp.zeros((1, 1), dtype=wp.float32, device=device),
