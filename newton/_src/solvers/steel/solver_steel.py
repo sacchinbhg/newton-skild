@@ -5848,16 +5848,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         rel_parent = np.where(parent >= 0, parent - body_base[:, None], -1)
         if np.any((parent >= 0) & ((rel_parent < 0) | (rel_parent >= body_count))):
             return
-        # Every parent body must be a child of one of the articulation's own joints. A body inside the
-        # index range that no joint of the articulation moves (e.g. a jointless link) is a world-frame
-        # parent for the per-articulation kernels, while the shared kernels would read its relative pose,
-        # which nothing writes.
-        own_body = np.zeros((n, body_count), dtype=bool)
-        own_body[np.arange(n)[:, None], rel_child] = True
-        has_parent = parent >= 0
-        rows = np.broadcast_to(np.arange(n)[:, None], parent.shape)
-        if not np.all(own_body[rows[has_parent], rel_parent[has_parent]]):
-            return
         if np.any(body_base[1:] - body_base[:-1] < body_count):
             # The copies' body ranges must not overlap.
             return
@@ -5877,6 +5867,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             flat = np.ascontiguousarray(value).reshape(n, -1)
             if not np.all(flat == flat[:1]):
                 return
+        # Every parent body must be the child of one of the articulation's own joints (checked on the
+        # template, which every copy now equals). A body inside the index range that no joint of the
+        # articulation moves, e.g. a jointless link, is a world-frame parent for the per-articulation
+        # kernels, while the shared kernels would read its relative pose, which nothing writes.
+        template_parent = rel_parent[0]
+        if not np.all(np.isin(template_parent[template_parent >= 0], rel_child[0])):
+            return
         device = model.device
         shared = {"joint_count": count, "body_count": body_count}
         for name, value in layout.items():
