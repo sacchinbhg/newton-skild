@@ -5710,6 +5710,113 @@ def test_dense_direct_closure_solve_is_as_accurate_as_the_block_solve(test, devi
     test.assertLess(dense.mean() / block.mean(), 1.25)
 
 
+def _pattern_and_full_triangle(test, counts):
+    """A ``closure_direct_sparse.launch_solve`` that runs the dense kernel on the whole triangle, then on the pattern.
+
+    Both launches start from the same inputs and must write the same bits; the pattern launch runs last, so the step
+    continues from it. ``counts`` tallies the compared solves and contact-response rows.
+    """
+    from newton._src.solvers.steel import closure_direct_sparse  # noqa: PLC0415
+
+    buffers = ("Jw", "qrow", "swrow", "kdiag", "cY", "status")
+    arrays = ("_v_out", "_impulses", "_diag")
+    original = closure_direct_sparse.launch_solve
+
+    def run(s, rhs, n, dt):
+        buf = s._closure_direct_sparse
+        test.assertTrue(buf.dense)
+        before = {k: getattr(buf, k).numpy().copy() for k in buffers}
+        before.update({k: getattr(s, k).numpy().copy() for k in arrays})
+        out = {}
+        for pattern in (False, True):
+            for k in buffers:
+                getattr(buf, k).assign(before[k])
+            for k in arrays:
+                getattr(s, k).assign(before[k])
+            buf.dense_pattern = pattern
+            original(s, rhs, n, dt)
+            out[pattern] = {k: getattr(buf, k).numpy() for k in buffers}
+            out[pattern].update({k: getattr(s, k).numpy() for k in arrays})
+        for k in (*buffers, *arrays):
+            np.testing.assert_array_equal(out[True][k].view(np.uint32), out[False][k].view(np.uint32), err_msg=k)
+        counts["solves"] += 1
+        counts["contact_rows"] += int(np.abs(out[True]["cY"]).sum(axis=-1).astype(bool).sum())
+
+    return run
+
+
+def test_dense_direct_closure_solve_stores_only_the_fill_pattern(test, device):
+    """The dense kernel keeps only the factor's fill pattern and writes what the whole triangle writes, bit for bit.
+
+    Entries of the factor of ``P K P^T`` outside the fill pattern of its symbolic elimination are exact zeros, so the
+    kernel skips them without changing an output bit. Both kernels run from the same inputs at every solve, with elim
+    contacts (closure rows, impulses, velocity, contact responses and diagonals): the landing four-bar's 240-step
+    landing, whose 9-DOF factor is full, and 60 steps of the closure ladder on the ground (20 DOFs). The ladder's
+    factor keeps 108 of the triangle's 210 entries in the plan's elimination order, which fills in nothing; the
+    ladder runs in the reverse order, which does fill in, so the skipped entries include fill-free ones and the kept
+    ones include fill.
+    """
+    from newton._src.solvers.steel import closure_direct_dense, closure_direct_sparse  # noqa: PLC0415
+
+    counts = {"solves": 0, "contact_rows": 0}
+    overrides = {**_SPARSE_ELIM, "closure_direct_eps": 1.0e-3, "closure_direct_contact_sweeps": 4}
+    with mock.patch.object(closure_direct_sparse, "launch_solve", _pattern_and_full_triangle(test, counts)):
+        _four_bar_drop(device, overrides, iterations=2)
+    test.assertEqual(counts["solves"], 240)
+    test.assertGreater(counts["contact_rows"], 0)
+
+    model, solver = _contact_ladder(device, offsets=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
+    buf = solver._closure_direct_sparse
+    test.assertTrue(buf.dense)
+    test.assertEqual(buf.D, 20)
+    test.assertEqual(sum(len(col) for col in closure_direct_dense.factor_pattern(buf.dense_key)), 108)
+    key = list(buf.dense_key)
+    key[9] = tuple(reversed(key[9]))  # the elimination order
+    buf.dense_key = tuple(key)
+    entries = sum(len(col) for col in closure_direct_dense.factor_pattern(buf.dense_key))
+    test.assertGreater(entries, 108)
+    test.assertLess(entries, 210)
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    control = model.control()
+    pipe = newton.CollisionPipeline(model)
+    contacts = pipe.contacts()
+    counts.update(solves=0, contact_rows=0)
+    with mock.patch.object(closure_direct_sparse, "launch_solve", _pattern_and_full_triangle(test, counts)):
+        for _ in range(60):
+            state_0.clear_forces()
+            pipe.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, 1.0 / 120.0)
+            state_0, state_1 = state_1, state_0
+    test.assertEqual(counts["solves"], 60)
+    test.assertGreater(counts["contact_rows"], 0)
+
+
+def test_dense_direct_closure_solve_is_chosen_by_factor_size_and_world_count(test, device):
+    """By default the dense kernel takes small factors at any world count and larger ones only at large counts.
+
+    The closure ladder of 6 units (30 DOFs) has a sparse factor of 195 entries and takes the dense kernel at 2 worlds;
+    the 12-unit scissor (29 DOFs) has a full factor of 435 entries and keeps the block solve at 2 worlds, as it would
+    up to 4,095. ``closure_direct_dense_max_dofs`` overrides the choice either way.
+    """
+    from newton._src.solvers.steel import closure_direct_dense  # noqa: PLC0415
+
+    def dense(model, overrides=None, constraint_max=128):
+        with kernel_overrides({**_SPARSE_DIRECT, **(overrides or {})}):
+            buf = SolverSteel(model, iterations=2, articulation_constraint_max=constraint_max)._closure_direct_sparse
+        return buf.dense, buf.D, buf.dense_entries, buf.dense_lanes
+
+    ladder = _build_closure_ladder(device, offsets=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], units=6)
+    test.assertEqual(dense(ladder), (True, 30, 195, 4))
+    test.assertFalse(dense(ladder, {"closure_direct_dense_max_dofs": 24})[0])
+    scissor = _build_scissor_linkage(device, 12, angle=float(np.radians(35.0)), worlds=2)
+    test.assertEqual(dense(scissor), (False, 29, 435, 4))
+    test.assertTrue(dense(scissor, {"closure_direct_dense_max_dofs": 32})[0])
+    test.assertFalse(closure_direct_dense.dense_chosen(29, 435, 4095))
+    test.assertTrue(closure_direct_dense.dense_chosen(29, 435, 4096))
+    test.assertEqual(closure_direct_dense.dense_lanes(435, 16384), 2)
+
+
 def _packed_sweeps(test, G, record=None):
     """A ``closure_direct_compact.launch_sweeps`` that runs every sweep unpacked and with ``G`` worlds per warp.
 
@@ -5890,13 +5997,16 @@ def _on_the_block_solve(func):
 
 
 def _on_the_dense_solve(func):
-    """``func`` with the dense per-thread solve for articulations of up to 32 DOFs."""
+    """``func`` with the dense per-thread solve for articulations of up to 32 DOFs, whatever their size or world count."""
 
     @functools.wraps(func)
     def run(*args, **kwargs):
         from newton._src.solvers.steel import closure_direct_dense  # noqa: PLC0415
 
-        with mock.patch.object(closure_direct_dense, "DENSE_MAX_DOFS", 32):
+        with (
+            mock.patch.object(closure_direct_dense, "DENSE_MAX_DOFS", 32),
+            mock.patch.object(closure_direct_dense, "DENSE_WORLDS_BY_ENTRIES", ((528, 1),)),
+        ):
             return func(*args, **kwargs)
 
     return run
@@ -5918,6 +6028,8 @@ for _name in (
     "test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction",
     "test_dense_direct_closure_solve_matches_the_block_solve",
     "test_dense_direct_closure_solve_is_as_accurate_as_the_block_solve",
+    "test_dense_direct_closure_solve_stores_only_the_fill_pattern",
+    "test_dense_direct_closure_solve_is_chosen_by_factor_size_and_world_count",
     "test_packed_contact_sweep_matches_the_unpacked_sweep",
     "test_packed_contact_sweep_handles_partial_warps_and_uneven_contacts",
     "test_packed_contact_sweep_sizes_shared_memory_from_the_device",
@@ -5941,8 +6053,8 @@ for _name in (
         _on_the_block_solve(globals()[_name]),
         devices=get_cuda_test_devices(),
     )
-# The 12-unit scissors (29 DOFs) take the block solve by default; run them on the dense solve too, up to its 32-DOF
-# override.
+# The 12-unit scissors (29 DOFs, a full factor of 435 entries) take the block solve by default at these world counts;
+# run them on the dense solve too.
 for _name in (
     "test_sparse_direct_closure_solve_refactors_a_flat_scissor",
     "test_sparse_direct_closure_solve_keeps_folded_scissors_unshifted",
