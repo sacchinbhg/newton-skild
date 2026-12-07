@@ -3555,8 +3555,7 @@ def _get_tree_augmented_drives_kernel(lanes: int):
                         qd = joint_qd[dof_index]
                         target_pos = joint_target_pos[joint_target_q_start[joint] + axis]
                         u0 = -(
-                            ke * (q - target_pos + stiffness_theta * dt * qd)
-                            + kd * (qd - joint_target_vel[dof_index])
+                            ke * (q - target_pos + stiffness_theta * dt * qd) + kd * (qd - joint_target_vel[dof_index])
                         )
                         effort_limit = joint_effort_limit[dof_index]
                         if effort_limit > 0.0:
