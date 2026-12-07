@@ -21,8 +21,10 @@ counters (pivot-shift refactors, pivots still at the floor, rows of other types 
 elimination order (``plan.perm``) and the same pivot floor and shift, so the two paths differ only by float32
 summation order.
 
-Selected by :class:`~newton._src.solvers.steel.closure_direct_sparse.DirectSparseBuffers` when the articulation has
-at most ``closure_direct_dense_max_dofs`` DOFs (default :data:`DENSE_MAX_DOFS`); 0 keeps the sparse block solve.
+Selected by :class:`~newton._src.solvers.steel.closure_direct_sparse.DirectSparseBuffers` (:func:`dense_chosen`):
+by default from the size of the factor and the world count (:data:`DENSE_WORLDS_BY_ENTRIES`), or for every
+articulation of at most ``closure_direct_dense_max_dofs`` DOFs when that override is set (0 keeps the sparse block
+solve).
 """
 
 from __future__ import annotations
@@ -36,15 +38,26 @@ from .kernels import PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
-DENSE_MAX_DOFS = 24
-"""Default largest articulation [DOFs] solved by the dense kernel.
+DENSE_MAX_DOFS = 64
+"""Largest articulation [DOFs] the dense kernel takes by default; 0 keeps the sparse block solve everywhere."""
 
-Up to 23 DOFs the dense kernel steps as fast as the block solve or faster at every world count measured (1 to 65,536
-worlds, RTX PRO 6000 Blackwell). Past that it depends on the mechanism: on folded scissor linkages of 25 to 31 DOFs
-without contacts it is 3% to 20% slower at 1 and 1,024 worlds and faster only from 8,192, while on closure ladders
-with ground contacts it is 1.4x to 2.1x faster at every count up to 30 DOFs. Its fully unrolled source also grows as
-``D^3``: compiling it takes about 7 s at 23 DOFs, 11 s at 25 and 33 s at 31. Raising the limit to 32 is safe; it
-trades compile time and small-world speed for large-world speed.
+DENSE_WORLDS_BY_ENTRIES = ((300, 1), (600, 4096), (1024, 16384))
+"""Default choice of the dense kernel: ``(entries, worlds)`` pairs, from the smallest factor up.
+
+The dense kernel takes an articulation whose factor has at most ``entries`` entries in its fill pattern
+(:func:`factor_pattern`) once the group has at least ``worlds`` worlds. Each thread keeps those entries in registers,
+so past 300 (a full 24-DOF triangle) the kernel spills and runs fewer worlds per SM, and the block solve stays faster
+at small world counts on mechanisms without contacts. Measured on an RTX PRO 6000 Blackwell, mean ms per step:
+
+- Folded scissor linkages (free root, no contacts, a full factor): 325 and 435 entries (25 and 29 DOFs) are up to
+  16% slower than the block solve at 1 and 1,024 worlds and 8% to 36% faster from 4,096; 630 and 946 entries (35 and
+  43 DOFs) are slower up to 4,096 worlds and 10% to 16% faster from 16,384; 1,326 entries (51 DOFs) compile for about
+  500 s.
+- Closure ladders on the ground (elim contacts, 20 to 60 DOFs, 108 to 576 entries) and the Strandbeest walker
+  (55 DOFs, 460 entries): within 3% of the block solve or faster at every count from 1 to 65,536 worlds, 1.3x to 2.3x
+  faster from 4,096.
+
+Compiling the kernel takes about 10 s up to 600 entries, 85 s at 630 for a full factor and 190 s at 946.
 """
 
 DENSE_THREADS = 64
@@ -53,10 +66,34 @@ DENSE_THREADS = 64
 DENSE_LANES = 4
 """Default threads per world of the dense kernel: each factors the world's ``K`` and they split its contact rows."""
 
+DENSE_LANES_LARGE = (2, 100, 16384)
+"""``(lanes, entries, worlds)``: groups of at least ``worlds`` worlds whose factor has at least ``entries`` entries take
+``lanes`` threads per world by default. Each lane holds the whole factor, so fewer lanes keep more worlds resident;
+at 16,384 and 65,536 worlds 2 lanes are as fast as 4 or up to 35% faster from 100 entries up, and up to 1.3% slower
+below (the 45-entry landing four-bar)."""
 
-def dense_supported(buf, max_dofs: int) -> bool:
-    """Whether the dense kernel covers ``buf``'s articulation: at most ``max_dofs`` DOFs and no per-world timing."""
-    return 0 < buf.D <= max_dofs and not buf.timing_enabled
+
+def dense_chosen(D: int, entries: int, worlds: int, max_dofs: int | None = None) -> bool:
+    """Whether the dense kernel takes an articulation by default (no per-world timing).
+
+    Args:
+        D: The articulation's DOF count.
+        entries: Entries of its factor's fill pattern (:func:`factor_pattern`).
+        worlds: Worlds in the group.
+        max_dofs: The ``closure_direct_dense_max_dofs`` override; when set, every articulation of at most that many
+            DOFs takes the dense kernel.
+    """
+    if max_dofs is not None:
+        return 0 < D <= max_dofs
+    if not 0 < D <= DENSE_MAX_DOFS:
+        return False
+    return any(entries <= e and worlds >= w for e, w in DENSE_WORLDS_BY_ENTRIES)
+
+
+def dense_lanes(entries: int, worlds: int) -> int:
+    """Default threads per world of the dense kernel (:data:`DENSE_LANES`, :data:`DENSE_LANES_LARGE`)."""
+    lanes, min_entries, min_worlds = DENSE_LANES_LARGE
+    return lanes if entries >= min_entries and worlds >= min_worlds else DENSE_LANES
 
 
 def plan_key(buf) -> tuple:
@@ -260,7 +297,7 @@ def get_dd_solve_kernel(key: tuple, CF: int, G: int = 1, pattern: bool = True) -
             i, j = iperm[d], iperm[a]
             h_entries.append((kp(i, j), d * NA + s, i, j))
     h_set = {e[0] for e in h_entries}
-    emit("    // 2. P K P^T = P (H + sum_r (sqrt(w_r) J_r)^T (sqrt(w_r) J_r)) P^T on the factor's storage; 3. its factor.")
+    emit("    // 2. P K P^T = P (H + sum_r (sqrt(w_r) J_r)^T (sqrt(w_r) J_r)) P^T, pattern only; 3. its factor.")
     emit("    bool shifted = false;")
     emit("    #pragma unroll 1")
     emit("    for (int pass = 0; pass < 2; pass++) {")
