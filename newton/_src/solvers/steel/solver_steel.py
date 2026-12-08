@@ -848,6 +848,27 @@ def _finalize_constraint_status(
         overflow[slot] = True
 
 
+_RIGID_BODY_VLIM_RECONSTRUCT_ERROR = (
+    "Finite rigid-body velocity limits need a solver constructed with one; reconstruct it"
+)
+
+
+@wp.kernel
+def _check_unexpected_rigid_body_velocity_limits(
+    free_bodies: wp.array[int],
+    max_linear: wp.array[float],
+    max_angular: wp.array[float],
+    flagged: wp.array[int],
+):
+    """Flag when any free body has a finite positive velocity limit on a solver without velocity-limit slots."""
+    tid = wp.tid()
+    body = free_bodies[tid]
+    lin = max_linear[body]
+    ang = max_angular[body]
+    if (wp.isfinite(lin) and lin > 0.0) or (wp.isfinite(ang) and ang > 0.0):
+        wp.atomic_max(flagged, 0, 1)
+
+
 @wp.kernel
 def _reset_solver_status(
     world_mask: wp.array[wp.bool],
@@ -2277,6 +2298,9 @@ class SolverSteel(SolverBase, CouplingInterface):
           bound the velocity of free bodies (``physxRigidBody:maxLinearVelocity`` and
           ``physxRigidBody:maxAngularVelocity``, default unbounded). The solver adds their rows only when
           a free body has a finite limit at construction; notify ``BODY_PROPERTIES`` after editing them.
+          Writing a first finite limit onto a solver constructed without one without notification latches
+          a device flag reported by :meth:`check_constraint_capacity` (and
+          :meth:`snapshot_constraint_status`) until :meth:`reset`; discard affected step outputs.
         - ``steel:rigid_body_max_depenetration_velocity`` [m/s] bounds the Baumgarte correction
           velocity of penetrating contacts on free bodies and articulation links
           (``physxRigidBody:maxDepenetrationVelocity``, default unbounded). A contact takes the
@@ -4049,6 +4073,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._fk_id_next_state_token = 1
         # Worlds whose step read invalid joint friction; allocated after the step's buffers to keep their layout.
         self._joint_friction_invalid = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=model.device)
+        # Nonzero when a step saw a finite rigid-body velocity limit on a solver built without limit slots.
+        self._unexpected_rigid_body_vlim = wp.zeros(1, dtype=wp.int32, device=model.device)
         # Kinds of loss latched with constraint_overflow; check_constraint_capacity() names their capacities.
         self._overflow_causes = wp.zeros(
             (int(model.world_count) + 1, _OVERFLOW_CAUSE_COUNT), dtype=wp.int32, device=model.device
@@ -4367,7 +4393,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._has_rigid_body_velocity_limits
             and self._free_rigid_bodies_have_velocity_limits()
         ):
-            raise ValueError("Finite rigid-body velocity limits need a solver constructed with one; reconstruct it")
+            raise ValueError(_RIGID_BODY_VLIM_RECONSTRUCT_ERROR)
         if flags & ModelFlags.CONSTRAINT_PROPERTIES:
             _validate_equality_constraints(self.model)
             if self._mimic_reads_equality:
@@ -4785,6 +4811,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._device_torsion is not None:
             # The torsion status is solver-wide; a cause that persists latches again on the next step.
             self._device_torsion.clear_status()
+        self._unexpected_rigid_body_vlim.zero_()
         world_mask = self._normalize_reset_world_mask(world_mask)
         if self._ivt_buffers is not None:
             # The delayed velocity-terms correction was measured at the old pose; a pose-only change keeps qd.
@@ -8802,6 +8829,22 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._copy_body_awake(observables)
         return state_out
 
+    def _check_rigid_body_velocity_limit_slots(self) -> None:
+        """Latch a device flag if a finite rigid-body velocity limit appears on a solver without limit slots."""
+        if not self._has_free_rigid_bodies or self._has_rigid_body_velocity_limits:
+            return
+        linear = self._namespaced_attribute("rigid_body_max_linear_velocity")
+        angular = self._namespaced_attribute("rigid_body_max_angular_velocity")
+        if linear is None or angular is None:
+            return
+        wp.launch(
+            _check_unexpected_rigid_body_velocity_limits,
+            dim=self._free_rigid_body_count,
+            inputs=[self._free_rigid_body_indices, linear, angular],
+            outputs=[self._unexpected_rigid_body_vlim],
+            device=self.model.device,
+        )
+
     def _advance(
         self,
         state_in: State,
@@ -8812,6 +8855,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         body_parent_f: wp.array | None,
     ) -> State:
         """Run the stages of :meth:`step` after its input checks."""
+        self._check_rigid_body_velocity_limit_slots()
         if self._coupling_patch_history_restore_pending:
             self._friction_patches.restore_history()
         elif self._coupling_patch_history_snapshot_pending:
@@ -10037,7 +10081,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         input, while a failing eager step raised from :meth:`step`. Torsion rows dropped for
         capacity are a capacity loss of their worlds. With ``contact_compliance``,
         also raises if a captured step rejected its compliant contacts since the last :meth:`reset`;
-        discard the output of the replays since the last check.
+        discard the output of the replays since the last check. Also raises if any eager or captured
+        step since the last :meth:`reset` saw a finite positive ``steel:rigid_body_max_linear_velocity``
+        or ``steel:rigid_body_max_angular_velocity`` on a solver constructed without velocity-limit slots;
+        discard the output of affected steps and reconstruct the solver with a finite limit (or restore
+        unbounded limits and :meth:`reset`).
 
         Reads the status on the host, so call it outside CUDA graph capture, for example at
         an observation boundary. Kernels can read :attr:`constraint_overflow` directly without
@@ -10082,6 +10130,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 _contact_compliance.validate(arrays["compliance"], clear=False)
             except (RuntimeError, ValueError) as error:
                 raise RuntimeError(f"Steel contact compliance rejected its input: {error}") from error
+        if int(arrays["unexpected_rigid_body_vlim"].numpy()[0]) != 0:
+            raise RuntimeError(f"Steel: {_RIGID_BODY_VLIM_RECONSTRUCT_ERROR}")
         disabled = np.flatnonzero(arrays["disabled_tree_joint"].numpy())
         if disabled.size:
             worlds = np.where(disabled == self.model.world_count, -1, disabled)
@@ -10187,6 +10237,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         sources = {
             "disabled_tree_joint": self._disabled_tree_joint,
             "joint_friction_invalid": self._joint_friction_invalid,
+            "unexpected_rigid_body_vlim": self._unexpected_rigid_body_vlim,
             "shape_friction_invalid": self._shape_mu_invalid,
             "shape_friction_rejected": self._shape_friction_rejected,
             "angular_friction_invalid": self._angular_mu_invalid,
