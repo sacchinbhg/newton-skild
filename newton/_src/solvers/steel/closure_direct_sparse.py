@@ -48,6 +48,8 @@ from .kernels import (
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
+    PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
+    PGS_CONSTRAINT_TYPE_MIMIC,
     SYM3_EIG_SWEEPS,
     _closure_anchor_parts,
     _connect_rotation_rows,
@@ -121,13 +123,28 @@ def _set_dynamic_smem(kernel: wp.Kernel, nbytes: int) -> wp.Kernel:
 class DirectSparseBuffers:
     """Static plan tables of the group's articulation and the per-world buffers of the sparse direct solve."""
 
+    def closure_tables(self, solver):
+        """(start, slot, geometry) arrays of the factored rows: per-world tables when mimic rows are factored."""
+        if self.mimic_factor:
+            return self.f_start, self.f_slot, self.f_geom
+        return self.world_closure_start, solver._connect_slot, self.geom_closure
+
     def __init__(self, solver):
         model = solver.model
         device = model.device
         if not solver._jy_world_aliased:
             raise NotImplementedError("closure_direct_factor='sparse' needs one articulation per world")
-        if solver._mimic_count:
-            raise NotImplementedError("closure_direct_factor='sparse' does not build mimic rows")
+        # Mimic rows: "sweep" builds them as compact rows swept with the contacts (responses through the
+        # closure factor); "factor" adds each as a one-row closure of the static pattern, factored with the loops.
+        self.mimic_mode = str(solver._kernel_overrides.get("closure_direct_mimic", "sweep"))
+        if self.mimic_mode not in ("sweep", "factor"):
+            raise ValueError("closure_direct_mimic must be one of ['factor', 'sweep']")
+        self.n_mimic = int(solver._mimic_count)
+        if self.n_mimic and self.mimic_mode == "sweep" and solver._closure_ds_contacts != "elim":
+            raise NotImplementedError(
+                "closure_direct_factor='sparse' sweeps mimic rows only with closure_direct_contacts='elim' "
+                "(or closure_direct_mimic='factor')"
+            )
         size = solver._size_groups[0]
         W = solver._world_count
         M_D = solver._articulation_constraint_max
@@ -225,6 +242,53 @@ class DirectSparseBuffers:
                 k = int(world_closure_start[w]) + kl
                 if local_closure(k) != locs[kl]:
                     raise NotImplementedError("closure_direct_factor='sparse': closures differ between worlds")
+        # Mimic rows: local follower/leader DOFs, the same list in every world.
+        self.KL_real = KL
+        self.mimic_factor = self.n_mimic > 0 and self.mimic_mode == "factor"
+        self.MPW = 0
+        mim_local0 = mim_local1 = mim_depth1 = mim_kl = np.zeros(1, dtype=np.int32)
+        two_sided_mimic = False
+        if self.n_mimic:
+            m_world = solver._mimic_world.numpy()
+            m_d0 = solver._mimic_dof0.numpy()
+            m_d1 = solver._mimic_dof1.numpy()
+            art_dof0 = dof_start[g2a]  # group index == world index
+            mim_local0 = (m_d0 - art_dof0[m_world]).astype(np.int32)
+            mim_local1 = (m_d1 - art_dof0[m_world]).astype(np.int32)
+            mcounts = np.bincount(m_world, minlength=W)
+            self.MPW = int(mcounts[0])
+            if np.any(mcounts != self.MPW):
+                raise NotImplementedError("closure_direct_factor='sparse': every world needs the same mimic rows")
+            mim_kl = np.zeros(self.n_mimic, dtype=np.int32)
+            per_world = {}
+            for k in range(self.n_mimic):
+                w = int(m_world[k])
+                mim_kl[k] = KL + len(per_world.setdefault(w, []))
+                per_world[w].append((int(mim_local0[k]), int(mim_local1[k])))
+            ref = per_world[0]
+            for w in check_worlds:
+                if per_world[w] != ref:
+                    raise NotImplementedError("closure_direct_factor='sparse': mimic rows differ between worlds")
+            # Leader on the follower's root path: one side, at its depth; else a second side.
+            mim_depth1 = np.full(self.n_mimic, -1, dtype=np.int32)
+            ancestors = {}
+            for d in range(D):
+                chain, a = [], d
+                while a >= 0:
+                    chain.append(a)
+                    a = int(parent[a])
+                ancestors[d] = chain
+            for k in range(self.n_mimic):
+                chain = ancestors[int(mim_local0[k])]
+                if int(mim_local1[k]) in chain:
+                    mim_depth1[k] = chain.index(int(mim_local1[k]))
+                else:
+                    two_sided_mimic = True
+            if self.mimic_factor:
+                for l0, l1 in ref:
+                    locs.append((sorted({l0, l1}), [0, 0], False, 1))
+                KL = len(locs)
+        self.two_sided_mimic = two_sided_mimic and not self.mimic_factor
         supports = [np.asarray(s, dtype=np.int64) for s, _, _, _ in locs]
         self.plan = plan = SparseCholeskyPlan(parent, supports)
         KJ = max(1, plan.KJ)
@@ -233,7 +297,9 @@ class DirectSparseBuffers:
         if KL >= 4096:
             raise NotImplementedError("closure_direct_factor='sparse': at most 4095 closures per world")
         self.KJ = KJ
-        self.MAXR = int(rows_np[:KL].max())
+        rows_all = np.array([r for _, _, _, r in locs], dtype=np.int32)
+        self.MAXR = int(rows_all.max())
+        self.KL = KL
         sup_dof = np.full((KL, KJ), 0, dtype=np.int32)
         sup_side = np.zeros((KL, KJ), dtype=np.int32)
         sup_count = np.zeros(KL, dtype=np.int32)
@@ -241,7 +307,7 @@ class DirectSparseBuffers:
             sup_count[kl] = len(s)
             sup_dof[kl, : len(s)] = s
             sup_side[kl, : len(s)] = side
-        self.mid = np.array([m for _, _, m, _ in locs], dtype=bool)
+        self.mid = np.array([m for _, _, m, _ in locs[: self.KL_real]], dtype=bool)
         self.mid_local = wp.array(self.mid.astype(np.int32), dtype=wp.int32, device=device)
 
         def i32(x):
@@ -252,7 +318,15 @@ class DirectSparseBuffers:
         self.sup_dof = i32(sup_dof.reshape(-1))
         self.sup_side = i32(sup_side.reshape(-1))
         self.sup_count = i32(sup_count)
-        self.rows_local = i32(rows_np[:KL])
+        self.rows_local = i32(rows_all)
+        self.mim_local0, self.mim_local1 = i32(mim_local0), i32(mim_local1)
+        self.mim_depth1, self.mim_kl = i32(mim_depth1), i32(mim_kl)
+        # Closure tables the solve and sweep read (start, slot, valid flag in column 7): the solver's own unless mimic
+        # rows are factored, then per-world tables of KL entries (closures, then mimic rows) refreshed every step.
+        if self.mimic_factor:
+            self.f_start = i32(np.arange(W, dtype=np.int64) * KL)
+            self.f_slot = wp.full(W * KL, -1, dtype=wp.int32, device=device)
+            self.f_geom = wp.zeros((W * KL, CLOSURE_FLOATS), dtype=wp.float32, device=device)
         self.ancestors = i32(plan.ancestors)
         self.ancestors_flat = i32(plan.ancestors.reshape(-1))
         self.na = i32(plan.na)
@@ -360,8 +434,8 @@ class DirectSparseBuffers:
         if self.compact:
             from .closure_direct_compact import self_contacts_possible  # noqa: PLC0415
 
-            self.sides = 2 if self_contacts_possible(solver, a0) else 1
-            self.C = max(1, M_D - int(rows_np[:KL].sum()))
+            self.sides = 2 if (self_contacts_possible(solver, a0) or self.two_sided_mimic) else 1
+            self.C = max(1, M_D - int(rows_all.sum()))
         # Worlds per warp of the compact contact sweep (closure_direct_compact.py).
         self.compact_g = 1
         if self.compact:
@@ -449,6 +523,8 @@ class DirectSparseBuffers:
             "midpoint": int(self.mid.sum()),
             "compact_rows": self.C if self.compact else 0,
             "compact_sides": self.sides if self.compact else 0,
+            "mimic_rows_per_world": self.MPW,
+            "mimic_mode": self.mimic_mode if self.n_mimic else "none",
             "y_warps": self.yw,
             "y_rows_per_warp": self.yr,
             "compact_worlds_per_warp": self.compact_g,
@@ -1154,6 +1230,136 @@ def launch_connect_rows(solver, state_in, state_aug) -> None:
     )
 
 
+@wp.kernel
+def ds_pack_closure_tables(
+    connect_art: wp.array[int],
+    art_to_world: wp.array[int],
+    closure_local: wp.array[int],
+    connect_slot: wp.array[int],
+    geom_closure: wp.array2d[float],
+    n_local: int,
+    # outputs
+    f_slot: wp.array[int],
+    f_geom: wp.array2d[float],
+):
+    """Copy each loop closure's slot and valid flag into the per-world factored-row tables."""
+    k = wp.tid()
+    i = art_to_world[connect_art[k]] * n_local + closure_local[k]
+    f_slot[i] = connect_slot[k]
+    f_geom[i, 7] = geom_closure[k, 7]
+
+
+@wp.kernel
+def ds_factor_mimic_rows(
+    mimic_slot: wp.array[int],
+    mimic_world: wp.array[int],
+    mimic_kl: wp.array[int],
+    mimic_local0: wp.array[int],
+    mimic_local1: wp.array[int],
+    mimic_q0: wp.array[int],
+    mimic_q1: wp.array[int],
+    mimic_equality: wp.array[int],
+    mimic_owner: wp.array[int],
+    equality_polycoef: wp.array2d[float],
+    joint_mimic_coeffs: wp.array[wp.vec2],
+    joint_q: wp.array[float],
+    n_local: int,
+    maxr: int,
+    kj: int,
+    # outputs
+    world_row_type: wp.array2d[int],
+    world_row_parent: wp.array2d[int],
+    world_row_mu: wp.array2d[float],
+    world_phi: wp.array2d[float],
+    world_target_velocity: wp.array2d[float],
+    Jw: wp.array2d[float],
+    f_slot: wp.array[int],
+    f_geom: wp.array2d[float],
+):
+    """Mimic rows as one-row closures of the factor (``closure_direct_mimic="factor"``): ``J = e_f - c1 e_l`` on the
+    support ``sorted(f, l)``, written every step (the solve scales the row by ``sqrt(w)`` in place)."""
+    k = wp.tid()
+    slot = mimic_slot[k]
+    world = mimic_world[k]
+    kl = mimic_kl[k]
+    i = world * n_local + kl
+    f_slot[i] = slot
+    if slot < 0:
+        f_geom[i, 7] = 0.0
+        return
+    f_geom[i, 7] = 1.0
+    equality = mimic_equality[k]
+    c = wp.vec2(0.0, 0.0)
+    if equality >= 0:
+        c = wp.vec2(equality_polycoef[equality, 0], equality_polycoef[equality, 1])
+    else:
+        c = joint_mimic_coeffs[mimic_owner[k]]
+    world_row_type[world, slot] = PGS_CONSTRAINT_TYPE_MIMIC
+    world_row_parent[world, slot] = -1
+    world_row_mu[world, slot] = 0.0
+    world_phi[world, slot] = joint_q[mimic_q0[k]] - c[1] * joint_q[mimic_q1[k]] - c[0]
+    world_target_velocity[world, slot] = 0.0
+    base = kl * maxr * kj
+    a0 = int(0)
+    if mimic_local0[k] > mimic_local1[k]:
+        a0 = 1
+    Jw[world, base + a0] = 1.0
+    Jw[world, base + 1 - a0] = -c[1]
+
+
+def launch_factor_mimic_rows(solver, state_in) -> None:
+    """Refresh the factored-row tables: closures from their slots, mimic rows built as one-row closures."""
+    buf = solver._closure_direct_sparse
+    device = solver.model.device
+    if solver._connect_count:
+        wp.launch(
+            ds_pack_closure_tables,
+            dim=solver._connect_count,
+            inputs=[
+                solver._connect_art,
+                solver._art_to_world,
+                buf.closure_local,
+                solver._connect_slot,
+                buf.geom_closure,
+                buf.KL,
+            ],
+            outputs=[buf.f_slot, buf.f_geom],
+            device=device,
+        )
+    wp.launch(
+        ds_factor_mimic_rows,
+        dim=solver._mimic_count,
+        inputs=[
+            solver._mimic_slot,
+            solver._mimic_world,
+            buf.mim_kl,
+            buf.mim_local0,
+            buf.mim_local1,
+            solver._mimic_q0,
+            solver._mimic_q1,
+            solver._mimic_equality,
+            solver._mimic_owner,
+            solver._equality_polycoef,
+            solver._joint_mimic_coeffs,
+            state_in.joint_q,
+            buf.KL,
+            buf.MAXR,
+            buf.KJ,
+        ],
+        outputs=[
+            solver._row_type,
+            solver._row_parent,
+            solver._row_mu,
+            solver._phi,
+            solver._target_velocity,
+            buf.Jw,
+            buf.f_slot,
+            buf.f_geom,
+        ],
+        device=device,
+    )
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Solve: one block per world (rows, assembly, supernodal factor, solves, v and impulses)
 # ---------------------------------------------------------------------------------------------------------------
@@ -1201,6 +1407,8 @@ def get_ds_solve_kernel(
 
     CONTACT = int(PGS_CONSTRAINT_TYPE_CONTACT)
     FRICTION = int(PGS_CONSTRAINT_TYPE_FRICTION)
+    LIMIT = int(PGS_CONSTRAINT_TYPE_JOINT_LIMIT)
+    MIMIC = int(PGS_CONSTRAINT_TYPE_MIMIC)
     # Contact rows (CMODE 1, "elim"): their responses Y = K^-1 J^T through the closure factor, after the closure solve.
     contact_common = f"""
     const int ccnt = min(constraint_count.data[world], {M_D});
@@ -1258,7 +1466,7 @@ def get_ds_solve_kernel(
             for (int g = warp; g * {R} < nc; g += {YW}) {{
                 {each("const int r{k} = g * " + str(R) + " + {k};")}
                 {each("const int t{k} = r{k} < nc ? row_type.data[wrow + cb + r{k}] : -1;")}
-                {each("const bool ok{k} = t{k} == " + str(CONTACT) + " || t{k} == " + str(FRICTION) + ";")}
+                {each("const bool ok{k} = t{k} == " + str(CONTACT) + " || t{k} == " + str(FRICTION) + " || t{k} == " + str(LIMIT) + " || t{k} == " + str(MIMIC) + ";")}
                 if (lane == 0) {{ {each("if (r{k} < nc && !ok{k}) atomicAdd(&status.data[6], 1);")} }}
                 {each("const float* Jr{k} = Jc + (size_t)(ok{k} ? r{k} : 0) * " + str(KS) + ";")}
                 {each("const int hd{k} = ok{k} ? Hc[r{k}] : 0;")}
@@ -1351,7 +1559,7 @@ def get_ds_solve_kernel(
         if (warp < {YW}) {{
             for (int r = warp; r < nc; r += {YW}) {{
                 const int t = row_type.data[wrow + cb + r];
-                if (t != {CONTACT} && t != {FRICTION}) {{
+                if (t != {CONTACT} && t != {FRICTION} && t != {LIMIT} && t != {MIMIC}) {{
                     if (lane == 0) atomicAdd(&status.data[6], 1);
                     continue;
                 }}
@@ -1418,7 +1626,7 @@ def get_ds_solve_kernel(
     {{{head}
         for (int r = 0; r < nc; r++) {{
             const int t = row_type.data[wrow + cb + r];
-            if (t != {CONTACT} && t != {FRICTION}) {{
+            if (t != {CONTACT} && t != {FRICTION} && t != {LIMIT} && t != {MIMIC}) {{
                 if (tid == 0) atomicAdd(&status.data[6], 1);
                 continue;
             }}
@@ -2382,9 +2590,7 @@ def launch_solve(solver, rhs: wp.array, iterations: int, dt: float) -> None:
         kernel,
         dim=[buf.W],
         inputs=[
-            buf.world_closure_start,
-            solver._connect_slot,
-            buf.geom_closure,
+            *buf.closure_tables(solver),
             buf.rows_local,
             buf.sup_count,
             buf.sup_dof,

@@ -71,6 +71,13 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     ``1e-4``; under the landing impact it reaches about 200 N on the non-root bodies, about half the serial sweep's
     parent force, while the in-plane part stays within the serial sweeps' own spread (about 0.1% of the closure
     force at ``1e-4`` with 64 sweeps).
+    With ``closure_direct_contacts="elim"`` the solve also takes joint-limit rows and mimic rows: like contact
+    rows, their responses come from the closure factor and the same sweeps solve them, the limit rows projected to a
+    non-negative impulse and the mimic rows bilateral. ``closure_direct_mimic="factor"`` instead adds each mimic row to
+    the factor's static pattern as a one-row closure (default ``"sweep"``). These sweeps run plain by default;
+    ``SolverSteel(nesterov_momentum=True)`` adds Steel's Nesterov momentum to them, which on a gripper holding an
+    object lets one substep reach what plain sweeps need many substeps for. Without ``"elim"``, joint limits and swept
+    mimic rows raise :class:`NotImplementedError`, as does a free rigid body or more than one articulation per world.
     ``closure_compact_worlds_per_warp`` packs that many worlds into each warp of those sweeps (1, 2, 4, 8,
     16 or 32, each world on ``32 / G`` lanes; same results to float32 rounding, bitwise when ``32 / G`` lanes
     cover the longest DOF path). The default ``"auto"`` keeps one world per warp until the warps no longer fit

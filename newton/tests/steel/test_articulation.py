@@ -5966,7 +5966,8 @@ def test_sparse_direct_closure_solve_keeps_folded_scissors_unshifted(test, devic
 
 
 def test_sparse_direct_closure_solve_rejects_mimic_rows(test, device):
-    """A MuJoCo joint equality or a joint-owned mimic on the closure ladder raises instead of being dropped."""
+    """A MuJoCo joint equality or a joint-owned mimic on the closure ladder raises without the elim compact rows that
+    sweep it (instead of being dropped)."""
     for kind in ("equality", "joint_mimic"):
         with test.subTest(kind=kind):
             template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
@@ -6056,7 +6057,7 @@ def _build_landing_four_bar(device, worlds=2, heights=None):
     return model
 
 
-def _four_bar_drop(device, overrides, iterations, steps=240, rest=40, worlds=2, heights=None):
+def _four_bar_drop(device, overrides, iterations, steps=240, rest=40, worlds=2, heights=None, nesterov_momentum=None):
     """Drop the floating four-bar; return the solver, the body origins [m] per step and the resting impulses.
 
     Per world: ``"contact"`` the last step's normal rows; ``"closure"`` the loop-closure rows and ``"parent_f"`` the
@@ -6071,6 +6072,7 @@ def _four_bar_drop(device, overrides, iterations, steps=240, rest=40, worlds=2, 
             update_mass_matrix_interval=1,
             articulation_constraint_max=256,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            nesterov_momentum=nesterov_momentum,
         )
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
@@ -6132,6 +6134,226 @@ def test_sparse_direct_contact_elim_matches_the_serial_sweep(test, device):
         test.assertLess(np.linalg.norm(a - b), 1.0e-2 * np.linalg.norm(b), msg=f"world {w}: {a} vs {b}")
     f_elim, f_serial = elim_last["parent_f"], serial_last["parent_f"]
     test.assertLess(np.linalg.norm(f_elim - f_serial), 5.0e-2 * np.linalg.norm(f_serial))
+
+
+def test_sparse_direct_contact_elim_with_nesterov_matches_the_serial_sweep(test, device):
+    """elim with ``nesterov_momentum=True``: the accelerated compact sweep converges faster on the four-bar landing.
+
+    The landing of :func:`test_sparse_direct_contact_elim_matches_the_serial_sweep` with 8 contact sweeps, measured
+    against the same direct solve converged with 256 sweeps, so the comparison isolates the sweep's convergence from
+    how the direct solve and the serial sweep differ (that test bounds the latter). With momentum the body origins stay
+    within 0.15 mm through the landing and 0.05 mm at rest (on an RTX PRO 6000: 0.083 / 0.025 mm on the dense solve,
+    0.028 / 0.028 mm on the block solve), below 0.6x and 0.5x of the plain sweep's deviations at the same count
+    (0.17 / 0.094 and 0.23 / 0.089 mm). Two worlds per warp keep their own momentum history and land where one world per
+    warp does, and every foot carries load.
+    """
+    converged = {**_SPARSE_ELIM, "closure_direct_contact_sweeps": 256}
+    _, reference, _ = _four_bar_drop(device, converged, iterations=2)
+
+    def landing(g, nesterov):
+        overrides = {**_SPARSE_ELIM, "closure_direct_contact_sweeps": 8, "closure_compact_worlds_per_warp": g}
+        solver, bodies, last = _four_bar_drop(device, overrides, iterations=2, nesterov_momentum=nesterov)
+        test.assertEqual(solver._nesterov_momentum, nesterov)
+        np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
+        return bodies, last, np.linalg.norm(bodies - reference, axis=2).max(axis=1)
+
+    _, _, plain = landing(1, False)
+    bodies, last, accelerated = landing(1, True)
+    test.assertLess(accelerated.max(), 1.5e-4)
+    test.assertLess(accelerated[-1], 5.0e-5)
+    test.assertLess(accelerated.max(), 0.6 * plain.max())
+    test.assertLess(accelerated[-1], 0.5 * plain[-1])
+    for w, a in enumerate(last["contact"]):
+        test.assertEqual(len(a), 4, msg=f"world {w}")
+        test.assertTrue(np.all(a > 0.0), msg=f"world {w}: {a}")
+    packed, _, _ = landing(2, True)
+    np.testing.assert_allclose(packed, bodies, rtol=0.0, atol=1.0e-6)
+
+
+def _joint_rows_scene(device, case):
+    """A driven four-bar (BALL closure) with joint-limit or mimic rows; ``case`` picks them.
+
+    ``"limit"``: a pendulum branch under gravity driven past its 0.4 rad upper limit (fixed base). ``"mimic"``: one
+    branch driven, a sibling branch mimics it with ``q2 = 0.05 - 0.5 q1`` (two-sided compact row). ``"fourbar_limit"``:
+    the rocker meets a 0.25 rad limit while the driven crank swings. ``"fourbar_mimic"``: a branch mimics the crank with
+    ``q2 = 0.9 q_crank``. The four-bar cases float without gravity, so the linear momentum is checked too.
+    Returns the model, the (follower, leader, c0, c1) of the mimic row or None.
+    """
+    floating = case.startswith("fourbar")
+    b = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0 if floating else -9.81))
+    y = wp.vec3(0.0, 1.0, 0.0)
+    z0 = 0.6
+
+    def rod(x, z, length=0.2, mass=0.5):
+        i = mass * length * length / 12.0
+        return b.add_link(
+            xform=wp.transform(wp.vec3(x, 0.0, z), wp.quat_identity()),
+            mass=mass,
+            inertia=wp.mat33(np.diag([i, i, 1e-4])),
+        )
+
+    joints = []
+    if floating:
+        base = b.add_link(
+            xform=wp.transform(wp.vec3(0.2, 0.0, z0), wp.quat_identity()),
+            mass=2.0,
+            inertia=wp.mat33(np.diag([0.01, 0.03, 0.03])),
+        )
+        joints.append(b.add_joint_free(base))
+        parent, off = base, np.array([-0.2, 0.0, 0.0])
+    else:
+        parent, off = -1, np.array([0.0, 0.0, z0])
+
+    def pivot(x):
+        return wp.transform(wp.vec3(*(off + np.array([x, 0.0, 0.0]))), wp.quat_identity())
+
+    half = wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity())
+    crank = rod(0.0, z0 - 0.1)
+    j_crank = b.add_joint_revolute(
+        parent, crank, axis=y, parent_xform=pivot(0.0), child_xform=half, target_ke=200.0, target_kd=5.0
+    )
+    coupler = rod(0.2, z0 - 0.2, length=0.4, mass=0.4)
+    j_coupler = b.add_joint_revolute(
+        crank,
+        coupler,
+        axis=y,
+        parent_xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity()),
+        child_xform=wp.transform(wp.vec3(-0.2, 0.0, 0.0), wp.quat_identity()),
+    )
+    rocker = rod(0.4, z0 - 0.1)
+    upper = 0.25 if case == "fourbar_limit" else MAXVAL
+    j_rocker = b.add_joint_revolute(
+        parent, rocker, axis=y, parent_xform=pivot(0.4), child_xform=half, limit_lower=-MAXVAL, limit_upper=upper
+    )
+    joints += [j_crank, j_coupler, j_rocker]
+    branches = {}
+    if case in ("limit", "mimic", "fourbar_mimic"):
+        lim = 0.4 if case == "limit" else MAXVAL
+        branches["p1"] = b.add_joint_revolute(
+            parent,
+            rod(-0.3, z0 - 0.1),
+            axis=y,
+            parent_xform=pivot(-0.3),
+            child_xform=half,
+            limit_lower=-lim,
+            limit_upper=lim,
+            target_ke=20.0,
+            target_kd=0.5,
+        )
+        branches["p2"] = b.add_joint_revolute(
+            parent, rod(0.7, z0 - 0.1), axis=y, parent_xform=pivot(0.7), child_xform=half
+        )
+        joints += [branches["p1"], branches["p2"]]
+    b.add_articulation(joints)
+    b.add_joint_ball(
+        coupler,
+        rocker,
+        parent_xform=wp.transform(wp.vec3(0.2, 0.0, 0.0), wp.quat_identity()),
+        child_xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity()),
+    )
+    mimic = None
+    if case == "mimic":
+        mimic = (branches["p2"], branches["p1"], 0.05, -0.5)
+    elif case == "fourbar_mimic":
+        mimic = (branches["p2"], j_crank, 0.0, 0.9)
+    if mimic is not None:
+        b.set_joint_mimic(mimic[0], mimic[1], coeffs=mimic[2:])
+    model = b.finalize(device=device)
+    targets, qs = model.joint_target_q.numpy(), model.joint_q_start.numpy()
+    targets[qs[j_crank]] = 0.0 if case == "limit" else 0.6
+    if branches:
+        targets[qs[branches["p1"]]] = 1.0 if case == "limit" else 0.8
+    model.joint_target_q.assign(targets)
+    return model, mimic
+
+
+def _joint_rows_run(device, case, overrides, iterations, steps=360, nesterov_momentum=False):
+    """Step a :func:`_joint_rows_scene`; returns joint q per step, limit penetration [rad], mimic error [rad] after
+    the first 0.25 s, the closure gap [m] and the linear momentum [kg m/s] per step, and the solver."""
+    model, mimic = _joint_rows_scene(device, case)
+    with kernel_overrides(overrides):
+        solver = SolverSteel(
+            model,
+            iterations=iterations,
+            enable_joint_limits=True,
+            update_mass_matrix_interval=1,
+            nesterov_momentum=nesterov_momentum,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        )
+    solver._default_angular_damping.fill_(0.0)
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    control = model.control()
+    qs, ds = model.joint_q_start.numpy(), model.joint_qd_start.numpy()
+    lower, upper = model.joint_limit_lower.numpy(), model.joint_limit_upper.numpy()
+    limited = [
+        (qs[j], lower[ds[j]], upper[ds[j]])
+        for j in range(model.joint_count)
+        if model.joint_type.numpy()[j] == newton.JointType.REVOLUTE and model.joint_articulation.numpy()[j] >= 0
+    ]
+    mass = model.body_mass.numpy().astype(np.float64)
+    traj, pen, mim, gap, mom = [], [], [], [], []
+    for step in range(steps):
+        state_0.clear_forces()
+        solver.step(state_0, state_1, control, None, 1.0 / 240.0)
+        state_0, state_1 = state_1, state_0
+        q = state_0.joint_q.numpy()
+        traj.append(q.copy())
+        p = 0.0
+        for i, lo, hi in limited:
+            if abs(hi) < MAXVAL:
+                p = max(p, q[i] - hi)
+            if abs(lo) < MAXVAL:
+                p = max(p, lo - q[i])
+        pen.append(p)
+        if mimic is not None and step >= 60:
+            f, lead, c0, c1 = mimic
+            mim.append(abs(q[qs[f]] - c1 * q[qs[lead]] - c0))
+        gap.append(_loop_anchor_gap(model, state_0))
+        mom.append(np.linalg.norm((mass[:, None] * state_0.body_qd.numpy()[:, :3]).sum(axis=0)))
+    return np.asarray(traj), np.asarray(pen), np.asarray(mim), np.asarray(gap), np.asarray(mom), solver
+
+
+_SPARSE_JOINT_ROWS = {**_SPARSE_ELIM, "closure_direct_contact_sweeps": 64}
+
+
+def test_sparse_direct_joint_rows_match_the_serial_sweep(test, device):
+    """Joint-limit and mimic rows on the sparse direct solve follow a converged serial sweep.
+
+    The direct solve factors the loop closure and sweeps the limit and mimic rows (with contacts, in elim's compact
+    rows) using responses through the closure factor; ``closure_direct_mimic="factor"`` factors the mimic rows with the
+    closure instead, and ``nesterov_momentum=True`` accelerates the compact sweep. Against 256 plain serial
+    iterations: trajectories within 5e-4 rad, limits held to float32 rounding,
+    mimic rows as exact as the serial sweep's, the same linear momentum (the floating cases' only leak is the implicit
+    drives', shared by both). A limit pushing through the four-bar loads the closure; with ``closure_direct_eps =
+    1e-4`` its compliance in the regularized factor leaves the loop open by about 2e-5 m (serial: 2e-7 m), while the
+    other cases keep it at float32 rounding.
+    """
+    for case in ("limit", "mimic", "fourbar_limit", "fourbar_mimic"):
+        traj, pen, mim, _gap, mom, _ = _joint_rows_run(device, case, {}, iterations=256)
+        modes = ["sweep", "factor", "sweep_nesterov"] if case.endswith("mimic") else ["sweep", "sweep_nesterov"]
+        for mode in modes:
+            with test.subTest(case=case, mimic=mode):
+                overrides = {**_SPARSE_JOINT_ROWS, "closure_direct_mimic": mode.split("_")[0]}
+                d_traj, d_pen, d_mim, d_gap, d_mom, solver = _joint_rows_run(
+                    device, case, overrides, iterations=2, nesterov_momentum=mode == "sweep_nesterov"
+                )
+                buf = solver._closure_direct_sparse
+                np.testing.assert_array_equal(buf.status.numpy(), 0)
+                test.assertEqual(buf.mimic_factor, mode == "factor" and case.endswith("mimic"))
+                np.testing.assert_allclose(d_traj, traj, rtol=0.0, atol=5.0e-4)
+                test.assertLess(d_pen.max(), pen.max() + 1.0e-5)
+                if case.endswith("mimic"):
+                    test.assertLess(d_mim.max(), max(mim.max(), 1.0e-6) * 2.0)
+                test.assertLess(d_gap.max(), 5.0e-5 if case == "fourbar_limit" else 1.0e-6)
+                if case.startswith("fourbar"):  # floating, no gravity: only those conserve momentum
+                    np.testing.assert_allclose(d_mom, mom, rtol=1.0e-3, atol=1.0e-5)
+    # The limit is reached and held in the limit cases, and their rows really ran through the compact sweep.
+    traj, pen, _, _, _, solver = _joint_rows_run(device, "limit", _SPARSE_JOINT_ROWS, iterations=2, steps=240)
+    model, _ = _joint_rows_scene(device, "limit")
+    p1 = model.joint_q_start.numpy()[3]  # crank, coupler, rocker, then the limited branch
+    test.assertAlmostEqual(float(traj[-1, p1]), 0.4, delta=1.0e-4)
+    test.assertTrue(solver._ds_joint_rows)
 
 
 def _contact_ladder(device, offsets, constraint_max=128):
@@ -6304,7 +6526,6 @@ def test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction(
     """
     model = _build_landing_four_bar(device)
     for options in (
-        {"nesterov_momentum": True},
         {"friction_mode": "bisection", "friction_anchor_beta": 0.0},
         {"enable_joint_velocity_limits": True},
     ):
@@ -6767,6 +6988,8 @@ for _name in (
     "test_sparse_direct_closure_solve_sizes_shared_memory_from_the_device",
     "test_sparse_direct_closure_solve_rejects_mimic_rows",
     "test_sparse_direct_contact_elim_matches_the_serial_sweep",
+    "test_sparse_direct_contact_elim_with_nesterov_matches_the_serial_sweep",
+    "test_sparse_direct_joint_rows_match_the_serial_sweep",
     "test_sparse_direct_contact_responses_match_float64",
     "test_sparse_direct_contact_elim_is_translation_invariant",
     "test_sparse_direct_contact_elim_rejects_unsupported_options_at_construction",
@@ -6788,6 +7011,8 @@ for _name in (
     "test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve",
     "test_sparse_direct_closure_solve_keeps_moving_scissors_finite",
     "test_sparse_direct_contact_elim_matches_the_serial_sweep",
+    "test_sparse_direct_contact_elim_with_nesterov_matches_the_serial_sweep",
+    "test_sparse_direct_joint_rows_match_the_serial_sweep",
     "test_sparse_direct_contact_responses_match_float64",
     "test_sparse_direct_contact_elim_is_translation_invariant",
 ):
