@@ -5211,6 +5211,66 @@ def test_flat_parallelogram_closure_keeps_its_weak_live_row(test, device, overri
             test.assertLess(_flat_parallelogram_coupler_rate(device, closure, overrides), 1.0e-2)
 
 
+def test_weak_closure_row_next_to_a_kinematic_column_stays_live(test, device, overrides=None):
+    """A weak live closure row stays live when a large kinematic column lies along the weak row next to it.
+
+    Four hinges carry a world BALL closure's anchor; in the closure's frame their columns at the anchor are 100 x
+    (responding), 0.01 y (responding), 0.003 z (responding) and 100 y (the first hinge, on a kinematic body). All three
+    point rows are live: the responding parts are 100, 0.01 and 0.003. Both weak rows sit below float32 rounding of the
+    Gram matrix, so its eigenbasis mixes them and the second rotation separates them, which moves the kinematic
+    column's large share from both turned rows into the y row. Rotating sums that hold that share, rather than summing
+    the final rows, cancelled the z row's 1e-5 squared norm under the absolute 1e-8 floor in some orientations.
+    """
+    origins = [np.array(v) for v in ((-100.0, 0.0, 0.0), (0.0, 0.0, -100.0), (-0.01, 0.0, 0.0), (0.0, -0.003, 0.0))]
+    axes = [(0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)]
+    anchor = wp.vec3(0.3, -0.2, 1.0)
+    turns = (
+        ((0.48, -0.24, 0.96), 1.02),
+        ((0.02, 1.55, 0.55), 1.08),
+        ((-0.24, 1.0, -0.89), 2.05),
+        ((-2.83, 1.02, -0.96), 2.52),
+        ((0.23, -2.49, 0.69), 0.7),
+        ((-2.03, -0.91, 0.71), 2.9),
+        ((1.59, -1.19, 0.35), 0.8),
+    )
+    for turn_axis, turn_angle in turns:
+        with test.subTest(turn_axis=turn_axis, turn_angle=turn_angle):
+            b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            turn = wp.quat_from_axis_angle(wp.normalize(wp.vec3(*turn_axis)), turn_angle)
+            links = [b.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1), is_kinematic=i == 0) for i in range(4)]
+            joints = [
+                b.add_joint_revolute(
+                    -1,
+                    links[0],
+                    axis=wp.vec3(*axes[0]),
+                    parent_xform=wp.transform(wp.quat_rotate(turn, wp.vec3(*origins[0])) + anchor, turn),
+                )
+            ]
+            for i in range(1, 4):
+                joints.append(
+                    b.add_joint_revolute(
+                        links[i - 1],
+                        links[i],
+                        axis=wp.vec3(*axes[i]),
+                        parent_xform=wp.transform(wp.vec3(*(origins[i] - origins[i - 1])), wp.quat_identity()),
+                    )
+                )
+            b.add_articulation(joints)
+            b.add_joint_ball(
+                -1,
+                links[3],
+                parent_xform=wp.transform(anchor, wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(*(-origins[3])), wp.quat_identity()),
+            )
+            model = b.finalize(device=device)
+            with kernel_overrides(overrides or {}):
+                solver = SolverSteel(model, iterations=8, baumgarte=_BETA)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            solver.step(state_0, state_1, model.control(), None, _DT)
+            test.assertEqual(int((solver._connect_row_inv_norm.numpy()[0, :3] > 0.0).sum()), 3)
+
+
 def test_closure_row_basis_rejects_unknown_values(test, device):
     """Construction rejects a closure row basis other than "eig" and "world"."""
     model = _build_four_bar().finalize(device=device)
@@ -6821,6 +6881,7 @@ for _name in (
     "test_tumbling_revolute_closure_keeps_out_of_plane_error_out_of_plane",
     "test_revolute_closure_keeps_an_unreachable_hinge_error_out_of_its_live_hinge_row",
     "test_flat_parallelogram_closure_keeps_its_weak_live_row",
+    "test_weak_closure_row_next_to_a_kinematic_column_stays_live",
     "test_closure_row_basis_rejects_unknown_values",
 ):
     add_function_test(TestSteelClosureRowBasis, _name, globals()[_name], devices=get_test_devices())
@@ -6830,6 +6891,7 @@ for _name in (
     "test_tumbling_revolute_closure_keeps_out_of_plane_error_out_of_plane",
     "test_revolute_closure_keeps_an_unreachable_hinge_error_out_of_its_live_hinge_row",
     "test_flat_parallelogram_closure_keeps_its_weak_live_row",
+    "test_weak_closure_row_next_to_a_kinematic_column_stays_live",
 ):
     add_function_test(
         TestSteelClosureRowBasis,
