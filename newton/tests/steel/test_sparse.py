@@ -2284,9 +2284,13 @@ def _case(
     prescribed=False,
     heterogeneous=False,
     boxes=False,
+    deterministic=None,
     **overrides,
 ):
-    """Allocate a stable input state for eager and captured cache reuse."""
+    """Allocate a stable input state for eager and captured cache reuse.
+
+    ``deterministic`` fixes the contact order and the solver's row order, for tests that compare two builds row by row.
+    """
     model = _build_model(
         free_count=free_count,
         free_first=free_first,
@@ -2298,6 +2302,7 @@ def _case(
     solver = _make_solver(
         model,
         sparse,
+        deterministic=deterministic,
         **(
             {"articulation_constraint_max": 96 if robot_count > 1 else 64, "free_body_constraint_max": 64}
             if free_count or robot_count > 1
@@ -2307,7 +2312,7 @@ def _case(
     )
     state, out = model.state(), model.state()
     newton.eval_fk(model, state.joint_q, state.joint_qd, state)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=128 if free_count else 64)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=128 if free_count else 64, deterministic=deterministic)
     return model, solver, state, out, model.control(), pipeline, pipeline.contacts()
 
 
@@ -2327,7 +2332,15 @@ class TestSteelSparseSolver(unittest.TestCase):
         """Keep the sparse owner and change its finite-budget solution only after extrapolation starts."""
 
         def solve(iterations, momentum):
-            case = _case(True, free_count=1, boxes=True, iterations=iterations, nesterov_momentum=momentum)
+            # Two separate builds compare impulse rows, so their contacts and rows must come in the same order.
+            case = _case(
+                True,
+                free_count=1,
+                boxes=True,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                iterations=iterations,
+                nesterov_momentum=momentum,
+            )
             self.assertEqual(case[1]._sparse_mass_matrix_size, 9)
             _step(case)
             return case[1]._impulses.numpy(), case[2].joint_qd.numpy()
