@@ -4047,6 +4047,9 @@ class TestSteelSparseScaling(unittest.TestCase):
             s_sp, s_sp_out = s_sp_out, s_sp
             s_dn, s_dn_out = s_dn_out, s_dn
 
+        sparse_solver.check_constraint_capacity()
+        dense_solver.check_constraint_capacity()
+
         expected_art_count = sum(g["art_count"] for g in sparse_solver._sparse_topology_groups)
         status = sparse_solver._sparse_mass_matrix_status.numpy()
         self.assertEqual(status.shape, (expected_art_count,))
@@ -4078,7 +4081,7 @@ class TestSteelSparseScaling(unittest.TestCase):
             expected_topo_count=1,
             expected_mask_words=2,
             enable_joint_limits=True,
-            articulation_constraint_max=512,
+            articulation_constraint_max=1024,
             require_limits_every_world=True,
         )
 
@@ -4125,7 +4128,7 @@ class TestSteelSparseScaling(unittest.TestCase):
             expected_topo_count=2,
             expected_mask_words=2,
             enable_joint_limits=True,
-            articulation_constraint_max=512,
+            articulation_constraint_max=1024,
             require_limits_every_world=True,
         )
 
@@ -4209,6 +4212,8 @@ class TestSteelSparseScaling(unittest.TestCase):
         dense_solver.step(s_dn, s_dn_out, ctrl, contacts, 1.0 / 240.0)
         s_sp, s_sp_out = s_sp_out, s_sp
         s_dn, s_dn_out = s_dn_out, s_dn
+        sparse_solver.check_constraint_capacity()
+        dense_solver.check_constraint_capacity()
         np.testing.assert_allclose(s_sp.joint_q.numpy(), s_dn.joint_q.numpy(), rtol=5.0e-4, atol=5.0e-4)
         np.testing.assert_allclose(s_sp.joint_qd.numpy(), s_dn.joint_qd.numpy(), rtol=3.0e-3, atol=3.0e-3)
 
@@ -4218,6 +4223,8 @@ class TestSteelSparseScaling(unittest.TestCase):
         pipeline.collide(s_sp, contacts)
         sparse_solver.step(s_sp, s_sp_out, ctrl, contacts, 1.0 / 240.0)
         dense_solver.step(s_dn, s_dn_out, ctrl, contacts, 1.0 / 240.0)
+        sparse_solver.check_constraint_capacity()
+        dense_solver.check_constraint_capacity()
         np.testing.assert_allclose(s_sp_out.joint_q.numpy(), s_dn_out.joint_q.numpy(), rtol=5.0e-4, atol=5.0e-4)
         np.testing.assert_allclose(s_sp_out.joint_qd.numpy(), s_dn_out.joint_qd.numpy(), rtol=3.0e-3, atol=3.0e-3)
 
