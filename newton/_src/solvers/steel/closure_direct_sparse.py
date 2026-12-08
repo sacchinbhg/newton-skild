@@ -735,6 +735,8 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
         eig_block = f"""
     // Eigenbasis of each row group: point rows 0-2 (and a FIXED closure's rotation rows 3-5). The geometry kernel wrote
     // them along the world axes, so (phi, target) of the group are world vectors and rotate with E.
+    // Then one Jacobi rotation of the two smaller rows, from the Gram matrix of those rows turned into the eigenbasis,
+    // so a weak live row and a null one are told apart (see kernels.rebasis_connect_rows_for_size).
     for (int grp = 0; grp < (rows == 6 ? 2 : 1); grp++) {{
         float g6[6] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f}};
         #pragma unroll
@@ -749,6 +751,31 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
         for (int q = 0; q < 6; q++) for (int o = 16; o > 0; o >>= 1) g6[q] += __shfl_xor_sync(0xFFFFFFFF, g6[q], o);
         float Eg[3][3];
         SYM3_EIG(g6, Eg);
+        float m11 = 0.f, m22 = 0.f, m12 = 0.f;
+        #pragma unroll
+        for (int sl = 0; sl < {SL}; sl++) {{
+            const float sp = (side[sl] & 1) ? 1.0f : 0.0f, sc = (side[sl] & 2) ? 1.0f : 0.0f;
+            const float x0 = fr[sl] * (grp ? (sp - sc) * ang[sl][0] : sp * pa[sl][0] - sc * pb[sl][0]);
+            const float x1 = fr[sl] * (grp ? (sp - sc) * ang[sl][1] : sp * pa[sl][1] - sc * pb[sl][1]);
+            const float x2 = fr[sl] * (grp ? (sp - sc) * ang[sl][2] : sp * pa[sl][2] - sc * pb[sl][2]);
+            const float y1 = Eg[1][0] * x0 + Eg[1][1] * x1 + Eg[1][2] * x2;
+            const float y2 = Eg[2][0] * x0 + Eg[2][1] * x1 + Eg[2][2] * x2;
+            m11 += y1 * y1; m22 += y2 * y2; m12 += y1 * y2;
+        }}
+        for (int o = 16; o > 0; o >>= 1) {{
+            m11 += __shfl_xor_sync(0xFFFFFFFF, m11, o);
+            m22 += __shfl_xor_sync(0xFFFFFFFF, m22, o);
+            m12 += __shfl_xor_sync(0xFFFFFFFF, m12, o);
+        }}
+        {{
+            const float th2 = 0.5f * atan2f(2.0f * m12, m11 - m22);
+            const float c2 = cosf(th2), s2 = sinf(th2);
+            for (int q = 0; q < 3; q++) {{
+                const float u = Eg[1][q], v = Eg[2][q];
+                Eg[1][q] = c2 * u + s2 * v;
+                Eg[2][q] = -s2 * u + c2 * v;
+            }}
+        }}
         const int b0 = 3 * grp;
         const float p0 = ph[b0], p1 = ph[b0 + 1], p2 = ph[b0 + 2];
         const float t0 = tg[b0], t1 = tg[b0 + 1], t2 = tg[b0 + 2];
@@ -764,21 +791,27 @@ def get_ds_rows_kernel(KJ: int, MAXR: int, M_D: int, EIG: int = 0) -> wp.Kernel:
     // A REVOLUTE closure's two hinge rows in the eigenbasis of their 2x2 Gram (one Jacobi rotation in the hinge-normal
     // plane): a hinge normal that no joint of the loop turns is then an exactly null row however the parent turns.
     if (rows == 5) {{
-        float h00 = 0.f, h11 = 0.f, h01 = 0.f;
-        #pragma unroll
-        for (int sl = 0; sl < {SL}; sl++) {{
-            const float sp = (side[sl] & 1) ? 1.0f : 0.0f, sc = (side[sl] & 2) ? 1.0f : 0.0f;
-            const float w3 = ed[3][0] * ang[sl][0] + ed[3][1] * ang[sl][1] + ed[3][2] * ang[sl][2];
-            const float w4 = ed[4][0] * ang[sl][0] + ed[4][1] * ang[sl][1] + ed[4][2] * ang[sl][2];
-            const float x3 = fr[sl] * (sp - sc) * w3, x4 = fr[sl] * (sp - sc) * w4;
-            h00 += x3 * x3; h11 += x4 * x4; h01 += x3 * x4;
+        // Two passes, as the 3x3 groups: the second rotation diagonalizes the Gram matrix of the turned rows.
+        float th = 0.0f;
+        for (int pass = 0; pass < 2; pass++) {{
+            const float c1 = cosf(th), s1 = sinf(th);
+            float h00 = 0.f, h11 = 0.f, h01 = 0.f;
+            #pragma unroll
+            for (int sl = 0; sl < {SL}; sl++) {{
+                const float sp = (side[sl] & 1) ? 1.0f : 0.0f, sc = (side[sl] & 2) ? 1.0f : 0.0f;
+                const float w3 = ed[3][0] * ang[sl][0] + ed[3][1] * ang[sl][1] + ed[3][2] * ang[sl][2];
+                const float w4 = ed[4][0] * ang[sl][0] + ed[4][1] * ang[sl][1] + ed[4][2] * ang[sl][2];
+                const float r3 = fr[sl] * (sp - sc) * w3, r4 = fr[sl] * (sp - sc) * w4;
+                const float x3 = c1 * r3 + s1 * r4, x4 = -s1 * r3 + c1 * r4;
+                h00 += x3 * x3; h11 += x4 * x4; h01 += x3 * x4;
+            }}
+            for (int o = 16; o > 0; o >>= 1) {{
+                h00 += __shfl_xor_sync(0xFFFFFFFF, h00, o);
+                h11 += __shfl_xor_sync(0xFFFFFFFF, h11, o);
+                h01 += __shfl_xor_sync(0xFFFFFFFF, h01, o);
+            }}
+            th += 0.5f * atan2f(2.0f * h01, h00 - h11);
         }}
-        for (int o = 16; o > 0; o >>= 1) {{
-            h00 += __shfl_xor_sync(0xFFFFFFFF, h00, o);
-            h11 += __shfl_xor_sync(0xFFFFFFFF, h11, o);
-            h01 += __shfl_xor_sync(0xFFFFFFFF, h01, o);
-        }}
-        const float th = 0.5f * atan2f(2.0f * h01, h00 - h11);
         const float c = cosf(th), s = sinf(th);
         float e3[3], e4[3];
         for (int q = 0; q < 3; q++) {{ e3[q] = c * ed[3][q] + s * ed[4][q]; e4[q] = -s * ed[3][q] + c * ed[4][q]; }}

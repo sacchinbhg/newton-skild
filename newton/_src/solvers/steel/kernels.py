@@ -4670,6 +4670,19 @@ def _write_raw_connect_row(
     world_target_velocity[world, slot] = target
 
 
+@wp.func
+def _rotated_row_norms(a: wp.vec4, c: float, s: float) -> wp.vec3:
+    """Squared norms of three rows after turning the last two by the angle with cosine ``c`` and sine ``s``.
+
+    ``a`` holds the rows' sums before the turn: row 0 squared, row 1 squared, row 2 squared and rows 1 x 2.
+    """
+    return wp.vec3(
+        a[0],
+        c * c * a[1] + 2.0 * c * s * a[3] + s * s * a[2],
+        s * s * a[1] - 2.0 * c * s * a[3] + c * c * a[2],
+    )
+
+
 @wp.kernel
 def rebasis_connect_rows_for_size(
     articulation_dof_start: wp.array[int],
@@ -4724,60 +4737,108 @@ def rebasis_connect_rows_for_size(
     for grp in range(n_groups):
         b0 = 3 * grp
         s0 = base_slot + b0
+        # The eigenbasis E of the Gram matrix, then one Jacobi rotation of its two smaller rows from the Gram matrix of
+        # those rows turned into E. The Gram matrix squares the rows' conditioning, and its float32 rounding (about
+        # 1e-7 of its largest eigenvalue) hides a live row below about 3e-4 of the largest row norm, so E alone mixes a
+        # weak live row with a null one and can keep a false third row. The turned rows' small entries carry their own
+        # scale, so the rotation resolves them down to float32 rounding of the largest row (about 1e-7). The turned
+        # rows' sums give the rotation and, rotated by it, the final row norms, so the rows are read three times and
+        # written once.
         G = wp.mat33(0.0)
         for d in range(n_dofs):
             if kinematic_dof_mask[dof_start + d] == 0:
                 x = wp.vec3(J_group[group_idx, s0, d], J_group[group_idx, s0 + 1, d], J_group[group_idx, s0 + 2, d])
                 G += wp.outer(x, x)
         E = _sym3_eig_rows(G)
+        e0 = wp.vec3(E[0, 0], E[0, 1], E[0, 2])
+        e1 = wp.vec3(E[1, 0], E[1, 1], E[1, 2])
+        e2 = wp.vec3(E[2, 0], E[2, 1], E[2, 2])
+        # Sums of the turned rows: (row 0 squared, row 1 squared, row 2 squared, rows 1 x 2), all and responding DOFs.
+        a = wp.vec4(0.0)
+        a_free = wp.vec4(0.0)
+        for d in range(n_dofs):
+            x = wp.vec3(J_group[group_idx, s0, d], J_group[group_idx, s0 + 1, d], J_group[group_idx, s0 + 2, d])
+            y0 = wp.dot(e0, x)
+            y1 = wp.dot(e1, x)
+            y2 = wp.dot(e2, x)
+            sa = wp.vec4(y0 * y0, y1 * y1, y2 * y2, y1 * y2)
+            a += sa
+            if kinematic_dof_mask[dof_start + d] == 0:
+                a_free += sa
+        th2 = 0.5 * wp.atan2(2.0 * a_free[3], a_free[1] - a_free[2])
+        c2 = wp.cos(th2)
+        s2 = wp.sin(th2)
+        E = wp.matrix_from_rows(e0, c2 * e1 + s2 * e2, -s2 * e1 + c2 * e2)
+        nsq = _rotated_row_norms(a, c2, s2)
+        nsq_free = _rotated_row_norms(a_free, c2, s2)
         phi = E * wp.vec3(world_phi[world, s0], world_phi[world, s0 + 1], world_phi[world, s0 + 2])
         tgt = E * wp.vec3(
             world_target_velocity[world, s0], world_target_velocity[world, s0 + 1], world_target_velocity[world, s0 + 2]
         )
-        nsq = wp.vec3(0.0)
-        nsq_free = wp.vec3(0.0)
+        floor_free = rel_tol * rel_tol * wp.max(nsq_free[0], wp.max(nsq_free[1], nsq_free[2]))
+        inv = wp.vec3(0.0)
+        for i in range(3):
+            if nsq[i] > 1.0e-8 and nsq_free[i] > floor_free:
+                inv[i] = 1.0 / wp.sqrt(nsq[i])
+        # An inert row is written as zeros (not scaled by zero), so a non-finite row stays inert.
         for d in range(n_dofs):
             x = E * wp.vec3(J_group[group_idx, s0, d], J_group[group_idx, s0 + 1, d], J_group[group_idx, s0 + 2, d])
-            J_group[group_idx, s0, d] = x[0]
-            J_group[group_idx, s0 + 1, d] = x[1]
-            J_group[group_idx, s0 + 2, d] = x[2]
-            nsq += wp.cw_mul(x, x)
-            if kinematic_dof_mask[dof_start + d] == 0:
-                nsq_free += wp.cw_mul(x, x)
-        floor_free = rel_tol * rel_tol * wp.max(nsq_free[0], wp.max(nsq_free[1], nsq_free[2]))
-        for i in range(3):
-            inv = float(0.0)
-            if nsq[i] > 1.0e-8 and nsq_free[i] > floor_free:
-                inv = 1.0 / wp.sqrt(nsq[i])
-            # An inert row is written as zeros (not scaled by zero), so a non-finite row stays inert.
-            for d in range(n_dofs):
+            for i in range(3):
                 y = float(0.0)
-                if inv > 0.0:
-                    y = J_group[group_idx, s0 + i, d] * inv
+                if inv[i] > 0.0:
+                    y = x[i] * inv[i]
                 J_group[group_idx, s0 + i, d] = y
+        for i in range(3):
             p_i = float(0.0)
             t_i = float(0.0)
-            if inv > 0.0:
-                p_i = phi[i] * inv
-                t_i = tgt[i] * inv
+            if inv[i] > 0.0:
+                p_i = phi[i] * inv[i]
+                t_i = tgt[i] * inv[i]
             world_phi[world, s0 + i] = p_i
             world_target_velocity[world, s0 + i] = t_i
-            connect_row_inv_norm[k, b0 + i] = inv
+            connect_row_inv_norm[k, b0 + i] = inv[i]
             connect_row_dir[k, b0 + i] = wp.vec3(E[i, 0], E[i, 1], E[i, 2])
     if rows == 5:
-        # The two hinge rows, in the hinge-normal plane: one Jacobi rotation diagonalizes their 2x2 Gram.
+        # The two hinge rows, in the hinge-normal plane: one Jacobi rotation diagonalizes their 2x2 Gram, and a second
+        # one, from the sums of the turned rows, separates a weak live row from a null one (as the 3x3 groups).
         s3 = base_slot + 3
         g00 = float(0.0)
         g11 = float(0.0)
         g01 = float(0.0)
         for d in range(n_dofs):
             if kinematic_dof_mask[dof_start + d] == 0:
-                x3 = J_group[group_idx, s3, d]
-                x4 = J_group[group_idx, s3 + 1, d]
-                g00 += x3 * x3
-                g11 += x4 * x4
-                g01 += x3 * x4
-        th = 0.5 * wp.atan2(2.0 * g01, g00 - g11)
+                r3 = J_group[group_idx, s3, d]
+                r4 = J_group[group_idx, s3 + 1, d]
+                g00 += r3 * r3
+                g11 += r4 * r4
+                g01 += r3 * r4
+        th1 = 0.5 * wp.atan2(2.0 * g01, g00 - g11)
+        c1 = wp.cos(th1)
+        s1 = wp.sin(th1)
+        # Sums of the turned rows: (row 3 squared, row 4 squared, rows 3 x 4), all and responding DOFs.
+        h = wp.vec3(0.0)
+        h_free = wp.vec3(0.0)
+        for d in range(n_dofs):
+            r3 = J_group[group_idx, s3, d]
+            r4 = J_group[group_idx, s3 + 1, d]
+            x3 = c1 * r3 + s1 * r4
+            x4 = -s1 * r3 + c1 * r4
+            sh = wp.vec3(x3 * x3, x4 * x4, x3 * x4)
+            h += sh
+            if kinematic_dof_mask[dof_start + d] == 0:
+                h_free += sh
+        th2 = 0.5 * wp.atan2(2.0 * h_free[2], h_free[0] - h_free[1])
+        c2 = wp.cos(th2)
+        s2 = wp.sin(th2)
+        msq = wp.vec2(
+            c2 * c2 * h[0] + 2.0 * c2 * s2 * h[2] + s2 * s2 * h[1],
+            s2 * s2 * h[0] - 2.0 * c2 * s2 * h[2] + c2 * c2 * h[1],
+        )
+        msq_free = wp.vec2(
+            c2 * c2 * h_free[0] + 2.0 * c2 * s2 * h_free[2] + s2 * s2 * h_free[1],
+            s2 * s2 * h_free[0] - 2.0 * c2 * s2 * h_free[2] + c2 * c2 * h_free[1],
+        )
+        th = th1 + th2
         c = wp.cos(th)
         sn = wp.sin(th)
         d3 = connect_row_dir[k, 3]
@@ -4786,28 +4847,23 @@ def rebasis_connect_rows_for_size(
         p4 = world_phi[world, s3 + 1]
         t3 = world_target_velocity[world, s3]
         t4 = world_target_velocity[world, s3 + 1]
-        msq = wp.vec2(0.0)
-        msq_free = wp.vec2(0.0)
+        floor_free = rel_tol * rel_tol * wp.max(msq_free[0], msq_free[1])
+        hinv = wp.vec2(0.0)
+        for i in range(2):
+            if msq[i] > 1.0e-8 and msq_free[i] > floor_free:
+                hinv[i] = 1.0 / wp.sqrt(msq[i])
         for d in range(n_dofs):
-            x3 = J_group[group_idx, s3, d]
-            x4 = J_group[group_idx, s3 + 1, d]
-            y3 = c * x3 + sn * x4
-            y4 = -sn * x3 + c * x4
+            r3 = J_group[group_idx, s3, d]
+            r4 = J_group[group_idx, s3 + 1, d]
+            y3 = float(0.0)
+            y4 = float(0.0)
+            if hinv[0] > 0.0:
+                y3 = (c * r3 + sn * r4) * hinv[0]
+            if hinv[1] > 0.0:
+                y4 = (-sn * r3 + c * r4) * hinv[1]
             J_group[group_idx, s3, d] = y3
             J_group[group_idx, s3 + 1, d] = y4
-            msq += wp.vec2(y3 * y3, y4 * y4)
-            if kinematic_dof_mask[dof_start + d] == 0:
-                msq_free += wp.vec2(y3 * y3, y4 * y4)
-        floor_free = rel_tol * rel_tol * wp.max(msq_free[0], msq_free[1])
         for i in range(2):
-            inv = float(0.0)
-            if msq[i] > 1.0e-8 and msq_free[i] > floor_free:
-                inv = 1.0 / wp.sqrt(msq[i])
-            for d in range(n_dofs):
-                y = float(0.0)
-                if inv > 0.0:
-                    y = J_group[group_idx, s3 + i, d] * inv
-                J_group[group_idx, s3 + i, d] = y
             ci = c
             si = sn
             if i == 1:
@@ -4815,12 +4871,12 @@ def rebasis_connect_rows_for_size(
                 si = c
             p_i = float(0.0)
             t_i = float(0.0)
-            if inv > 0.0:
-                p_i = (ci * p3 + si * p4) * inv
-                t_i = (ci * t3 + si * t4) * inv
+            if hinv[i] > 0.0:
+                p_i = (ci * p3 + si * p4) * hinv[i]
+                t_i = (ci * t3 + si * t4) * hinv[i]
             world_phi[world, s3 + i] = p_i
             world_target_velocity[world, s3 + i] = t_i
-            connect_row_inv_norm[k, 3 + i] = inv
+            connect_row_inv_norm[k, 3 + i] = hinv[i]
             connect_row_dir[k, 3 + i] = ci * d3 + si * d4
 
 

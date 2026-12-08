@@ -5154,6 +5154,63 @@ def test_revolute_closure_keeps_an_unreachable_hinge_error_out_of_its_live_hinge
                     test.assertLess(turn, 1.0e-2 * _BETA * dr)
 
 
+def _flat_parallelogram_coupler_rate(device, closure, overrides, **solver_kwargs):
+    """One step from rest of a nearly flat unit parallelogram four-bar; return the coupler's angular speed [rad/s].
+
+    A base fixed to the world and turned 0.7 rad about (1, 1, 1) carries a 1 m crank and a 1 m rocker on hinges 1 m
+    apart, both at 0.001 rad from the base line, and a 1 m coupler hinged on the crank and closed to the rocker's tip
+    by ``closure`` (``"ball"`` or ``"revolute"``), whose child anchor sits 1e-4 m off along the plane normal. The
+    closure's point rows then have singular values of about 2.449, 7.07e-4 and 0 (the plane normal). No gravity, and
+    the anchors meet in plane, so nothing should move the coupler.
+    """
+    crank_angle, offset = 1.0e-3, 1.0e-4
+    b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    inertia = wp.mat33(np.diag([0.01, 0.09, 0.09]))
+    z_axis = wp.vec3(0.0, 0.0, 1.0)
+    turn = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 1.0, 1.0)), 0.7)
+    base = b.add_link(mass=1.0, inertia=inertia)
+    crank = b.add_link(mass=1.0, inertia=inertia)
+    coupler = b.add_link(mass=1.0, inertia=inertia)
+    rocker = b.add_link(mass=1.0, inertia=inertia)
+    tip = wp.transform(wp.vec3(1.0, 0.0, 0.0), wp.quat_identity())
+    joints = [
+        b.add_joint_fixed(-1, base, parent_xform=wp.transform(wp.vec3(0.0), turn)),
+        b.add_joint_revolute(base, crank, axis=z_axis),
+        b.add_joint_revolute(crank, coupler, axis=z_axis, parent_xform=tip),
+        b.add_joint_revolute(base, rocker, axis=z_axis, parent_xform=tip),
+    ]
+    b.add_articulation(joints)
+    x_c = wp.transform(wp.vec3(1.0, 0.0, offset), wp.quat_identity())
+    if closure == "ball":
+        b.add_joint_ball(coupler, rocker, parent_xform=tip, child_xform=x_c)
+    else:
+        b.add_joint_revolute(coupler, rocker, axis=z_axis, parent_xform=tip, child_xform=x_c)
+    b.joint_q[0:3] = [crank_angle, -crank_angle, crank_angle]
+    model = b.finalize(device=device)
+    with kernel_overrides(overrides or {}):
+        solver = SolverSteel(model, iterations=32, baumgarte=_BETA, **solver_kwargs)
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    solver.step(state_0, state_1, model.control(), None, _DT)
+    return float(np.linalg.norm(state_1.body_qd.numpy()[coupler, 3:]))
+
+
+def test_flat_parallelogram_closure_keeps_its_weak_live_row(test, device, overrides=None):
+    """A weak live closure row is kept and the null row next to it dropped, in a rotated, nearly flat four-bar.
+
+    The closure's point rows (see :func:`_flat_parallelogram_coupler_rate`) have a live direction at about 3e-4 of
+    the largest and a null one. A float32 Gram matrix rounds at about 1e-7 of its largest eigenvalue, more than the
+    weak direction's 5e-7, so its eigenbasis mixes the two: the null row comes out at about 1.2e-5 of the largest,
+    above the 1e-5 relative floor, and is normalized into a third live row carrying the out-of-plane offset. That
+    turned the coupler at 0.1 to 0.7 rad/s, depending on the closure path and the build's rounding. A Jacobi rotation
+    of the two smaller rows, from their sums once turned into the eigenbasis, puts the null row near float32 rounding
+    of the largest, where it is inert.
+    """
+    for closure in ("ball", "revolute"):
+        with test.subTest(closure=closure):
+            test.assertLess(_flat_parallelogram_coupler_rate(device, closure, overrides), 1.0e-2)
+
+
 def test_closure_row_basis_rejects_unknown_values(test, device):
     """Construction rejects a closure row basis other than "eig" and "world"."""
     model = _build_four_bar().finalize(device=device)
@@ -5269,8 +5326,10 @@ def test_sparse_direct_closure_solve_matches_the_serial_sweep(test, device):
     1e-4 rad and 1e-2 rad/s on velocities of 0.5 rad/s, and both keep the closure gaps at float32 rounding. The
     reference uses plain sweeps: Nesterov sweeps (the CUDA default) converge further toward the unregularized
     solution, whose velocities differ from ``eps = 1e-3`` by up to 5e-2 rad/s after sixty steps on this ladder.
-    Both use world-axis closure rows: the ladder's nearly degenerate rows make sixty steps sensitive to float32
-    differences, and with the default rows the two trajectories part by about 2e-2 rad/s on some GPUs.
+    Both use world-axis closure rows. With the default rows the ladder keeps live closure rows just above the
+    absolute row floor (see :func:`test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve`), and
+    sixty steps then depend on float32 rounding: builds of the same eigenbasis that differ only in arithmetic order
+    part from the serial sweep by anywhere from 6e-4 to 3e-2 rad/s.
     """
     world = {"closure_row_basis": "world"}
     _, model, serial = _sparse_ladder_run(
@@ -5291,9 +5350,12 @@ def test_sparse_direct_closure_solve_matches_with_the_articulated_body_solve(tes
 
     Only the unconstrained velocity comes from the mass solve; the closure system is factored by the sparse solve
     either way. Twenty steps agree to 1e-4 rad/s; later the ladder's motion amplifies float32 differences for the
-    serial sweep as much as for the direct solve. With the default closure rows, whose eigenbasis directions follow
-    the nearly degenerate rows' Gram matrix, the amplification starts after about ten steps, so both runs use
-    world-axis rows.
+    serial sweep as much as for the direct solve. Both runs use world-axis rows. With the default rows the ladder
+    keeps live closure rows of norm 1.0e-4 to 3e-4 before normalization, just above the absolute row floor
+    (``|J|^2 > 1e-8``), and others cross that floor from step to step; normalization scales such a row's target by
+    up to 1e4, so float32 differences between the two mass solves grow, and on the block solve the runs part by
+    about 7e-5 rad within twenty steps. This is the floor, not the eigenbasis: those rows are about 7e-4 of their
+    group's largest, and with the floor at 1e-6 (which drops them) the block solve agrees to 2e-7 rad.
     """
     world = {"closure_row_basis": "world"}
     _, _, cholesky = _sparse_ladder_run(device, steps=20, **world)
@@ -6758,6 +6820,7 @@ for _name in (
     "test_tilted_weld_closure_keeps_out_of_plane_error_out_of_plane",
     "test_tumbling_revolute_closure_keeps_out_of_plane_error_out_of_plane",
     "test_revolute_closure_keeps_an_unreachable_hinge_error_out_of_its_live_hinge_row",
+    "test_flat_parallelogram_closure_keeps_its_weak_live_row",
     "test_closure_row_basis_rejects_unknown_values",
 ):
     add_function_test(TestSteelClosureRowBasis, _name, globals()[_name], devices=get_test_devices())
@@ -6766,6 +6829,7 @@ for _name in (
     "test_tilted_weld_closure_keeps_out_of_plane_error_out_of_plane",
     "test_tumbling_revolute_closure_keeps_out_of_plane_error_out_of_plane",
     "test_revolute_closure_keeps_an_unreachable_hinge_error_out_of_its_live_hinge_row",
+    "test_flat_parallelogram_closure_keeps_its_weak_live_row",
 ):
     add_function_test(
         TestSteelClosureRowBasis,
