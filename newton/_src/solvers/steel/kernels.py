@@ -4565,6 +4565,10 @@ def _accumulate_angular_jacobian_row(
         curr = joint_ancestor[curr]
 
 
+CONNECT_PHI_MAX = wp.constant(0.5)
+"""Bound [rad or m] on a closure row's normalized ``phi``, the joint displacement that closes its gap to first order."""
+
+
 @wp.func
 def _finish_connect_row(
     group_idx: int,
@@ -4582,7 +4586,7 @@ def _finish_connect_row(
 ) -> float:
     """Normalize a connect row's Jacobian, ``phi`` and target, write its metadata, and return the factor applied.
 
-    A degenerate row is left inert and returns zero.
+    The normalized ``phi`` is clamped to ``CONNECT_PHI_MAX``. A degenerate row is left inert and returns zero.
     """
     norm_sq = float(0.0)
     for d in range(n_dofs):
@@ -4594,7 +4598,7 @@ def _finish_connect_row(
         inv_norm = 1.0 / wp.sqrt(norm_sq)
         for d in range(n_dofs):
             J_group[group_idx, slot, d] *= inv_norm
-        row_phi *= inv_norm
+        row_phi = wp.clamp(row_phi * inv_norm, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
         row_target *= inv_norm
     else:
         for d in range(n_dofs):
@@ -4726,7 +4730,11 @@ def populate_connect_J_for_size(
     tree (``|J|`` around ``1e-4``), and an unnormalized row would relax a real velocity
     error against a near-zero diagonal. Degenerate rows are left inert (zero ``J``,
     ``phi`` and target). ``connect_row_inv_norm`` keeps each row's factor (zero when
-    inert) so a solved impulse maps back to a force.
+    inert) so a solved impulse maps back to a force. The normalized ``phi`` is the joint
+    displacement that closes the row's gap to first order, ``phi / |J|``. Near a singular
+    configuration ``|J|`` is small, and an open gap along that row asks for a joint speed of
+    ``baumgarte * phi / (dt |J|)``; ``CONNECT_PHI_MAX`` clamps it to the range where the
+    linearization holds, and the gap keeps closing as ``|J|`` grows.
 
     The gap and lever arms are measured from the articulation's reference point
     ``articulation_ref_t`` (see :func:`eval_body_relative_poses`), not from world positions.

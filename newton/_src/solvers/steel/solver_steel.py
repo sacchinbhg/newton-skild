@@ -2513,7 +2513,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             baumgarte: Baumgarte position-correction factor of contact, joint-limit, mimic and
                 loop-closure rows, as a fraction of the position error removed per step. On a loop
                 closure it sets how much of the closure gap each step removes: with a steady drift per
-                step, the gap settles near ``drift / baumgarte``.
+                step, the gap settles near ``drift / baumgarte``. Each closure row's gap enters as the
+                joint displacement that closes it, capped at 0.5 [rad or m], so a large gap near a
+                singular configuration closes over several steps instead of in one.
             cfm: Shift added to the step denominator ``J H^-1 J^T`` of the scalar PGS rows. Drive
                 rows of ``drive_mode="rows"`` use their exact unit response instead, the coupled contact
                 solves of a ``friction_mode`` other than ``"fixed_normal"`` leave it off their contact

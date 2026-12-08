@@ -1,0 +1,1 @@
+Fix `SolverSteel` loop closures going non-finite when a closure is open along a direction its articulation can barely move, such as a gap along the axis of a straight chain: each closure row's position error is now capped at 0.5 rad or m of joint displacement before the Baumgarte bias, so a large gap closes over several steps instead of asking for an unbounded joint speed in one.
