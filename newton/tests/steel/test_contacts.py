@@ -19,19 +19,16 @@ from newton._src.solvers.steel.friction_patches import FrictionPatches
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
-    PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
-    PGS_CONSTRAINT_TYPE_JOINT_TARGET,
     PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
     AngularFrictionStatus,
     allocate_world_contact_slots,
     apply_world_contact_restitution,
     compute_mf_effective_mass_and_rhs,
     compute_mf_velocity_rhs,
-    compute_world_contact_bias_warp,
-    finalize_world_diag_cfm_warp,
     populate_world_J_for_compact_size,
     populate_world_J_for_size,
     prepare_world_contact_rows,
+    prepare_world_dense_rows,
 )
 from newton.solvers import SolverBase, SolverSteel
 from newton.tests.steel._fixtures import (
@@ -256,20 +253,29 @@ def _dense_speculative_rhs(device, scale: float) -> float:
     """Return the dense positive-gap right-hand side for a requested speculative scale."""
     rhs = wp.zeros((1, 1), dtype=wp.float32, device=device)
     wp.launch(
-        compute_world_contact_bias_warp,
-        dim=(1, 32),
+        prepare_world_dense_rows,
+        dim=1,
         inputs=[
             wp.array([1], dtype=wp.int32, device=device),
+            1,
             wp.array([[1.0]], dtype=wp.float32, device=device),
             wp.array([[PGS_CONSTRAINT_TYPE_CONTACT]], dtype=wp.int32, device=device),
             wp.zeros((1, 1), dtype=wp.float32, device=device),
+            wp.full((1, 1), wp.inf, dtype=wp.float32, device=device),
+            0.0,
             0.2,
             0.2,
             scale,
             1.0,
             0.5,
+            0,
         ],
-        outputs=[rhs, wp.zeros((1, 1), dtype=wp.float32, device=device)],
+        outputs=[
+            wp.zeros((1, 1), dtype=wp.float32, device=device),
+            rhs,
+            wp.ones((1, 1), dtype=wp.float32, device=device),
+            wp.zeros((1, 1), dtype=wp.float32, device=device),
+        ],
         device=device,
     )
     return float(rhs.numpy()[0, 0])
@@ -328,10 +334,29 @@ def _dense_restitution_rhs(device, scale: float) -> float:
     rhs = wp.zeros((1, 1), dtype=wp.float32, device=device)
     row_w = wp.ones((1, 1), dtype=wp.float32, device=device)
     wp.launch(
-        compute_world_contact_bias_warp,
-        dim=(1, 32),
-        inputs=[wp.array([1], dtype=wp.int32, device=device), phi, row_type, target, 0.2, 0.2, scale, 1.0, 0.5],
-        outputs=[rhs, row_w],
+        prepare_world_dense_rows,
+        dim=1,
+        inputs=[
+            wp.array([1], dtype=wp.int32, device=device),
+            1,
+            phi,
+            row_type,
+            target,
+            wp.full((1, 1), wp.inf, dtype=wp.float32, device=device),
+            0.0,
+            0.2,
+            0.2,
+            scale,
+            1.0,
+            0.5,
+            0,
+        ],
+        outputs=[
+            wp.zeros((1, 1), dtype=wp.float32, device=device),
+            rhs,
+            row_w,
+            wp.zeros((1, 1), dtype=wp.float32, device=device),
+        ],
         device=device,
     )
     wp.launch(
@@ -751,77 +776,6 @@ def test_speculative_scale_controls_every_position_rhs_family(test, device):
             test.assertAlmostEqual(compute_rhs(device, 1.0), 2.0, places=6)
 
 
-def test_warp_row_bias_and_cfm_write_each_row_once(test, device):
-    """Split a world's rows over a warp: every row below the count gets its bias, weight and CFM once, no row past it."""
-    rng = np.random.default_rng(7)
-    worlds, capacity = 5, 77
-    counts = np.array([0, 1, 31, 33, 77], dtype=np.int32)
-    row_types = rng.choice(
-        [
-            PGS_CONSTRAINT_TYPE_CONTACT,
-            PGS_CONSTRAINT_TYPE_FRICTION,
-            PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
-            PGS_CONSTRAINT_TYPE_JOINT_TARGET,
-            PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT,
-        ],
-        size=(worlds, capacity),
-    ).astype(np.int32)
-    phi = rng.uniform(-0.01, 0.01, size=(worlds, capacity)).astype(np.float32)
-    target = rng.uniform(-1.0, 1.0, size=(worlds, capacity)).astype(np.float32)
-    diag = rng.uniform(0.1, 2.0, size=(worlds, capacity)).astype(np.float32)
-    beta, anchor_beta, speculative, contact_w, dt, cfm = 0.2, 0.1, 0.5, 0.25, 1.0 / 240.0, 1.0e-3
-
-    # Reference: the per-row formulas of compute_world_contact_bias_warp, row by row.
-    sentinel = -7.0
-    rhs_ref = np.full((worlds, capacity), sentinel)
-    row_w_ref = np.full((worlds, capacity), sentinel)
-    diag_ref = diag.astype(np.float64)
-    for world in range(worlds):
-        for i in range(counts[world]):
-            p, kind = float(phi[world, i]), row_types[world, i]
-            bias, weight = 0.0, 1.0
-            if kind == PGS_CONSTRAINT_TYPE_CONTACT:
-                bias, weight = (beta * p / dt, contact_w) if p <= 0.0 else (speculative * p / dt, 1.0)
-            elif kind == PGS_CONSTRAINT_TYPE_FRICTION:
-                bias = anchor_beta * p / dt
-            elif kind == PGS_CONSTRAINT_TYPE_JOINT_LIMIT:
-                bias = beta * p / dt if p < 0.0 else p / dt
-            rhs_ref[world, i] = -float(target[world, i]) + bias
-            row_w_ref[world, i] = weight
-            if kind != PGS_CONSTRAINT_TYPE_JOINT_TARGET:
-                diag_ref[world, i] += cfm
-
-    count_arr = wp.array(counts, dtype=wp.int32, device=device)
-    type_arr = wp.array(row_types, dtype=wp.int32, device=device)
-    rhs = wp.full((worlds, capacity), sentinel, dtype=wp.float32, device=device)
-    row_w = wp.full((worlds, capacity), sentinel, dtype=wp.float32, device=device)
-    wp.launch(
-        compute_world_contact_bias_warp,
-        dim=(worlds, 32),
-        inputs=[
-            count_arr,
-            wp.array(phi, dtype=wp.float32, device=device),
-            type_arr,
-            wp.array(target, dtype=wp.float32, device=device),
-            beta,
-            anchor_beta,
-            speculative,
-            contact_w,
-            dt,
-        ],
-        outputs=[rhs, row_w],
-        device=device,
-    )
-    out = wp.array(diag, dtype=wp.float32, device=device)
-    wp.launch(
-        finalize_world_diag_cfm_warp, dim=(worlds, 32), inputs=[count_arr, type_arr, cfm], outputs=[out], device=device
-    )
-    np.testing.assert_allclose(rhs.numpy(), rhs_ref, rtol=1.0e-5, atol=1.0e-6)
-    np.testing.assert_array_equal(row_w.numpy(), row_w_ref)
-    # One CFM add per row, so a row added twice or skipped is off by 1e-3.
-    np.testing.assert_allclose(out.numpy(), diag_ref, rtol=0.0, atol=1.0e-5)
-
-
 def test_dense_restitution_removes_the_scaled_position_bias(test, device):
     """Replace the position bias with the rebound target, independently of the speculative scale."""
     test.assertAlmostEqual(_dense_restitution_rhs(device, 0.0), -1.5, places=6)
@@ -1067,7 +1021,6 @@ for _fn in (
     test_friction_gap_max_applies_to_every_route,
     test_speculative_scale_controls_every_position_rhs_family,
     test_dense_restitution_removes_the_scaled_position_bias,
-    test_warp_row_bias_and_cfm_write_each_row_once,
     test_gap_gate_prevents_all_route_allocations,
     test_gap_gate_keeps_contacts_at_threshold,
     test_allocator_skips_contacts_without_response_dofs,
@@ -1879,7 +1832,7 @@ def test_contact_f_of_compliant_hydroelastic_rows(test, device):
         pipeline = newton.CollisionPipeline(
             model,
             rigid_contact_max=512,
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             sdf_hydroelastic_config=HydroelasticSDF.Config(
                 reduce_contacts=True, moment_matching=True, anchor_contact=True, buffer_fraction=1.0
             ),
@@ -4431,7 +4384,7 @@ def _momentum_solves(model, kick=None, reference_iterations=8000, **options):
     """
     dt = 1.0 / 60.0
     control = model.control()
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state, output = model.state(), model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state)
@@ -4612,7 +4565,7 @@ def test_nesterov_momentum_skips_velocity_limit_rows(test, device):
     builder.add_shape_box(box, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(density=4000.0))
     builder.joint_qd[:9] = [0.2, -0.2, 0.2, 0.0, 0.0, -0.8, 2.0, 0.0, 0.0]
     model = builder.finalize(device=device)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state, start, output = model.state(), model.state(), model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state)
