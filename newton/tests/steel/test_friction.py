@@ -27,8 +27,8 @@ from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_FRICTION,
     compute_mf_effective_mass_and_rhs,
     compute_mf_velocity_rhs,
-    compute_world_contact_bias,
     compute_world_contact_velocity_bias,
+    prepare_world_dense_rows,
 )
 from newton._src.solvers.steel.solver_steel import (
     _colored_staging_supported,
@@ -448,10 +448,24 @@ def _position_rhs(family: str, *, phi, baumgarte, friction_anchor_beta, dt, devi
     rhs = zeros3()
     if family == "dense":
         wp.launch(
-            compute_world_contact_bias,
-            dim=1,
-            inputs=[count, phi_arr, row_type, zeros3(), baumgarte, friction_anchor_beta, 1.0, 1.0, dt],
-            outputs=[rhs, zeros3()],
+            prepare_world_dense_rows,
+            dim=3,
+            inputs=[
+                count,
+                3,
+                phi_arr,
+                row_type,
+                zeros3(),
+                wp.full((1, 3), wp.inf, dtype=wp.float32, device=device),
+                0.0,
+                baumgarte,
+                friction_anchor_beta,
+                1.0,
+                1.0,
+                dt,
+                0,
+            ],
+            outputs=[zeros3(), rhs, zeros3(), zeros3()],
             device=device,
         )
     else:

@@ -143,7 +143,6 @@ from .kernels import (
     apply_world_contact_restitution,
     apply_world_impulses_to_velocity,
     assign_world_contact_slots,
-    bound_world_contact_depenetration_bias,
     build_distance_limit_rows,
     build_joint_limit_rows,
     build_mass_update_mask,
@@ -179,7 +178,6 @@ from .kernels import (
     compute_propagation_velocity_rhs,
     compute_spatial_inertia,
     compute_velocity_predictor,
-    compute_world_contact_bias,
     compute_world_contact_velocity_bias,
     copy_free_rigid_propagation_body_response,
     copy_unarticulated_body_state,
@@ -201,7 +199,6 @@ from .kernels import (
     finalize_body_dynamics,
     finalize_mf_constraint_counts,
     finalize_world_constraint_counts,
-    finalize_world_diag_cfm,
     find_contact_family_segments,
     flag_invalid_joint_friction,
     flatten_propagation_joint_S,
@@ -237,7 +234,7 @@ from .kernels import (
     prepare_contact_recovery,
     prepare_fused_diagonal_joint_limits,
     prepare_world_contact_rows,
-    prepare_world_impulses,
+    prepare_world_dense_rows,
     prescale_joint_velocity_limits,
     project_distance_limits,
     propagate_tree_impulses_for_size,
@@ -250,7 +247,6 @@ from .kernels import (
     reserve_world_row_slots,
     reserve_world_row_slots_serial,
     reset_row_warmstart,
-    rotate_mf_body_Hinv_to_free_root_anchor,
     rotate_mf_rows_to_free_root_anchor,
     rotate_propagation_rows_to_free_root_anchor,
     scale_shape_friction,
@@ -3671,6 +3667,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             else ()
         )
         self._setup_propagation(model)
+        self._mf_contact_rows_possible = bool(self._has_free_rigid_bodies and not self._propagation_active)
+        self._mf_rows_possible = bool(
+            self._has_free_rigid_bodies and (not self._propagation_active or self._has_rigid_body_velocity_limits)
+        )
         self._articulation_constraint_max = self._requested_dense_max_constraints
         self._setup_diagonal_mass(model)
         self._setup_sparse_diagonal(model)
@@ -3705,6 +3705,52 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._setup_paired_response(model)
         self._keep_dense_factor_groups_on_cholesky()
         self._hinv_jt_diag_sizes -= self._articulated_body_sizes
+        # Under propagation, all free-body contacts route to propagation (propagation_free_free == _propagation_active)
+        # and FREE joints never emit drive, joint-limit, or joint-velocity-limit rows. Therefore a free-body-only
+        # size-6 group produces zero dense rows whenever no other dense-row feature below can target it; update this
+        # guard if a future feature emits dense rows on FREE-joint bodies.
+        dead_dense_sizes: set[int] = set()
+        if (
+            self._propagation_active
+            and not self._jy_world_aliased
+            and self._sparse_mass_matrix_size is None
+            and not self._sparse_diagonal_contact_solve
+            and self._paired_response_primary_size is None
+            and not self._preelim_active
+            and not self._contact_torsion_enabled
+            and not self._closure_ds_active
+            and not self._local_internal_fast_path
+            and self._mimic_count == 0
+            and self._connect_count == 0
+            and self._model_plan is not None
+        ):
+            is_free_np = self._model_plan.is_free_rigid
+            resp_np = self._model_plan.response_dof_count
+            if (
+                6 in self._size_groups
+                and 6 not in self._distance_limit_sizes
+                and not (self._enable_joint_limits and 6 in self._joint_limit_sizes)
+                and 6 not in self._joint_friction_warp_kernels
+            ):
+                arts = np.flatnonzero(resp_np == 6)
+                if arts.size > 0 and bool(np.all(is_free_np[arts] != 0)):
+                    dead_dense_sizes.add(6)
+        self._dead_dense_sizes = frozenset(dead_dense_sizes)
+        self._hinv_jt_diag_sizes -= self._dead_dense_sizes
+        # Tiled H^-1 J^T sets write_group = not _hinv_jt_writes_world, so sizes in _hinv_jt_diag_sizes
+        # write directly to world buffers and per-size diagonals without touching _Y_by_size[size]
+        # (unless torsion, paired response, local internal solves, or sparse direct closure read it).
+        self._elide_group_Y_sizes = (
+            self._hinv_jt_diag_sizes
+            if (
+                self._hinv_jt_writes_world
+                and not self._contact_torsion_enabled
+                and self._paired_response_primary_size is None
+                and not self._local_internal_fast_path
+                and not self._closure_ds_active
+            )
+            else frozenset()
+        )
         self._check_tiled_trisolve_fits(model)
         self._check_index_range(model)
 
@@ -4555,7 +4601,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if not self._contact_warmstart or self._world_count == 0:
             return
         families = [(self._ws_prev_impulses, self._ws_prev_row_type, self._ws_prev_row_parent)]
-        if self._has_free_rigid_bodies:
+        if self._mf_rows_possible:
             families.append((self._ws_prev_mf_impulses, self._ws_prev_mf_row_type, self._ws_prev_mf_row_parent))
         if self._propagation_active:
             families.append(
@@ -7356,8 +7402,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             dense_group_articulations=max(self._n_arts_by_size.values(), default=0),
             dense_gather_dofs=max((n * size for size, n in self._n_arts_by_size.items()), default=0) if gather else 0,
             sparse_diagonal=self._sparse_diagonal_contact_solve,
-            free_body_rows=self._free_body_constraint_max if self._has_free_rigid_bodies else 1,
-            free_body_warmstart_bodies=max(self._max_free_rigid_bodies_per_world, 1) if self._contact_warmstart else 0,
+            free_body_rows=self._free_body_constraint_max if self._mf_rows_possible else 1,
+            free_body_warmstart_bodies=(
+                max(self._max_free_rigid_bodies_per_world, 1)
+                if (self._contact_warmstart and self._mf_rows_possible)
+                else 0
+            ),
             propagation_rows=self._propagation_max_constraints if propagation else 0,
             colored=propagation and self._propagation_colored,
             colored_payload=colored_payload,
@@ -7475,9 +7525,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                     device=device,
                 )
                 self._Y_by_size[size] = wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
+            elif size in self._dead_dense_sizes:
+                # Free rigid bodies emit no dense rows when propagation handles all their contacts.
+                stand_in = wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
+                self._J_by_size[size] = self._Y_by_size[size] = stand_in
             else:
                 self._J_by_size[size] = wp.zeros((n_arts, max_constraints, size), dtype=wp.float32, device=device)
-                self._Y_by_size[size] = wp.zeros((n_arts, max_constraints, size), dtype=wp.float32, device=device)
+                self._Y_by_size[size] = (
+                    wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
+                    if size in self._elide_group_Y_sizes
+                    else wp.zeros((n_arts, max_constraints, size), dtype=wp.float32, device=device)
+                )
             self._diag_by_size[size] = (
                 wp.zeros((n_arts, max_constraints), dtype=wp.float32, device=device)
                 if size in self._hinv_jt_diag_sizes
@@ -7641,7 +7699,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         """
         device = model.device
         worlds = self._world_count
-        rows = self._free_body_constraint_max if self._has_free_rigid_bodies else 1
+        rows = self._free_body_constraint_max if self._mf_rows_possible else 1
         self._mf_constraint_count = wp.zeros((worlds,), dtype=wp.int32, device=device)
         self._mf_slot_counter = wp.zeros((worlds,), dtype=wp.int32, device=device)
         self._mf_first_rejected_slot = wp.full((worlds,), _ROW_SLOT_UNBOUNDED, dtype=wp.int32, device=device)
@@ -7677,7 +7735,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._ws_prev_mf_row_type = wp.full((worlds, rows), -1, dtype=wp.int32, device=device)
             self._ws_prev_mf_row_parent = wp.full((worlds, rows), -1, dtype=wp.int32, device=device)
             # Free bodies with rows in each world, for installing the seeded impulses.
-            self._max_mf_bodies = max(self._max_free_rigid_bodies_per_world, 1)
+            self._max_mf_bodies = max(self._max_free_rigid_bodies_per_world, 1) if self._mf_rows_possible else 1
             self._mf_body_list = wp.zeros((worlds, self._max_mf_bodies), dtype=wp.int32, device=device)
             self._mf_body_dof_start = wp.zeros((worlds, self._max_mf_bodies), dtype=wp.int32, device=device)
             self._mf_body_count = wp.zeros((worlds,), dtype=wp.int32, device=device)
@@ -7760,7 +7818,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._triangular_solve_kernels_by_size[size] = (
                 _get_triangular_solve_kernel(size, device_arch, self._tile_threads) if dense else None
             )
-            hinv_jt_chunk_size = self._execution_plan.hinv_jt_chunk_size(size) if dense else None
+            hinv_jt_chunk_size = (
+                self._execution_plan.hinv_jt_chunk_size(size) if dense and size not in self._dead_dense_sizes else None
+            )
             if hinv_jt_chunk_size is None:
                 self._hinv_jt_kernels_by_size[size] = None
                 self._hinv_jt_chunk_count_by_size[size] = 0
@@ -7790,9 +7850,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                     write_group=self._hinv_jt_tiled_writes_group,
                 )
 
-        # CPU fallback: the portable sweep reads the unpacked free-body rows, so nothing is packed.
+        # Skip packing on CPU (portable sweep reads unpacked rows) or when no MF rows can exist.
         self._pack_mf_meta_kernel = (
-            _get_pack_mf_meta_kernel(self._mf_meta_packed.shape[1] // 4, device_arch) if model.device.is_cuda else None
+            _get_pack_mf_meta_kernel(self._mf_meta_packed.shape[1] // 4, device_arch)
+            if (model.device.is_cuda and self._mf_rows_possible)
+            else None
         )
         self._cpu_mf_meta_rhs = None
         self._cpu_mf_gs_v = None
@@ -8058,7 +8120,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _pack_mf_meta(self, mf_rhs: wp.array) -> None:
         if self._pack_mf_meta_kernel is None:
-            # CPU fallback: the portable sweep reads the unpacked rows; remember the right-hand side.
+            # CPU fallback or elided MF rows: remember the right-hand side without launching GPU packing.
             self._cpu_mf_meta_rhs = mf_rhs
             return
         wp.launch_tiled(
@@ -9072,14 +9134,20 @@ class SolverSteel(SolverBase, CouplingInterface):
                 # Masked assembly overwrites its entries; entries outside each tree remain zero.
                 if self._mass_update_global_flag:
                     self._H_bufs[index][size].zero_()
-                self._J_bufs[index][size].zero_()
+                if size not in self._dead_dense_sizes:
+                    self._J_bufs[index][size].zero_()
         self._buffer_index = 1 - index
 
     def _accumulate_row_watermarks(self, contacts: Contacts | None) -> None:
         """Fold this step's row counts into the high-water marks."""
         families = [
             (self._constraint_count, self._slot_counter, self._row_dropped_dense, self._articulation_constraint_max),
-            (self._mf_constraint_count, self._mf_slot_counter, self._row_dropped_mf, self._free_body_constraint_max),
+            (
+                self._mf_constraint_count,
+                self._mf_slot_counter,
+                self._row_dropped_mf,
+                self._free_body_constraint_max if self._mf_rows_possible else 0,
+            ),
         ]
         if self._propagation_active:
             families.append(
@@ -9348,7 +9416,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         if self._contact_torsion_enabled:
             prepare_torsion_velocity_pass(self, dt)
-        if self._has_free_rigid_bodies:
+        if self._mf_rows_possible:
             wp.launch(
                 compute_mf_velocity_rhs,
                 dim=self._world_count * self._free_body_constraint_max,
@@ -9428,7 +9496,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._ws_prev_row_parent,
             )
         ]
-        if self._has_free_rigid_bodies:
+        if self._mf_rows_possible:
             families.append(
                 (
                     self._mf_impulses,
@@ -9514,7 +9582,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._stage4_hinv_jt_paired()
         elif self._sparse_mass_matrix_size is None:
             for size in self._for_sizes():
-                if size == self._sparse_diagonal_response_size:
+                if size == self._sparse_diagonal_response_size or size in self._dead_dense_sizes:
                     continue
                 if self._execution_plan.use_diagonal_mass(size):
                     self._stage4_hinv_jt_diagonal(size)
@@ -9528,19 +9596,35 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._stage4_bilateral_preelim()
             self._stage4_compute_matrix_free_diag()
         # Sparse row builders write the response diagonals directly.
+        # Fused coalesced preparation: CFM diagonal, bounded bias, weight and impulse reset.
         wp.launch(
-            finalize_world_diag_cfm,
-            dim=self._world_count,
-            inputs=[self._constraint_count, self._row_type, self._cfm],
-            outputs=[self._diag],
+            prepare_world_dense_rows,
+            dim=self._world_count * self._articulation_constraint_max,
+            inputs=[
+                self._constraint_count,
+                self._articulation_constraint_max,
+                self._phi,
+                self._row_type,
+                self._target_velocity,
+                self._row_max_depenetration_velocity,
+                self._cfm,
+                self._baumgarte,
+                self._friction_anchor_beta,
+                self._contact_speculative_scale,
+                self._contact_w,
+                dt,
+                int(self._contact_warmstart),
+            ],
+            outputs=[self._diag, self._rhs, self._row_w, self._impulses],
             device=model.device,
         )
         if self._has_drive_rows:
             wp.launch(
                 compute_physx_pgs_drive_desc,
-                dim=self._world_count,
+                dim=self._world_count * self._articulation_constraint_max,
                 inputs=[
                     self._constraint_count,
+                    self._articulation_constraint_max,
                     self._row_type,
                     self._diag,
                     self._target_velocity,
@@ -9558,65 +9642,25 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ],
                 device=model.device,
             )
-        # The right-hand side holds only the bias; J v is recomputed every iteration.
-        wp.launch(
-            compute_world_contact_bias,
-            dim=self._world_count,
-            inputs=[
-                self._constraint_count,
-                self._phi,
-                self._row_type,
-                self._target_velocity,
-                self._baumgarte,
-                self._friction_anchor_beta,
-                self._contact_speculative_scale,
-                self._contact_w,
-                dt,
-            ],
-            outputs=[self._rhs, self._row_w],
-            device=model.device,
-        )
-        wp.launch(
-            bound_world_contact_depenetration_bias,
-            dim=self._world_count * self._articulation_constraint_max,
-            inputs=[
-                self._constraint_count,
-                self._articulation_constraint_max,
-                self._phi,
-                self._row_type,
-                self._target_velocity,
-                self._row_max_depenetration_velocity,
-                self._baumgarte,
-                dt,
-            ],
-            outputs=[self._rhs],
-            device=model.device,
-        )
         if self._has_free_rigid_bodies:
             self._mf_pgs_setup(state_aug, dt)
-            wp.launch(
-                compute_mf_world_dof_offsets,
-                dim=self._world_count * self._free_body_constraint_max,
-                inputs=[
-                    self._mf_constraint_count,
-                    self._mf_body_a,
-                    self._mf_body_b,
-                    self._body_to_articulation,
-                    self._articulation_world_dof_offset,
-                    self._free_body_constraint_max,
-                ],
-                outputs=[self._mf_dof_a, self._mf_dof_b],
-                device=model.device,
-            )
+            if self._mf_rows_possible:
+                wp.launch(
+                    compute_mf_world_dof_offsets,
+                    dim=self._world_count * self._free_body_constraint_max,
+                    inputs=[
+                        self._mf_constraint_count,
+                        self._mf_body_a,
+                        self._mf_body_b,
+                        self._body_to_articulation,
+                        self._articulation_world_dof_offset,
+                        self._free_body_constraint_max,
+                    ],
+                    outputs=[self._mf_dof_a, self._mf_dof_b],
+                    device=model.device,
+                )
 
         # Stages 5 and 6: projected Gauss-Seidel in impulse space, starting from v_hat.
-        wp.launch(
-            prepare_world_impulses,
-            dim=self._world_count,
-            inputs=[self._constraint_count, self._articulation_constraint_max, int(self._contact_warmstart)],
-            outputs=[self._impulses],
-            device=model.device,
-        )
         has_contacts = contacts is not None and contacts.rigid_contact_max > 0
         if self._contact_warmstart and has_contacts:
             self._gather_warmstart(contacts, route=0, dt=dt)
@@ -9657,6 +9701,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._hinv_jt_writes_world
         ):
             for size in self._size_groups:
+                if size in self._dead_dense_sizes:
+                    continue
                 n_arts = self._n_arts_by_size[size]
                 wp.launch(
                     gather_JY_to_world,
@@ -9676,55 +9722,56 @@ class SolverSteel(SolverBase, CouplingInterface):
                     device=model.device,
                 )
         # An impact that touches or reaches the surface this step replaces its position bias by its rebound target.
-        if self._sparse_diagonal_contact_solve:
-            wp.launch(
-                apply_sparse_diagonal_contact_restitution,
-                dim=self._world_count * self._articulation_constraint_max,
-                inputs=[
-                    self._constraint_count,
-                    self._articulation_constraint_max,
-                    self._phi,
-                    self._row_type,
-                    self._target_velocity,
-                    self._row_rebound_velocity,
-                    self._v_hat,
-                    self._world_dof_indices,
-                    self._sparse_diagonal_dense_offsets,
-                    self._sparse_diagonal_dense_groups,
-                    self._sparse_diagonal_dense_size,
-                    self._J_by_size[self._sparse_diagonal_dense_size],
-                    self._sparse_diagonal_row_dof,
-                    self._sparse_diagonal_row_jy,
-                    dt,
-                ],
-                outputs=[self._rhs],
-                device=model.device,
-            )
-        elif self._closure_ds_compact:
-            if contacts is not None:
-                closure_direct_compact.launch_restitution(self, dt)
-        elif not self._closure_ds_active:
-            # Only contact rows carry a rebound; the sparse direct solve's worlds have none without contacts.
-            wp.launch(
-                apply_world_contact_restitution,
-                dim=self._world_count * self._articulation_constraint_max,
-                inputs=[
-                    self._constraint_count,
-                    self._articulation_constraint_max,
-                    self._world_dof_count,
-                    self._phi,
-                    self._row_type,
-                    self._target_velocity,
-                    self._row_rebound_velocity,
-                    self._v_hat,
-                    self._world_dof_indices,
-                    self._J_world,
-                    dt,
-                    int(self._regularization_enabled),
-                ],
-                outputs=[self._rhs, self._row_w],
-                device=model.device,
-            )
+        if self._enable_restitution:
+            if self._sparse_diagonal_contact_solve:
+                wp.launch(
+                    apply_sparse_diagonal_contact_restitution,
+                    dim=self._world_count * self._articulation_constraint_max,
+                    inputs=[
+                        self._constraint_count,
+                        self._articulation_constraint_max,
+                        self._phi,
+                        self._row_type,
+                        self._target_velocity,
+                        self._row_rebound_velocity,
+                        self._v_hat,
+                        self._world_dof_indices,
+                        self._sparse_diagonal_dense_offsets,
+                        self._sparse_diagonal_dense_groups,
+                        self._sparse_diagonal_dense_size,
+                        self._J_by_size[self._sparse_diagonal_dense_size],
+                        self._sparse_diagonal_row_dof,
+                        self._sparse_diagonal_row_jy,
+                        dt,
+                    ],
+                    outputs=[self._rhs],
+                    device=model.device,
+                )
+            elif self._closure_ds_compact:
+                if contacts is not None:
+                    closure_direct_compact.launch_restitution(self, dt)
+            elif not self._closure_ds_active:
+                # Only contact rows carry a rebound; the sparse direct solve's worlds have none without contacts.
+                wp.launch(
+                    apply_world_contact_restitution,
+                    dim=self._world_count * self._articulation_constraint_max,
+                    inputs=[
+                        self._constraint_count,
+                        self._articulation_constraint_max,
+                        self._world_dof_count,
+                        self._phi,
+                        self._row_type,
+                        self._target_velocity,
+                        self._row_rebound_velocity,
+                        self._v_hat,
+                        self._world_dof_indices,
+                        self._J_world,
+                        dt,
+                        int(self._regularization_enabled),
+                    ],
+                    outputs=[self._rhs, self._row_w],
+                    device=model.device,
+                )
         wp.copy(self._v_out, self._v_hat)
         adhesive = self._adhesion_enabled and has_contacts
         if adhesive:
@@ -9749,7 +9796,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     outputs=[self._v_out],
                     device=model.device,
                 )
-            if self._has_free_rigid_bodies:
+            if self._mf_rows_possible:
                 self._apply_mf_warmstart_velocity(
                     net_row_impulses(self, 1, self._mf_impulses) if adhesive else self._mf_impulses
                 )
@@ -11502,7 +11549,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _patch_row_arrays(self):
         """Yield ``(route, row_parent, row_mu, impulses)`` of each row family that can hold contact rows."""
         yield 0, self._row_parent, self._row_mu, self._impulses
-        if self._has_free_rigid_bodies:
+        if self._mf_contact_rows_possible:
             yield 1, self._mf_row_parent, self._mf_row_mu, self._mf_impulses
         if self._propagation_active:
             yield 2, self._propagation_row_parent, self._propagation_row_mu, self._propagation_impulses
@@ -11822,8 +11869,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             _contact_compliance.begin_rows(self)
         model = self.model
         max_constraints = self._articulation_constraint_max
-        mf_active = self._has_free_rigid_bodies
-        if self._has_contact_target_velocity:
+        mf_active = self._mf_rows_possible
+        mf_contact_active = self._mf_contact_rows_possible
+        if self._has_contact_target_velocity and mf_contact_active:
             self._mf_target_velocity.zero_()
 
         self._cross_world_contacts.zero_()
@@ -11854,7 +11902,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Double-buffered Jacobians were cleared on the memset stream after their last use.
         if sparse_size is None and not self._double_buffered and not self._closure_ds_active:
             for size in self._size_groups:
-                self._J_by_size[size].zero_()
+                if size not in self._dead_dense_sizes:
+                    self._J_by_size[size].zero_()
         if self._closure_ds_active:
             has_contact_rows = contacts is not None and contacts.rigid_contact_max > 0
             if has_contact_rows and not self._closure_ds_compact:
@@ -11865,6 +11914,8 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         if self._has_drive_rows:
             for size in self._size_groups:
+                if size in self._dead_dense_sizes:
+                    continue
                 wp.launch(
                     populate_physx_drive_J_for_size,
                     dim=self._n_arts_by_size[size],
@@ -12171,6 +12222,8 @@ class SolverSteel(SolverBase, CouplingInterface):
 
             self._reserve_rows(self._articulation_world_index, self._slot_counter, launch_velocity_limits)
             for size in self._size_groups:
+                if size in self._dead_dense_sizes:
+                    continue
                 wp.launch(
                     populate_joint_velocity_limit_J_for_size,
                     dim=self._n_arts_by_size[size],
@@ -12291,7 +12344,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     model.body_flags,
                     contact_response,
                     is_free_rigid,
-                    int(mf_active),
+                    int(self._has_free_rigid_bodies),
                     int(self._propagation_active),
                     int(self._propagation_same_articulation_rows),
                     int(self._propagation_active),
@@ -12426,7 +12479,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 # Small articulations: one lane per (row, DOF) of each contact.
                 contact_jacobian_workers = min(contacts.rigid_contact_max, _CONTACT_JACOBIAN_WORKER_CAP)
                 for size in self._size_groups:
-                    if size == self._sparse_diagonal_response_size:
+                    if size == self._sparse_diagonal_response_size or size in self._dead_dense_sizes:
                         continue
                     wp.launch(
                         populate_world_J_for_compact_size,
@@ -12461,6 +12514,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     )
             else:
                 for size in self._size_groups:
+                    if size in self._dead_dense_sizes:
+                        continue
                     wp.launch(
                         populate_world_J_for_size,
                         dim=contact_build_threads,
@@ -12494,7 +12549,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if self._contact_warmstart:
                     self._gather_warmstart(contacts, route=2, dt=dt)
 
-            if mf_active:
+            if mf_contact_active:
                 wp.launch(
                     build_mf_contact_rows,
                     dim=contact_build_threads,
@@ -12909,6 +12964,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             return
         if self._hinv_jt_diag_sizes:
             for size in self._size_groups:
+                if size in self._dead_dense_sizes:
+                    continue
                 if size in self._hinv_jt_diag_sizes:
                     wp.launch(
                         accumulate_group_diag_worlds,
@@ -12943,6 +13000,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         else:
             for size in self._size_groups:
+                if size in self._dead_dense_sizes:
+                    continue
                 self._stage4_diag_from_JY(size)
         if self._local_internal_fast_path:
             # The local solves add their own J Y to the diagonal, which keeps only the CFM.
@@ -12976,6 +13035,24 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _mf_pgs_setup(self, state_aug: State, dt: float):
         """Compute free-body inverse inertias, row responses, effective masses and right-hand sides."""
         model = self.model
+        wp.launch(
+            compute_mf_body_Hinv,
+            dim=self._free_rigid_body_count,
+            inputs=[
+                self._free_rigid_body_indices,
+                state_aug._body_I_s,
+                self._is_free_rigid,
+                self._body_to_articulation,
+                model.body_flags,
+                self._articulation_dof_start,
+                self._joint_armature_device,
+                self._free_root_anchor,
+            ],
+            outputs=[self._mf_body_Hinv],
+            device=model.device,
+        )
+        if not self._mf_rows_possible:
+            return
         # Rows are built in world axes; express them in each free body's FREE-joint anchor frame.
         wp.launch(
             rotate_mf_rows_to_free_root_anchor,
@@ -12989,36 +13066,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._mf_body_b,
             ],
             outputs=[self._mf_J_a, self._mf_J_b],
-            device=model.device,
-        )
-        wp.launch(
-            compute_mf_body_Hinv,
-            dim=self._free_rigid_body_count,
-            inputs=[
-                self._free_rigid_body_indices,
-                state_aug._body_I_s,
-                self._is_free_rigid,
-                self._body_to_articulation,
-                model.body_flags,
-                self._articulation_dof_start,
-                self._joint_armature_device,
-            ],
-            outputs=[self._mf_body_Hinv],
-            device=model.device,
-        )
-        wp.launch(
-            rotate_mf_body_Hinv_to_free_root_anchor,
-            dim=self._free_rigid_body_count,
-            inputs=[
-                self._free_rigid_body_indices,
-                state_aug._body_I_s,
-                self._body_to_articulation,
-                model.body_flags,
-                self._articulation_dof_start,
-                self._joint_armature_device,
-                self._free_root_anchor,
-            ],
-            outputs=[self._mf_body_Hinv],
             device=model.device,
         )
         self._mf_rhs.zero_()
