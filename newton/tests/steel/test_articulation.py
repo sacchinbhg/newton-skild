@@ -34,6 +34,7 @@ from newton.tests.steel._fixtures import (
     _build_four_bar,
     _build_two_revolute_chain,
     _loop_anchor_gap,
+    _tree,
     steel_mode_options,
 )
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
@@ -135,6 +136,26 @@ def test_loop_closure_is_enforced(test, device):
     test.assertTrue(np.isfinite(state.body_q.numpy()).all())
     gap = _loop_anchor_gap(model, state)
     test.assertLess(gap, 2.0e-3, f"loop anchor gap {gap * 1e3:.2f} mm: four-bar not closed")
+
+
+def test_open_closure_at_a_singular_pose_closes(test, device):
+    """Close a loop authored 1.9 m open along the axis of a straight chain, which the tree cannot move to first order."""
+    model = _tree(device, 7, loop=True)
+    for preelimination in (False, True):
+        with test.subTest(enable_bilateral_preelimination=preelimination):
+            solver = SolverSteel(model, enable_bilateral_preelimination=preelimination)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            control = model.control()
+            peak = 0.0
+            for _ in range(120):
+                solver.step(state_0, state_1, control, None, DT)
+                state_0, state_1 = state_1, state_0
+                peak = max(peak, float(np.abs(state_0.body_qd.numpy()).max()))
+            test.assertTrue(np.isfinite(state_0.body_q.numpy()).all())
+            test.assertTrue(np.isfinite(state_0.body_qd.numpy()).all())
+            test.assertLess(peak, 100.0)
+            test.assertLess(_loop_anchor_gap(model, state_0), 1.0e-3)
 
 
 def test_rocker_follows_crank(test, device):
@@ -1208,6 +1229,14 @@ for _name in (
     "test_open_closure_from_kinematic_root_pulls_at_child_anchor",
 ):
     add_function_test(TestSteelConnect, _name, globals()[_name], devices=cuda_devices)
+
+
+add_function_test(
+    TestSteelConnect,
+    "test_open_closure_at_a_singular_pose_closes",
+    test_open_closure_at_a_singular_pose_closes,
+    devices=get_test_devices(),
+)
 
 
 for _name in (
