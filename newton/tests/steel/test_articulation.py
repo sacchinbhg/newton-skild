@@ -6018,28 +6018,31 @@ def test_sparse_direct_contact_elim_matches_the_serial_sweep(test, device):
 
 
 def test_sparse_direct_contact_elim_with_nesterov_matches_the_serial_sweep(test, device):
-    """elim with ``nesterov_momentum=True``: the accelerated compact sweep lands the four-bar closer to the serial sweep.
+    """elim with ``nesterov_momentum=True``: the accelerated compact sweep converges faster on the four-bar landing.
 
-    The landing of :func:`test_sparse_direct_contact_elim_matches_the_serial_sweep` with 8 contact sweeps instead of
-    64. Against 256 serial iterations the body origins stay within 0.3 mm through the landing and 0.05 mm at rest (on
-    an RTX PRO 6000: 0.22 and 0.032 mm), at most half the plain sweep's deviations at the same count (0.53 and
-    0.096 mm). Two worlds per warp keep their own momentum history and land where one world per warp does, and every
-    foot carries load.
+    The landing of :func:`test_sparse_direct_contact_elim_matches_the_serial_sweep` with 8 contact sweeps, measured
+    against the same direct solve converged with 256 sweeps, so the comparison isolates the sweep's convergence from
+    how the direct solve and the serial sweep differ (that test bounds the latter). With momentum the body origins stay
+    within 0.15 mm through the landing and 0.05 mm at rest (on an RTX PRO 6000: 0.083 / 0.025 mm on the dense solve,
+    0.028 / 0.028 mm on the block solve), below 0.6x and 0.5x of the plain sweep's deviations at the same count
+    (0.17 / 0.094 and 0.23 / 0.089 mm). Two worlds per warp keep their own momentum history and land where one world per
+    warp does, and every foot carries load.
     """
-    _, serial, _ = _four_bar_drop(device, {}, iterations=256)
+    converged = {**_SPARSE_ELIM, "closure_direct_contact_sweeps": 256}
+    _, reference, _ = _four_bar_drop(device, converged, iterations=2)
 
     def landing(g, nesterov):
         overrides = {**_SPARSE_ELIM, "closure_direct_contact_sweeps": 8, "closure_compact_worlds_per_warp": g}
         solver, bodies, last = _four_bar_drop(device, overrides, iterations=2, nesterov_momentum=nesterov)
         test.assertEqual(solver._nesterov_momentum, nesterov)
         np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
-        return bodies, last, np.linalg.norm(bodies - serial, axis=2).max(axis=1)
+        return bodies, last, np.linalg.norm(bodies - reference, axis=2).max(axis=1)
 
     _, _, plain = landing(1, False)
     bodies, last, accelerated = landing(1, True)
-    test.assertLess(accelerated.max(), 3.0e-4)
+    test.assertLess(accelerated.max(), 1.5e-4)
     test.assertLess(accelerated[-1], 5.0e-5)
-    test.assertLess(accelerated.max(), 0.5 * plain.max())
+    test.assertLess(accelerated.max(), 0.6 * plain.max())
     test.assertLess(accelerated[-1], 0.5 * plain[-1])
     for w, a in enumerate(last["contact"]):
         test.assertEqual(len(a), 4, msg=f"world {w}")
