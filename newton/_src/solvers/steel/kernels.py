@@ -4566,7 +4566,7 @@ def _accumulate_angular_jacobian_row(
 
 
 CONNECT_PHI_MAX = wp.constant(0.5)
-"""Bound [rad or m] on a closure row's normalized ``phi``, the joint displacement that closes its gap to first order."""
+"""Bound on a closure row's normalized ``phi``, a numerical safeguard for gaps along nearly degenerate rows."""
 
 
 @wp.func
@@ -4730,11 +4730,12 @@ def populate_connect_J_for_size(
     tree (``|J|`` around ``1e-4``), and an unnormalized row would relax a real velocity
     error against a near-zero diagonal. Degenerate rows are left inert (zero ``J``,
     ``phi`` and target). ``connect_row_inv_norm`` keeps each row's factor (zero when
-    inert) so a solved impulse maps back to a force. The normalized ``phi`` is the joint
-    displacement that closes the row's gap to first order, ``phi / |J|``. Near a singular
-    configuration ``|J|`` is small, and an open gap along that row asks for a joint speed of
-    ``baumgarte * phi / (dt |J|)``; ``CONNECT_PHI_MAX`` clamps it to the range where the
-    linearization holds, and the gap keeps closing as ``|J|`` grows.
+    inert) so a solved impulse maps back to a force. The normalized error is ``phi / |J|``;
+    near a singular configuration ``|J|`` is small, and an open gap along that row asks for a
+    joint-space speed of ``baumgarte * phi / (dt |J|)``. ``CONNECT_PHI_MAX`` saturates the
+    normalized error of every closure row (point, hinge and weld rows alike), which bounds the
+    row's position correction (the Baumgarte bias, or the spring term of the implicit direct
+    bias); ``J``, the target velocity and the force mapping are unchanged.
 
     The gap and lever arms are measured from the articulation's reference point
     ``articulation_ref_t`` (see :func:`eval_body_relative_poses`), not from world positions.

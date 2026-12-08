@@ -152,6 +152,7 @@ def test_open_closure_at_a_singular_pose_closes(test, device):
                 state_0, state_1 = state_1, state_0
                 peak = max(peak, float(np.abs(state_0.body_qd.numpy()).max()))
             test.assertTrue(np.isfinite(state_0.body_q.numpy()).all())
+            test.assertTrue(np.isfinite(state_0.body_qd.numpy()).all())
             test.assertLess(peak, 100.0)
             test.assertLess(_loop_anchor_gap(model, state_0), 1.0e-3)
 
