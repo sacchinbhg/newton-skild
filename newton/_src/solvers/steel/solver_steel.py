@@ -1939,7 +1939,10 @@ class SolverSteel(SolverBase, CouplingInterface):
     - Kinematic bodies (:attr:`~newton.BodyFlags.KINEMATIC`) and heterogeneous worlds. A body
       outside every articulation, such as a link without a joint, enters contacts, including
       the friction-patch slide check, with its pose and zero velocity; :meth:`step` passes its
-      input ``body_q`` and ``body_qd`` through to the output.
+      input ``body_q`` and ``body_qd`` through to the output. A joint whose parent is such a body
+      treats it as a world-fixed frame at that pose, like a joint to the world, except that a FREE
+      or DISTANCE joint under it is still a joint with a parent body: it gets no
+      ``steel:rigid_body_angular_damping`` or ``steel:rigid_body_linear_damping``.
     - CUDA graph capture of :meth:`step` and :meth:`reset`.
     - Experimental passive-island sleeping (``enable_sleeping``): settled, supported islands
       of articulations freeze their published state and skip their rows and dynamics until a
@@ -10152,8 +10155,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         target._joint_S_s = wp.empty((model.joint_dof_count,), dtype=wp.spatial_vector, device=model.device)
         target._body_q_com = wp.empty_like(model.body_q)
         target._body_I_s = wp.empty((model.body_count,), dtype=wp.spatial_matrix, device=model.device)
-        target._body_v_s = wp.empty((model.body_count,), dtype=wp.spatial_vector, device=model.device)
-        target._body_a_s = wp.empty((model.body_count,), dtype=wp.spatial_vector, device=model.device)
+        # No kernel writes the entries of a body that no articulation joint places (a link without a joint), but a
+        # joint parented to that body reads them: zeros make it a world-fixed frame at its body_q pose, as for a
+        # parent of -1 and as in the contact rows and the zero-filled parent-wrench scratch.
+        target._body_v_s = wp.zeros((model.body_count,), dtype=wp.spatial_vector, device=model.device)
+        target._body_a_s = wp.zeros((model.body_count,), dtype=wp.spatial_vector, device=model.device)
         target._body_f_s = wp.zeros((model.body_count,), dtype=wp.spatial_vector, device=model.device)
         target._body_ft_s = wp.zeros((model.body_count,), dtype=wp.spatial_vector, device=model.device)
         target._featherstone_augmented = True
