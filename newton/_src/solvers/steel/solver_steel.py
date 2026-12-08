@@ -273,12 +273,17 @@ from .kernels import (
 )
 from .sleeping import _publish_body_awake, _SleepState
 from .sparse_contact import (
+    _get_build_sparse_joint_limit_rows_kernel,
     _get_sparse_contact_response_kernel,
     apply_sparse_factor_velocity,
     apply_sparse_free_velocity,
-    build_sparse_joint_limit_rows,
 )
-from .sparse_mass_matrix import _get_crba_sparse_factor_kernel, _SparseMassMatrixPlan, solve_sparse_mass_matrix
+from .sparse_mass_matrix import (
+    _MAX_SPARSE_DOFS,
+    _get_crba_sparse_factor_kernel,
+    _SparseMassMatrixPlan,
+    solve_sparse_mass_matrix,
+)
 from .sparse_pgs import _get_pgs_solve_sparse_kernel
 
 # SolverSteel rejects models with ``requires_grad``, so no kernel needs an adjoint.
@@ -326,6 +331,7 @@ _JOINT_LIMIT_WARPS_PER_BLOCK = 4
 _JOINT_FRICTION_TYPES = (int(JointType.PRISMATIC), int(JointType.REVOLUTE), int(JointType.BALL), int(JointType.D6))
 # Warps (articulations) per block of the sparse mass-factor kernel, bounded by shared memory.
 _SPARSE_FACTOR_WARPS_PER_BLOCK = 4
+_SPARSE_CONTACT_WARPS_PER_BLOCK = 4
 # Warps (articulations) per block of the warp-parallel composite-inertia reduction.
 _COMPOSITE_INERTIA_WARPS_PER_BLOCK = 4
 # Warps (articulations) per block of the fused small mass-matrix assembly and factorization.
@@ -2041,12 +2047,16 @@ class SolverSteel(SolverBase, CouplingInterface):
       :ref:`Tuning Solver Reference`.
 
     On CUDA, branched articulations use sparse mass factors when
-    every articulated (non-free-body) response group shares one joint topology with at most
-    64 DOFs, joint velocity-limit and joint friction rows are disabled, the model has no mimic or loop-closing
-    joints, drives are augmented and contacts use hard point friction or persistent friction patches
+    every articulated (non-free-body) topology is branched (strictly fewer factor nonzeros
+    than a dense lower triangle) with at most 128 DOFs, joint velocity-limit and joint friction
+    rows are disabled, the model has no mimic or loop-closing joints, drives are augmented and
+    contacts use hard point friction or persistent friction patches
     (no warm start, adhesion, regularization, velocity-only iterations, friction gap threshold, restitution,
-    contact torsion or compliance): the mass matrix is assembled and factored in
-    the fill-free pattern of the kinematic tree, and constraint rows keep only the DOFs
+    contact torsion or compliance): batches that mix multiple articulation sizes or topologies
+    are supported automatically when every articulated topology qualifies (if any articulation is
+    a serial chain, diagonal, exceeds 128 DOFs, or exceeds the static shared-memory budget, the
+    whole batch keeps dense factors). The mass matrix is assembled and factored in
+    the fill-free pattern of each kinematic tree, and constraint rows keep only the DOFs
     that support them.
     Otherwise, and for free bodies, dense factors are used. Both give the same dynamics up
     to floating-point rounding. The selection follows the model's structure only; it is not
@@ -3764,7 +3774,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._setup_sparse_mass_matrix(model)
         self._setup_crba_topology_schedules(model)
         # Sparse rows store factor-coordinate responses and never read world-gathered J/Y.
-        self._jy_world_aliased = self._sparse_mass_matrix_size is None and self._detect_jy_world_identity()
+        self._jy_world_aliased = not self._sparse_mass_matrix_active and self._detect_jy_world_identity()
         # Matrix-free tiled H^-1 J^T writes the world-gathered response directly unless the
         # group and world layouts already alias, and also computes the row diagonal.
         # Bilateral pre-elimination corrects the grouped response afterwards, so it keeps
@@ -3774,7 +3784,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             not self._jy_world_aliased and not self._preelim_active and not self._sparse_diagonal_contact_solve
         )
         self._hinv_jt_tiled_writes_group = not self._hinv_jt_writes_world
-        compute_diag = self._hinv_jt_writes_world and self._sparse_mass_matrix_size is None
+        compute_diag = self._hinv_jt_writes_world and not self._sparse_mass_matrix_active
         self._execution_plan = _SteelExecutionPlan.build(
             self._size_groups,
             max_constraints=self._articulation_constraint_max,
@@ -3844,7 +3854,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._uses_mf_gs_sweep = (
             self._world_count > 0
             and self._max_world_dofs > 0
-            and self._sparse_mass_matrix_size is None
+            and not self._sparse_mass_matrix_active
             and not self._sparse_diagonal_contact_solve
         )
         if model.device.is_cuda:
@@ -3878,7 +3888,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             if (
                 self._has_free_rigid_bodies
                 or self._velocity_iterations > 0
-                or self._sparse_mass_matrix_size is not None
+                or self._sparse_mass_matrix_active
                 or self._preelim_active
                 or self._paired_response_primary_size is not None
                 or self._sparse_diagonal_contact_solve
@@ -4314,18 +4324,34 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
         for size in self._size_groups:
-            wp.launch(
-                gather_group_armature,
-                (self._n_arts_by_size[size], size),
-                inputs=[
-                    self._group_to_art[size],
-                    self._articulation_dof_start,
-                    self._articulation_H_rows,
-                    self._joint_armature_device,
-                ],
-                outputs=[self._R_by_size[size]],
-                device=model.device,
-            )
+            sparse_topos = self._sparse_topos_by_size.get(size, ())
+            if not sparse_topos or any(topo["R"] is self._R_by_size[size] for topo in sparse_topos):
+                wp.launch(
+                    gather_group_armature,
+                    (self._n_arts_by_size[size], size),
+                    inputs=[
+                        self._group_to_art[size],
+                        self._articulation_dof_start,
+                        self._articulation_H_rows,
+                        self._joint_armature_device,
+                    ],
+                    outputs=[self._R_by_size[size]],
+                    device=model.device,
+                )
+            for topo in sparse_topos:
+                if topo["R"] is not self._R_by_size[size]:
+                    wp.launch(
+                        gather_group_armature,
+                        (topo["art_count"], size),
+                        inputs=[
+                            topo["group_to_art"],
+                            self._articulation_dof_start,
+                            self._articulation_H_rows,
+                            self._joint_armature_device,
+                        ],
+                        outputs=[topo["R"]],
+                        device=model.device,
+                    )
 
     @override
     def notify_model_changed(self, flags: ModelFlags | int, *, world_mask: wp.array[wp.bool] | None = None) -> None:
@@ -4456,7 +4482,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._device_torsion is not None and flags & ModelFlags.SHAPE_TYPE_AND_SOURCE:
             self._device_torsion.update_shape_types(self.model)
         if (
-            self._sparse_mass_matrix_size is not None
+            self._sparse_mass_matrix_active
             and flags & ModelFlags.SHAPE_PROPERTIES
             and not self._sparse_supports_contact_options(self.model)
         ):
@@ -4561,7 +4587,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if int(getattr(mujoco, "equality_constraint_count", 0) or 0):
             # MuJoCo equality rows are validated on the host.
             flags |= ModelFlags.CONSTRAINT_PROPERTIES
-        if self._enable_restitution and self._sparse_mass_matrix_size is not None:
+        if self._enable_restitution and self._sparse_mass_matrix_active:
             # Sparse mass factors check restitution support on the host.
             flags |= ModelFlags.SHAPE_PROPERTIES
         return int(flags)
@@ -6555,7 +6581,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             if model.device.is_cuda
             and not model.requires_grad
             and not self._preelim_active
-            and self._sparse_mass_matrix_size is None
+            and not self._sparse_mass_matrix_active
             and not self._sparse_diagonal_contact_solve
             and size >= _PAIRED_RESPONSE_MIN_DOF
             and size + 6 <= 32
@@ -6862,7 +6888,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._free_rigid_angular_rows
             # Nor do they add the compliant residual term, and they rebuild the diagonal that compliance replaces.
             and not self._contact_compliance
-            and self._sparse_mass_matrix_size is None
+            and not self._sparse_mass_matrix_active
         )
         plan = self._model_plan
         local_primary_articulation = np.full(self._world_count, -1, dtype=np.int32)
@@ -7040,7 +7066,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         joint_qd_start = model.joint_qd_start.numpy()
         joint_ancestor = model.joint_ancestor.numpy()
         for size in self._size_groups:
-            if size == self._sparse_mass_matrix_size:
+            if size in self._sparse_mass_matrix_sizes:
                 continue
             reference_offsets = None
             reference_parents = None
@@ -7098,20 +7124,27 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _setup_sparse_mass_matrix(self, model: Model) -> None:
         """Select topology-derived sparse mass factors for branched articulations.
 
-        The selection is automatic. It applies when every articulated (non-free-body)
-        response group has one size and one joint topology, the factor of that topology has
-        fewer nonzeros than a dense lower triangle (the tree branches), the articulation has at
-        most 64 DOFs, joint velocity-limit and joint friction rows are disabled and the contact options are ones
-        the sparse kernels implement (:meth:`_sparse_supports_contact_options`), and the sparse contact
-        rows of all worlds (worlds x rows x row support) fit their 32-bit indices. Free bodies keep
-        their dense 6 x 6 factors. Otherwise the dense factors are kept.
-
-        Models with mimic relationships or loop-closing joints, including disabled ones that
-        can be re-enabled at runtime, or with DISTANCE joint limits keep the dense factors: these
-        rows are built on the dense response storage, which the sparse factors replace by placeholders.
+        The selection is automatic and supports heterogeneous multi-size / multi-topology
+        batches as well as articulated trees up to 128 DOFs on CUDA. It applies only when
+        every articulated (non-free-body) topology has a fill-free sparse factor with fewer
+        nonzeros than a dense lower triangle and at most 128 DOFs, fits the static
+        shared-memory budgets of the sparse factor and PGS kernels (the contact kernel uses
+        at most ~12.9 KB), there are no mimic or loop-closing joints, no DISTANCE limits,
+        no drive rows, no joint velocity-limit or joint-friction rows, the schedule is
+        interleaved, row-index counts fit in 32-bit indices, and the contact options are ones
+        the sparse kernels implement. Free bodies keep their dense 6 x 6 factors. If any
+        articulation is a serial chain, diagonal, or exceeds 128 DOFs, the whole batch keeps
+        the dense factors.
         """
         self._sparse_mass_matrix_size = None
+        self._sparse_mass_matrix_sizes = frozenset()
+        self._sparse_mass_matrix_active = False
         self._sparse_mass_matrix_plan = None
+        self._sparse_mass_matrix_status = None
+        self._sparse_Linv = None
+        self._sparse_pgs_worlds_per_block = 2
+        self._sparse_topology_groups = ()
+        self._sparse_topos_by_size = {}
         if (
             not self._kernel_overrides.get("sparse_mass_matrix", True)
             or self._mass_solve == "articulated_body"
@@ -7133,17 +7166,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         response_dofs = plan.response_dof_count
         free_rigid = plan.is_free_rigid != 0
         articulated = np.flatnonzero((response_dofs > 0) & ~free_rigid)
+        if articulated.size == 0:
+            return
         sizes = np.unique(response_dofs[articulated])
-        if len(sizes) != 1:
-            return
-        size = int(sizes[0])
         # A six-DOF articulated group would share the free bodies' dense factor group.
-        if self._has_free_rigid_bodies and (size == 6 or 6 not in self._free_body_inertia_sizes):
+        if self._has_free_rigid_bodies and (6 in sizes or 6 not in self._free_body_inertia_sizes):
             return
-        if size > 64:
-            return
-        # Diagonal mass matrices need no factor at all.
-        if size in self._diagonal_mass_sizes:
+        if any(int(s) > _MAX_SPARSE_DOFS or int(s) in self._diagonal_mass_sizes for s in sizes):
             return
 
         articulation_start = model.articulation_start.numpy()
@@ -7151,98 +7180,211 @@ class SolverSteel(SolverBase, CouplingInterface):
         joint_ancestor = model.joint_ancestor.numpy()
         joint_qd_start = model.joint_qd_start.numpy()
         joint_child = model.joint_child.numpy()
-        # Every articulation of the group must share one local topology.
-        reference = None
+
+        # Group articulated instances by (size, local_parents, local_dof_counts).
+        topo_buckets: dict[tuple[int, bytes, bytes], tuple[np.ndarray, np.ndarray, list[int]]] = {}
         for art in articulated:
-            start, end = int(articulation_start[art]), int(joint_end[art])
+            art_i = int(art)
+            art_size = int(response_dofs[art_i])
+            start, end = int(articulation_start[art_i]), int(joint_end[art_i])
             parents = joint_ancestor[start:end].astype(np.int32, copy=True)
             parents = np.where(parents >= start, parents - start, -1).astype(np.int32)
             counts = np.diff(joint_qd_start[start : end + 1]).astype(np.int32)
-            if reference is None:
-                reference = (parents, counts)
-            elif not (np.array_equal(parents, reference[0]) and np.array_equal(counts, reference[1])):
-                return
-        try:
-            factor_plan = _SparseMassMatrixPlan.build(*reference)
-        except ValueError:
-            return
-        if factor_plan.dof_count != size or factor_plan.nonzero_count >= size * (size + 1) // 2:
-            return
+            key = (art_size, parents.tobytes(), counts.tobytes())
+            if key not in topo_buckets:
+                topo_buckets[key] = (parents, counts, [art_i])
+            else:
+                topo_buckets[key][2].append(art_i)
 
-        # Endpoint support of each body: the sparse coordinates of its ancestor joints.
-        joint_masks = factor_plan.joint_ancestor_mask
-        body_masks = np.zeros(model.body_count, dtype=np.uint64)
-        for art in articulated:
-            first, last = int(articulation_start[art]), int(joint_end[art])
-            children = joint_child[first:last]
-            valid = children >= 0
-            body_masks[children[valid]] = joint_masks[valid]
+        shared_limit = min(48 * 1024, int(getattr(model.device, "max_shared_memory_per_block", 0)))
+        built_groups: list[tuple[int, _SparseMassMatrixPlan, list[int], int]] = []
+        for (art_size, _, _), (parents, counts, arts) in topo_buckets.items():
+            try:
+                factor_plan = _SparseMassMatrixPlan.build(parents, counts)
+            except ValueError:
+                return
+            if factor_plan.dof_count != art_size or factor_plan.nonzero_count >= art_size * (art_size + 1) // 2:
+                return
+            # forces (6 * size) and inverses (nnz) have disjoint lifetimes in _get_crba_sparse_factor_kernel.
+            shared_bytes_per_warp = 4 * (factor_plan.nonzero_count + max(factor_plan.nonzero_count, 6 * art_size))
+            factor_warps_per_block = min(_SPARSE_FACTOR_WARPS_PER_BLOCK, shared_limit // shared_bytes_per_warp)
+            if factor_warps_per_block < 1:
+                return
+            built_groups.append((art_size, factor_plan, arts, factor_warps_per_block))
+
+        max_sparse_dofs = max(g[0] for g in built_groups)
+        mask_words = (max_sparse_dofs + 63) // 64
+        body_masks_words = np.zeros((model.body_count, mask_words), dtype=np.uint64)
+        max_mask_bits = 0
+        for _art_size, factor_plan, arts, _ in built_groups:
+            j_words = factor_plan.joint_ancestor_mask_words
+            j_mw = j_words.shape[1]
+            for j_idx in range(len(j_words)):
+                bits = sum(int(j_words[j_idx, w]).bit_count() for w in range(j_mw))
+                if bits > max_mask_bits:
+                    max_mask_bits = bits
+            for art_i in arts:
+                first, last = int(articulation_start[art_i]), int(joint_end[art_i])
+                children = joint_child[first:last]
+                valid = children >= 0
+                body_masks_words[children[valid], :j_mw] = j_words[valid]
+
         shape_body = model.shape_body.numpy() if model.shape_count else np.zeros(0, dtype=np.int32)
-        contact_masks = np.unique(body_masks[shape_body[shape_body >= 0]])
-        max_mask_bits = max((int(mask).bit_count() for mask in joint_masks), default=0)
+        valid_shape_body = shape_body[shape_body >= 0]
+        if valid_shape_body.size:
+            unique_mask_rows = np.unique(body_masks_words[valid_shape_body], axis=0)
+            contact_masks = [sum(int(row[w]) << (64 * w) for w in range(mask_words)) for row in unique_mask_rows]
+        else:
+            contact_masks = []
         max_support = max_mask_bits
         for first in contact_masks:
             for second in contact_masks:
-                max_support = max(max_support, int(first | second).bit_count())
+                max_support = max(max_support, (first | second).bit_count())
         articulated_counts = np.bincount(plan.articulation_world[articulated], minlength=self._world_count)
         if np.any(articulated_counts > 1):
-            # Different articulations of a world have disjoint coordinate blocks.
             max_support = max(max_support, 2 * max_mask_bits)
         if self._has_free_rigid_bodies:
             max_support = max(max_support, max_mask_bits + 6)
-        # No row has more distinct coordinates than the largest world's response vector.
         max_support = min(max_support, self._max_world_dofs)
         if not max_support:
             return
         if self._world_count * self._articulation_constraint_max * max_support > _INT32_INDEX_MAX:
             return
-        # The kernels use static shared memory.
-        shared_limit = min(48 * 1024, int(getattr(model.device, "max_shared_memory_per_block", 0)))
+
         mf_capacity = self._free_body_constraint_max if self._has_free_rigid_bodies else 0
-        # Two worlds share a solve block: three float row arrays, row types, velocity deltas.
-        solve_shared_bytes = 8 * self._max_world_dofs + 26 * self._articulation_constraint_max + 16 * mf_capacity
-        if solve_shared_bytes > shared_limit:
+        free_count_bytes = self._articulation_constraint_max if self._has_free_rigid_bodies else 0
+        per_world_solve_bytes = (
+            4 * self._max_world_dofs + 13 * self._articulation_constraint_max + free_count_bytes + 8 * mf_capacity
+        )
+        if 2 * per_world_solve_bytes > shared_limit:
             return
-        shared_bytes_per_warp = 4 * (2 * factor_plan.nonzero_count + 6 * size)
-        factor_warps_per_block = min(_SPARSE_FACTOR_WARPS_PER_BLOCK, shared_limit // shared_bytes_per_warp)
-        if factor_warps_per_block < 1:
-            return
+        sm_count = int(getattr(model.device, "sm_count", 0))
+        # Pack 4 worlds per CTA on wide batches (at least 4 worlds/SM) to raise occupancy when shared memory fits.
+        sparse_wpb = (
+            4
+            if (4 * per_world_solve_bytes <= shared_limit and (sm_count <= 0 or self._world_count >= 4 * sm_count))
+            else 2
+        )
+        self._sparse_pgs_worlds_per_block = sparse_wpb
 
         device = model.device
-        group_count = self._n_arts_by_size[size]
-        self._sparse_mass_matrix_size = size
-        self._sparse_mass_matrix_plan = factor_plan
-        self._sparse_mass_matrix_indices = factor_plan.to_device(device)
-        self._sparse_body_dof_mask = wp.array(body_masks, dtype=wp.uint64, device=device)
-        self._sparse_Linv = wp.zeros((group_count, factor_plan.nonzero_count), dtype=wp.float32, device=device)
-        self._sparse_mass_matrix_status = wp.zeros(group_count, dtype=wp.int32, device=device)
-        self._sparse_mass_matrix_scratch = wp.empty((group_count, size), dtype=wp.float32, device=device)
+        # Row DOF entries hold world-local indices in [0, _max_world_dofs) plus -1 padding, so int16 fits below 32768.
+        use_int16_dof = self._max_world_dofs < 32768
+        dof_wp_type = wp.int16 if use_int16_dof else wp.int32
+
+        total_linv_floats = sum(len(arts) * fplan.nonzero_count for _, fplan, arts, _ in built_groups)
+        total_sparse_arts = sum(len(arts) for _, _, arts, _ in built_groups)
+        self._sparse_Linv_flat = wp.zeros(max(total_linv_floats, 1), dtype=wp.float32, device=device)
+        self._sparse_mass_matrix_status = wp.zeros(max(total_sparse_arts, 1), dtype=wp.int32, device=device)
+
+        art_sparse_topo_id_np = np.full(model.articulation_count, -1, dtype=np.int32)
+        art_linv_offset_np = np.zeros(model.articulation_count, dtype=np.int64)
+        topo_dof_count_list: list[int] = []
+        topo_perm_offset_list: list[int] = []
+        topo_roff_offset_list: list[int] = []
+        perm_chunks: list[np.ndarray] = []
+        roff_chunks: list[np.ndarray] = []
+
+        topo_groups = []
+        topos_by_size: dict[int, list[dict]] = {}
+        linv_cursor = 0
+        art_cursor = 0
+        perm_cursor = 0
+        roff_cursor = 0
+        for topo_id, (art_size, factor_plan, arts, factor_warps) in enumerate(built_groups):
+            group_count = len(arts)
+            nnz = factor_plan.nonzero_count
+            indices = factor_plan.to_device(device)
+            # Both articulated (np.flatnonzero) and _group_to_art[art_size] enumerate articulations in ascending order,
+            # so when a single topology owns the whole size group, local_idx matches _group_to_art[art_size].
+            group_to_art = (
+                self._group_to_art[art_size]
+                if group_count == self._n_arts_by_size[art_size]
+                else wp.array(np.asarray(arts, dtype=np.int32), dtype=wp.int32, device=device)
+            )
+            linv_view = self._sparse_Linv_flat[linv_cursor : linv_cursor + group_count * nnz].reshape(
+                (group_count, nnz)
+            )
+            status_view = self._sparse_mass_matrix_status[art_cursor : art_cursor + group_count]
+            for local_idx, art_i in enumerate(arts):
+                art_sparse_topo_id_np[art_i] = topo_id
+                art_linv_offset_np[art_i] = linv_cursor + local_idx * nnz
+            linv_cursor += group_count * nnz
+            art_cursor += group_count
+            topo_dof_count_list.append(art_size)
+            topo_perm_offset_list.append(perm_cursor)
+            topo_roff_offset_list.append(roff_cursor)
+            perm_chunks.append(factor_plan.permutation)
+            roff_chunks.append(factor_plan.row_offsets)
+            perm_cursor += len(factor_plan.permutation)
+            roff_cursor += len(factor_plan.row_offsets)
+
+            entry = {
+                "topo_id": topo_id,
+                "size": art_size,
+                "art_count": group_count,
+                "group_to_art": group_to_art,
+                "plan": factor_plan,
+                "indices": indices,
+                "Linv": linv_view,
+                "status": status_view,
+                "scratch": wp.empty((group_count, art_size), dtype=wp.float32, device=device),
+                "factor_kernel": _get_crba_sparse_factor_kernel(art_size, nnz, warps_per_block=factor_warps),
+                "factor_warps_per_block": factor_warps,
+                "R": None,  # bound in _allocate_buffers
+            }
+            topo_groups.append(entry)
+            topos_by_size.setdefault(art_size, []).append(entry)
+
+        self._sparse_topology_groups = tuple(topo_groups)
+        self._sparse_topos_by_size = {s: tuple(lst) for s, lst in topos_by_size.items()}
+        self._sparse_mass_matrix_sizes = frozenset(topos_by_size.keys())
+        self._sparse_mass_matrix_active = True
+        if len(topo_groups) == 1:
+            g0 = topo_groups[0]
+            self._sparse_mass_matrix_size = g0["size"]
+            self._sparse_mass_matrix_plan = g0["plan"]
+            self._sparse_Linv = g0["Linv"]
+
+        self._sparse_art_topo_id = wp.array(art_sparse_topo_id_np, dtype=wp.int32, device=device)
+        self._sparse_topo_dof_count = wp.array(
+            np.asarray(topo_dof_count_list, dtype=np.int32), dtype=wp.int32, device=device
+        )
+        self._sparse_topo_perm_offset = wp.array(
+            np.asarray(topo_perm_offset_list, dtype=np.int32), dtype=wp.int32, device=device
+        )
+        self._sparse_topo_roff_offset = wp.array(
+            np.asarray(topo_roff_offset_list, dtype=np.int32), dtype=wp.int32, device=device
+        )
+        self._sparse_art_linv_offset = wp.array(art_linv_offset_np, dtype=wp.int64, device=device)
+        self._sparse_perm_flat = wp.array(np.concatenate(perm_chunks), dtype=wp.int32, device=device)
+        self._sparse_roff_flat = wp.array(np.concatenate(roff_chunks), dtype=wp.int32, device=device)
+
+        self._sparse_body_dof_mask_words = wp.array(body_masks_words, dtype=wp.uint64, device=device)
         self._sparse_drive_dof_K = wp.zeros(max(model.joint_dof_count, 1), dtype=wp.float32, device=device)
         shape = (self._world_count, self._articulation_constraint_max, max_support)
-        self._sparse_row_dof = wp.empty(shape, dtype=wp.int32, device=device)
+        self._sparse_row_dof = wp.empty(shape, dtype=dof_wp_type, device=device)
         self._sparse_row_factor = wp.empty(shape, dtype=wp.float32, device=device)
-        # A dense contact has at most one free-body endpoint; its physical response is
-        # stored separately from the row's factor coordinates.
         free_shape = (*shape[:2], 6) if self._has_free_rigid_bodies else (1, 1, 1)
         self._sparse_row_free_response = wp.empty(free_shape, dtype=wp.float32, device=device)
+        self._sparse_row_free_count = wp.zeros(shape[:2], dtype=wp.uint8, device=device)
         self._sparse_row_incident = wp.empty(shape[:2], dtype=wp.float32, device=device)
         self._sparse_factor_velocity_delta = wp.empty(
             (self._world_count, self._max_world_dofs), dtype=wp.float32, device=device
         )
-        free_dof_mask = np.zeros((self._world_count, self._max_world_dofs), dtype=np.int32)
-        offsets = self._articulation_world_dof_offset.numpy()
-        for art in np.flatnonzero(free_rigid & (response_dofs > 0)):
-            world = plan.articulation_world[art]
-            free_dof_mask[world, offsets[art] : offsets[art] + response_dofs[art]] = 1
-        self._sparse_world_free_dof_mask = wp.array(free_dof_mask, dtype=wp.int32, device=device)
         self._sparse_free_factor_dummy = wp.zeros((1, 6, 6), dtype=wp.float32, device=device)
-        self._crba_sparse_factor_kernel = _get_crba_sparse_factor_kernel(
-            size, factor_plan.nonzero_count, warps_per_block=factor_warps_per_block
-        )
-        self._sparse_factor_warps_per_block = factor_warps_per_block
-        self._sparse_contact_lanes = 8
+        self._sparse_contact_lanes = 16 if max_sparse_dofs > 64 else 8
         self._sparse_contact_response_kernel = _get_sparse_contact_response_kernel(
-            size, lanes_per_contact=self._sparse_contact_lanes
+            max_sparse_dofs,
+            mask_words=mask_words,
+            multi_topology=len(topo_groups) > 1,
+            lanes_per_contact=self._sparse_contact_lanes,
+            warps_per_block=_SPARSE_CONTACT_WARPS_PER_BLOCK,
+            use_int16_dof=use_int16_dof,
+        )
+        self._sparse_joint_limit_kernel = _get_build_sparse_joint_limit_rows_kernel(
+            mask_words=mask_words,
+            use_int16_dof=use_int16_dof,
         )
         self._pgs_solve_sparse_kernel = _get_pgs_solve_sparse_kernel(
             self._articulation_constraint_max,
@@ -7251,6 +7393,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             nesterov_momentum=self._nesterov_momentum,
             free_body_constraint_max=mf_capacity,
             free_row_dofs=6 if self._has_free_rigid_bodies else 0,
+            use_int16_dof=use_int16_dof,
+            worlds_per_block=sparse_wpb,
         )
 
     def _setup_world_mapping(self, model):
@@ -7501,7 +7645,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         when it decides to allocate it.
         """
         gather = (
-            self._sparse_mass_matrix_size is None
+            not self._sparse_mass_matrix_active
             and not self._sparse_diagonal_contact_solve
             and not self._jy_world_aliased
             and not self._hinv_jt_writes_world
@@ -7612,7 +7756,15 @@ class SolverSteel(SolverBase, CouplingInterface):
             n_arts = self._n_arts_by_size[size]
             # Armature, added to the mass-matrix diagonal by the factorization kernels.
             self._R_by_size[size] = wp.zeros((n_arts, size), dtype=wp.float32, device=device)
-            if size in (self._sparse_mass_matrix_size, self._sparse_diagonal_response_size):
+            if size in self._sparse_mass_matrix_sizes or size == self._sparse_diagonal_response_size:
+                if size in self._sparse_topos_by_size:
+                    topos = self._sparse_topos_by_size[size]
+                    for topo in topos:
+                        topo["R"] = (
+                            self._R_by_size[size]
+                            if len(topos) == 1
+                            else wp.zeros((topo["art_count"], size), dtype=wp.float32, device=device)
+                        )
                 # Sparse factors and the sparse-diagonal response replace the dense matrices, rows
                 # and responses of this group; one-element stand-ins keep shared kernel arguments valid.
                 stand_in = wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
@@ -7654,7 +7806,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if size in self._hinv_jt_diag_sizes
                 else self._dummy_hinv_diag
             )
-            if self._sparse_mass_matrix_size is not None:
+            if self._sparse_mass_matrix_active:
                 # The sparse contact response reads the free bodies' inverse factors.
                 self._Linv_by_size[size] = wp.zeros((n_arts, size, size), dtype=wp.float32, device=device)
             self._tau_by_size[size] = wp.zeros((n_arts, size, 1), dtype=wp.float32, device=device)
@@ -7664,7 +7816,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._double_buffer
             and device.is_cuda
             and self._size_groups
-            and self._sparse_mass_matrix_size is None
+            and not self._sparse_mass_matrix_active
             and not self._closure_ds_active
         )
         self._H_bufs = None
@@ -7743,7 +7895,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Allocate the per-world dense row system (response, metadata and impulses)."""
         device = model.device
         shape = (self._world_count, self._articulation_constraint_max)
-        if self._sparse_mass_matrix_size is not None:
+        if self._sparse_mass_matrix_active:
             # Sparse rows store factor-coordinate responses instead of world J and Y.
             self._J_world = self._Y_world = wp.zeros((1, 1, 1), dtype=wp.float32, device=device)
         elif self._jy_world_aliased:
@@ -7888,7 +8040,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         for size in self._size_groups:
             # Sparse and diagonal mass matrices need no dense factorization, solve or response kernels.
-            dense = size != self._sparse_mass_matrix_size and not self._execution_plan.use_diagonal_mass(size)
+            dense = size not in self._sparse_mass_matrix_sizes and not self._execution_plan.use_diagonal_mass(size)
             # The explicit paired inverse reads the assembled mass matrix.
             fusable = (
                 dense
@@ -8318,7 +8470,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             friction_start_iteration: First iteration that solves friction rows.
             iteration_offset: Iteration index of the first sweep.
         """
-        if self._sparse_mass_matrix_size is not None:
+        if self._sparse_mass_matrix_active:
             # Sparse selection excludes every option that changes the right-hand side or sweep.
             self._launch_sparse_pgs_solve()
             return
@@ -8678,9 +8830,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         model = self.model
         if self._world_count == 0 or self._max_world_dofs == 0:
             return
+        wpb = self._sparse_pgs_worlds_per_block
         wp.launch_tiled(
             self._pgs_solve_sparse_kernel,
-            dim=[(self._world_count + 1) // 2],
+            dim=[(self._world_count + wpb - 1) // wpb],
             inputs=[
                 self._world_count,
                 self._constraint_count,
@@ -8694,7 +8847,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._row_type,
                 self._row_parent,
                 self._row_mu,
-                self._sparse_world_free_dof_mask,
+                self._sparse_row_free_count,
                 self._world_dof_indices,
                 self._v_hat,
                 self._mf_constraint_count,
@@ -8709,28 +8862,30 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._relaxation,
             ],
             outputs=[self._sparse_factor_velocity_delta],
-            block_dim=64,
+            block_dim=32 * wpb,
             device=model.device,
         )
-        size = self._sparse_mass_matrix_size
-        indices = self._sparse_mass_matrix_indices
-        wp.launch(
-            apply_sparse_factor_velocity,
-            dim=(self._n_arts_by_size[size], size),
-            inputs=[
-                self._group_to_art[size],
-                self._art_to_world,
-                self._articulation_world_dof_offset,
-                self._articulation_dof_start,
-                indices.permutation,
-                indices.lookup,
-                self._sparse_Linv,
-                self._sparse_factor_velocity_delta,
-                self._v_hat,
-            ],
-            outputs=[self._v_out],
-            device=model.device,
-        )
+        for topo in self._sparse_topology_groups:
+            indices = topo["indices"]
+            wp.launch(
+                apply_sparse_factor_velocity,
+                dim=(topo["art_count"], topo["size"]),
+                inputs=[
+                    topo["group_to_art"],
+                    self._art_to_world,
+                    self._articulation_world_dof_offset,
+                    self._articulation_dof_start,
+                    indices.permutation,
+                    indices.column_offsets,
+                    indices.column_entries,
+                    indices.entry_rows,
+                    topo["Linv"],
+                    self._sparse_factor_velocity_delta,
+                    self._v_hat,
+                ],
+                outputs=[self._v_out],
+                device=model.device,
+            )
         if self._has_free_rigid_bodies:
             wp.launch(
                 apply_sparse_free_velocity,
@@ -8968,7 +9123,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Stage 2: factor the augmented mass matrix of every articulation group.
         self._profile_stage("factor")
         for size in self._for_sizes():
-            if size in (self._sparse_mass_matrix_size, self._sparse_diagonal_response_size):
+            if size in self._sparse_mass_matrix_sizes or size == self._sparse_diagonal_response_size:
                 continue
             if size in self._articulated_body_sizes:
                 self._stage2_factor_articulated_body(size, state_aug)
@@ -9710,7 +9865,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         elif self._paired_response_primary_size is not None:
             # One kernel writes both components' world rows and the diagonal.
             self._stage4_hinv_jt_paired()
-        elif self._sparse_mass_matrix_size is None:
+        elif not self._sparse_mass_matrix_active:
             for size in self._for_sizes():
                 if size == self._sparse_diagonal_response_size or size in self._dead_dense_sizes:
                     continue
@@ -9825,7 +9980,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     device=model.device,
                 )
         if (
-            self._sparse_mass_matrix_size is None
+            not self._sparse_mass_matrix_active
             and not self._sparse_diagonal_contact_solve
             and not self._jy_world_aliased
             and not self._hinv_jt_writes_world
@@ -10668,7 +10823,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._articulated_body_sizes = frozenset(
             size
             for size in self._size_groups
-            if size not in (self._sparse_mass_matrix_size, self._sparse_diagonal_response_size)
+            if size not in self._sparse_mass_matrix_sizes
+            and size != self._sparse_diagonal_response_size
             and not self._execution_plan.use_diagonal_mass(size)
             and not np.any(is_free_rigid[self._group_to_art[size].numpy()] != 0)
         )
@@ -10703,7 +10859,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         available = int(getattr(model.device, "max_shared_memory_per_block", 0))
         for size in self._size_groups:
             if (
-                size in (self._sparse_mass_matrix_size, self._sparse_diagonal_response_size)
+                size in self._sparse_mass_matrix_sizes
+                or size == self._sparse_diagonal_response_size
                 or self._execution_plan.use_diagonal_mass(size)
                 or size in self._articulated_body_sizes
             ):
@@ -11118,7 +11275,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         for size in self._size_groups:
             n_arts = self._n_arts_by_size[size]
-            if size == self._sparse_mass_matrix_size:
+            if size in self._sparse_mass_matrix_sizes:
                 self._stage1_sparse_factor(state_aug, size)
                 continue
             if size == self._sparse_diagonal_response_size:
@@ -11371,25 +11528,26 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._sparse_drive_dof_K],
                 device=model.device,
             )
-        wp.launch(
-            self._crba_sparse_factor_kernel,
-            dim=n_arts * 32,
-            inputs=[
-                self._group_to_art[size],
-                self._mass_update_mask,
-                model.articulation_start,
-                self._articulation_dof_start,
-                model.joint_child,
-                state_aug._joint_S_s,
-                self._body_I_c,
-                self._R_by_size[size],
-                self._sparse_drive_dof_K,
-                self._sparse_mass_matrix_indices,
-            ],
-            outputs=[self._sparse_Linv, self._sparse_mass_matrix_status],
-            block_dim=32 * self._sparse_factor_warps_per_block,
-            device=model.device,
-        )
+        for topo in self._sparse_topos_by_size[size]:
+            wp.launch(
+                topo["factor_kernel"],
+                dim=topo["art_count"] * 32,
+                inputs=[
+                    topo["group_to_art"],
+                    self._mass_update_mask,
+                    model.articulation_start,
+                    self._articulation_dof_start,
+                    model.joint_child,
+                    state_aug._joint_S_s,
+                    self._body_I_c,
+                    topo["R"],
+                    self._sparse_drive_dof_K,
+                    topo["indices"],
+                ],
+                outputs=[topo["Linv"], topo["status"]],
+                block_dim=32 * topo["factor_warps_per_block"],
+                device=model.device,
+            )
 
     def _stage2_invert_lower_factor(self, size: int) -> None:
         """Form L^-1 of the group's refreshed factors, one warp lane per column where the paired response reads it."""
@@ -11722,22 +11880,23 @@ class SolverSteel(SolverBase, CouplingInterface):
         model = self.model
         state_aug._joint_qdd.zero_()
         for size in self._for_sizes():
-            if size == self._sparse_mass_matrix_size:
-                wp.launch(
-                    solve_sparse_mass_matrix,
-                    dim=self._n_arts_by_size[size] * 32,
-                    inputs=[
-                        self._group_to_art[size],
-                        self._articulation_dof_start,
-                        self._sparse_mass_matrix_indices,
-                        self._sparse_Linv,
-                        state_aug._joint_tau,
-                        self._dynamics_art_active,
-                    ],
-                    outputs=[self._sparse_mass_matrix_scratch, state_aug._joint_qdd],
-                    block_dim=128,
-                    device=model.device,
-                )
+            if size in self._sparse_mass_matrix_sizes:
+                for topo in self._sparse_topos_by_size[size]:
+                    wp.launch(
+                        solve_sparse_mass_matrix,
+                        dim=topo["art_count"] * 32,
+                        inputs=[
+                            topo["group_to_art"],
+                            self._articulation_dof_start,
+                            topo["indices"],
+                            topo["Linv"],
+                            state_aug._joint_tau,
+                            self._dynamics_art_active,
+                        ],
+                        outputs=[topo["scratch"], state_aug._joint_qdd],
+                        block_dim=128,
+                        device=model.device,
+                    )
                 continue
             if size == self._sparse_diagonal_response_size:
                 wp.launch(
@@ -12175,7 +12334,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         mf_slot_counter = self._mf_slot_counter if mf_active else self._dummy_mf_slot_counter
         mf_first_rejected_slot = self._mf_first_rejected_slot if mf_active else self._dummy_mf_slot_counter
 
-        sparse_size = self._sparse_mass_matrix_size
+        sparse_active = self._sparse_mass_matrix_active
         sleeping = self._sleeping
         # Sleeping islands get no joint-limit or contact rows (their limit coordinates and
         # contact response are masked) when they skip constraints.
@@ -12189,7 +12348,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             frozen_bodies = sleeping.patch_frozen_bodies
         # Rows are rebuilt every step; clear the grouped Jacobians once before any family writes.
         # Double-buffered Jacobians were cleared on the memset stream after their last use.
-        if sparse_size is None and not self._double_buffered and not self._closure_ds_active:
+        if not sparse_active and not self._double_buffered and not self._closure_ds_active:
             for size in self._size_groups:
                 if size not in self._dead_dense_sizes:
                     self._J_by_size[size].zero_()
@@ -12283,46 +12442,48 @@ class SolverSteel(SolverBase, CouplingInterface):
         def launch_limits(mode):
             for size in limit_sizes:
                 n_arts = self._n_arts_by_size[size]
-                if size == sparse_size:
-                    indices = self._sparse_mass_matrix_indices
-                    wp.launch(
-                        build_sparse_joint_limit_rows,
-                        dim=n_arts * 32,
-                        inputs=[
-                            self._group_to_art[size],
-                            self._art_to_world,
-                            self._articulation_world_dof_offset,
-                            self._articulation_dof_start,
-                            limit_q_index,
-                            model.joint_limit_lower,
-                            model.joint_limit_upper,
-                            state_in.joint_q,
-                            self._joint_limit_gap,
-                            self._joint_limit_activation_speed_scale,
-                            dt,
-                            indices.ancestor_mask,
-                            indices.inverse_permutation,
-                            indices.lookup,
-                            self._sparse_Linv,
-                            self._v_hat,
-                        ],
-                        outputs=[
-                            self._slot_counter,
-                            self._row_type,
-                            self._row_parent,
-                            self._row_mu,
-                            self._phi,
-                            self._target_velocity,
-                            self._sparse_row_dof,
-                            self._sparse_row_factor,
-                            self._sparse_row_incident,
-                            self._diag,
-                            mode,
-                            self._row_cursor,
-                        ],
-                        block_dim=128,
-                        device=model.device,
-                    )
+                if size in self._sparse_mass_matrix_sizes:
+                    for topo in self._sparse_topos_by_size[size]:
+                        indices = topo["indices"]
+                        wp.launch(
+                            self._sparse_joint_limit_kernel,
+                            dim=topo["art_count"] * 32,
+                            inputs=[
+                                topo["group_to_art"],
+                                self._art_to_world,
+                                self._articulation_world_dof_offset,
+                                self._articulation_dof_start,
+                                limit_q_index,
+                                model.joint_limit_lower,
+                                model.joint_limit_upper,
+                                state_in.joint_q,
+                                self._joint_limit_gap,
+                                self._joint_limit_activation_speed_scale,
+                                dt,
+                                indices.ancestor_mask_words,
+                                indices.inverse_permutation,
+                                indices.lookup,
+                                topo["Linv"],
+                                self._v_hat,
+                            ],
+                            outputs=[
+                                self._slot_counter,
+                                self._row_type,
+                                self._row_parent,
+                                self._row_mu,
+                                self._phi,
+                                self._target_velocity,
+                                self._sparse_row_dof,
+                                self._sparse_row_factor,
+                                self._sparse_row_free_count,
+                                self._sparse_row_incident,
+                                self._diag,
+                                mode,
+                                self._row_cursor,
+                            ],
+                            block_dim=128,
+                            device=model.device,
+                        )
                     continue
                 if size not in self._joint_limit_warp_kernels:
                     wp.launch(
@@ -12715,8 +12876,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ],
                 device=model.device,
             )
-            if sparse_size is not None:
-                # Factor-coordinate responses of the branched group and physical responses of
+            if sparse_active:
+                # Factor-coordinate responses of the branched groups and physical responses of
                 # free-body endpoints, one lane group per contact; no Jacobian is stored.
                 lanes = self._sparse_contact_lanes
                 workers = min(contact_build_threads, _CONTACT_JACOBIAN_WORKER_CAP * 32 // lanes)
@@ -12739,15 +12900,20 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._articulation_world_dof_offset,
                         self._articulation_dof_start,
                         self._articulation_origin,
-                        self._sparse_body_dof_mask,
+                        self._sparse_body_dof_mask_words,
                         state_aug._joint_S_s,
                         model.shape_body,
                         state_in.body_q,
                         *self._contact_anchor_args,
                         self._friction_patches.view,
-                        self._sparse_mass_matrix_indices.permutation,
-                        self._sparse_mass_matrix_indices.row_offsets,
-                        self._sparse_Linv,
+                        self._sparse_art_topo_id,
+                        self._sparse_topo_dof_count,
+                        self._sparse_topo_perm_offset,
+                        self._sparse_topo_roff_offset,
+                        self._sparse_art_linv_offset,
+                        self._sparse_perm_flat,
+                        self._sparse_roff_flat,
+                        self._sparse_Linv_flat,
                         self._Linv_by_size[6] if self._has_free_rigid_bodies else self._sparse_free_factor_dummy,
                         self._v_hat,
                     ],
@@ -12755,10 +12921,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._sparse_row_dof,
                         self._sparse_row_factor,
                         self._sparse_row_free_response,
+                        self._sparse_row_free_count,
                         self._sparse_row_incident,
                         self._diag,
                     ],
-                    block_dim=128,
+                    block_dim=32 * _SPARSE_CONTACT_WARPS_PER_BLOCK,
                     device=model.device,
                 )
             elif self._closure_ds_compact:
@@ -15158,7 +15325,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and 0 not in self._pgs_solve_mf_gs_kernels
             and not self._local_internal_fast_path
             and not self._paired_factor_coordinates
-            and self._sparse_mass_matrix_size is None
+            and not self._sparse_mass_matrix_active
             and not self._sparse_diagonal_contact_solve
             and bool(self._kernel_overrides.get("propagation_latency_fused", True))
             and 0 < self._world_count <= model.device.sm_count

@@ -1013,11 +1013,11 @@ def test_sparse_factors_require_the_current_mode(test, device):
         )
     builder.add_articulation(joints)
     model = builder.finalize(device=device)
-    test.assertIsNotNone(SolverSteel(model, friction_anchor_beta=0.0)._sparse_mass_matrix_size)
+    test.assertTrue(SolverSteel(model, friction_anchor_beta=0.0)._sparse_mass_matrix_active)
     for mode in MODES[1:]:
         with test.subTest(mode=mode):
             solver = SolverSteel(model, friction_mode=mode, friction_anchor_beta=0.0)
-            test.assertIsNone(solver._sparse_mass_matrix_size)
+            test.assertFalse(solver._sparse_mass_matrix_active)
 
 
 # Coulomb Newton blocks whose finite root search ends below zero load; each exact root is a small positive
