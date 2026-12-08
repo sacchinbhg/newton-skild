@@ -3571,6 +3571,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._closure_ds_contact_sweeps = int(self._kernel_overrides.get("closure_direct_contact_sweeps", 16))
         self._closure_ds_compact = self._closure_ds_contacts == "elim"
         self._ds_contacts_present = False
+        self._ds_joint_rows = False
         if not model.device.is_cuda:
             # The tiled and native kernels are CUDA-only; CPU runs the scalar Warp kernels.
             self._cholesky_kernel = "loop"
@@ -3809,6 +3810,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                     "immediate contact response, no contact warm start, no PGS drive rows and no distance limits"
                 )
             self._closure_direct_sparse = closure_direct_sparse.DirectSparseBuffers(self)
+            buf = self._closure_direct_sparse
+            self._ds_joint_rows = bool(
+                (self._enable_joint_limits and self._joint_limit_sizes) or (buf.n_mimic and not buf.mimic_factor)
+            )
         self._allocate_mf_buffers(model)
         self._allocate_sparse_diagonal_buffers(model)
         if self._ivt_buffers is not None:
@@ -5829,8 +5834,84 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._preelim_active = True
         self._preelim_warning_emitted = wp.zeros(1, dtype=wp.int32, device=device)
 
+    def _stage4_build_bilateral_rows_direct(self, state_in: State, state_aug: State) -> None:
+        """Bilateral rows of the sparse direct solve: factored rows first, then the compact range.
+
+        Factored rows (loop closures, and mimic rows with ``closure_direct_mimic="factor"``) come first; ``cbase``
+        is taken right after them, so swept mimic rows, joint-limit rows and contact rows all fall in the compact range.
+        """
+        model = self.model
+        max_constraints = self._articulation_constraint_max
+        buf = self._closure_direct_sparse
+
+        def reserve_mimic():
+            def launch_mimic(mode):
+                wp.launch(
+                    allocate_mimic_slots,
+                    dim=self._mimic_count,
+                    inputs=[self._mimic_equality, self._equality_enabled, self._mimic_world, max_constraints],
+                    outputs=[
+                        self._mimic_slot,
+                        self._slot_counter,
+                        self._dense_first_rejected_slot,
+                        self._row_dropped_dense,
+                        mode,
+                        self._row_cursor,
+                    ],
+                    device=model.device,
+                )
+
+            self._reserve_rows(self._mimic_world_index, self._slot_counter, launch_mimic, ordered=True)
+
+        if self._mimic_count and buf.mimic_factor:
+            reserve_mimic()
+        if self._connect_count:
+
+            def launch_connect(mode):
+                wp.launch(
+                    allocate_connect_slots,
+                    dim=self._connect_count,
+                    inputs=[
+                        self._connect_joint,
+                        self._connect_rows,
+                        model.joint_enabled,
+                        self._connect_world,
+                        max_constraints,
+                    ],
+                    outputs=[
+                        self._connect_slot,
+                        self._slot_counter,
+                        self._dense_first_rejected_slot,
+                        self._row_dropped_dense,
+                        mode,
+                        self._row_cursor,
+                    ],
+                    device=model.device,
+                )
+
+            self._reserve_rows(self._connect_world_index, self._slot_counter, launch_connect, ordered=True)
+            self._launch_body_relative_poses(state_in)
+            closure_direct_sparse.launch_connect_rows(self, state_in, state_aug)
+        if self._mimic_count and buf.mimic_factor:
+            closure_direct_sparse.launch_factor_mimic_rows(self, state_in)
+        if self._closure_ds_compact:
+            # Compact rows are indexed from the first slot past the world's factored rows.
+            wp.launch(
+                snapshot_dense_contact_row_start,
+                dim=self._world_count,
+                inputs=[self._slot_counter, max_constraints],
+                outputs=[buf.cbase],
+                device=model.device,
+            )
+        if self._mimic_count and not buf.mimic_factor:
+            reserve_mimic()
+            closure_direct_compact.launch_mimic_rows(self, state_in)
+
     def _stage4_build_bilateral_rows(self, state_in: State, state_aug: State) -> None:
         """Allocate and fill the mimic and connect rows; they precede the joint-limit rows."""
+        if self._closure_ds_active:
+            self._stage4_build_bilateral_rows_direct(state_in, state_aug)
+            return
         model = self.model
         max_constraints = self._articulation_constraint_max
         if self._mimic_count:
@@ -11916,7 +11997,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 raise NotImplementedError(
                     "closure_direct_factor='sparse' builds contact rows only with closure_direct_contacts='elim'"
                 )
-            self._ds_contacts_present = has_contact_rows
+            # Swept joint rows (limits, mimic rows in sweep mode) need the compact sweep even without contacts.
+            self._ds_contacts_present = has_contact_rows or self._ds_joint_rows
 
         if self._has_drive_rows:
             for size in self._size_groups:
@@ -11967,8 +12049,10 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         # Disabled joint limits create no rows (and use no capacity), as in the reference solver.
         limit_sizes = self._joint_limit_sizes if self._enable_joint_limits else frozenset()
-        if self._closure_ds_active and limit_sizes:
-            raise NotImplementedError("closure_direct_factor='sparse' does not build joint-limit rows")
+        if self._closure_ds_active and limit_sizes and not self._closure_ds_compact:
+            raise NotImplementedError(
+                "closure_direct_factor='sparse' builds joint-limit rows only with closure_direct_contacts='elim'"
+            )
         if self._sparse_diagonal_contact_solve:
             # The diagonal articulation's limits are projected per DOF inside the sparse-diagonal solve.
             limit_sizes = limit_sizes - self._fused_diagonal_joint_limit_sizes
@@ -12000,6 +12084,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         def launch_limits(mode):
             for size in limit_sizes:
                 n_arts = self._n_arts_by_size[size]
+                if self._closure_ds_active:
+                    # Compact rows swept with the contacts, responses through the closure factor.
+                    closure_direct_compact.launch_joint_limit_rows(self, state_in, limit_q_index, dt, mode)
+                    continue
                 if size == sparse_size:
                     indices = self._sparse_mass_matrix_indices
                     wp.launch(
@@ -12268,15 +12356,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
             self._sparse_diagonal_row_dof.fill_(-1)
-        if self._closure_ds_compact:
-            # Compact contact rows are indexed from the first slot past the world's closure rows.
-            wp.launch(
-                snapshot_dense_contact_row_start,
-                dim=self._world_count,
-                inputs=[self._slot_counter, max_constraints],
-                outputs=[self._closure_direct_sparse.cbase],
-                device=model.device,
-            )
 
         if contacts is not None and contacts.rigid_contact_max > 0:
             recovery = contacts._mesh_recovery_contacts
