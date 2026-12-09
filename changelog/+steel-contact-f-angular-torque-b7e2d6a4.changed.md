@@ -1,1 +1,1 @@
-Report the rolling and spin friction torque of free-body contacts in the torque part of `SolverSteel`'s `CONTACT_F` observable, which was always zero
+Report the rolling and spin friction torque of free-body contacts in the torque part of `SolverSteel`'s `CONTACT_F` observable, which was always zero. Code that relied on a zero torque part must read the linear part of the wrench only.

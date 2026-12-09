@@ -1185,6 +1185,7 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                 needed = int(solver._contact_slots_needed.numpy()[0])
                 seen["angular"] = solver._mf_impulses.numpy()[0, slot + 3 : slot + needed] / _DT
                 seen["reported"] = observables.contact_f.numpy()[0, 3:].copy()
+                seen["sphere_first"] = solver.model.shape_body.numpy()[contacts.rigid_contact_shape0.numpy()[0]] != 0
 
             with self.subTest(rows=rows):
                 _simulate("sphere", 0.0, steps=3, contact_f=True, observe=observe, **motion, **rows)
@@ -1195,6 +1196,9 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                     np.testing.assert_allclose(seen["reported"][:2], 0.0, atol=1.0e-6)
                 else:  # the rolling pair acts about the tangents only
                     self.assertAlmostEqual(float(seen["reported"][2]), 0.0, delta=1.0e-6)
+                # The rows resist the motion: the torque on the sphere opposes its spin (z) or its rolling (y).
+                on_sphere = seen["reported"] if seen["sphere_first"] else -seen["reported"]
+                self.assertLess(float(on_sphere[2 if zero_axis == 2 else 1]), 0.0)
 
         seen = {}
 
