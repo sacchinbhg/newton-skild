@@ -118,6 +118,15 @@ def test_ramp_holds_between_the_two_angles(test, device):
     test.assertLess(np.linalg.norm(rollout.state.body_q.numpy()[0, :3] - start), 1.0e-4)
 
 
+def test_ramp_holds_at_six_iterations(test, device):
+    """The slow creep of an unconverged solve is not a slip, so the box still holds at 6 iterations."""
+    model, downhill = _ramp_model(device)
+    rollout = _Rollout(model, SolverSteel(model, stick_slip_friction=True, iterations=6), downhill)
+    start = rollout.state.body_q.numpy()[0, :3].copy()
+    rollout.run(480)
+    test.assertLess(np.linalg.norm(rollout.state.body_q.numpy()[0, :3] - start), 1.0e-2)
+
+
 def test_ramp_slides_at_the_kinetic_acceleration_once_pushed(test, device):
     """A push breaks the box away; it then accelerates at g (sin(theta) - mu_k cos(theta))."""
     model, downhill = _ramp_model(device)
@@ -395,6 +404,7 @@ class TestSteelStickSlipFriction(unittest.TestCase):
 
 for _fn in (
     test_ramp_holds_between_the_two_angles,
+    test_ramp_holds_at_six_iterations,
     test_ramp_slides_at_the_kinetic_acceleration_once_pushed,
     test_ramp_with_equal_coefficients_slides_from_rest,
     test_pull_breaks_away_at_static_slides_at_kinetic_and_sticks_again,

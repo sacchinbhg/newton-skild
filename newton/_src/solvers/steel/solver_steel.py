@@ -3102,9 +3102,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 that replace it on that body pair slide until one ends a step inside its
                 bound; every other new anchor sticks, so a body set down at rest holds up to
                 the static bound. A release slower than the speed the pair's kinetic
-                friction removes from the two bodies' masses in one step (``mu g dt`` for a
-                body resting under gravity) counts as sticking, so friction stays at the
-                static bound for the first steps of a break-away. The option needs a
+                friction removes from the two bodies' masses in one step counts as sticking.
+                For a body resting under gravity that speed is about ``mu g dt``, so it
+                scales with the step size: about 11 mm/s for ``mu`` 0.3 on a 25 degree ramp
+                at 240 Hz. Any slip slower than it keeps the static bound, not only the
+                first steps of a break-away: a box pushed down that ramp at 10 mm/s stops,
+                and a pull lowered between the two bounds just after a break-away lets the
+                box stick again instead of accelerating it at ``(F - mu N) / m``. The rule is
+                there because an unconverged solve releases resting anchors at such speeds;
+                without it, the ramp is lost at 4 and 6 iterations. The option needs a
                 converged solve, because slow creep of an unconverged solve becomes a slip
                 and the bound then falls to the kinetic one: use ``iterations`` of 6 or more.
                 In a two-pad pinch at 75% of the static bound, 12 and 6 iterations hold the
