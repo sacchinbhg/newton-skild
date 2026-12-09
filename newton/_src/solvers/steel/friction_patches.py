@@ -67,6 +67,8 @@ class _PatchFrame:
     normal: wp.array[wp.vec3]
     displacement: wp.array[wp.vec3]
     mu: wp.array[wp.vec2]
+    # The two shapes' static coefficients with stick-slip friction; zero without it.
+    mu_static: wp.array[wp.vec2]
     # Gated free-rigid (torsional, rolling) pair coefficients [m]; zero unless angular rows are enabled.
     angular: wp.array[wp.vec2]
     radius: wp.array[float]
@@ -156,6 +158,7 @@ def _prepare(
     margin1: wp.array[float],
     shape_body: wp.array[int],
     shape_mu: wp.array[float],
+    shape_mu_static: wp.array[float],
     shape_material_friction_mode: wp.array[wp.int32],
     shape_gap: wp.array[float],
     body_radius: wp.array[float],
@@ -255,6 +258,18 @@ def _prepare(
         mu_a = 0.0
         mu_b = 0.0
     frame.mu[c] = wp.vec2(mu_a, mu_b)
+    if shape_mu_static:
+        # A patch has one static bound, so its contacts must share the static coefficients too.
+        static_a = float(0.0)
+        static_b = float(0.0)
+        if sa >= 0:
+            static_a = shape_mu_static[sa]
+        if sb >= 0:
+            static_b = shape_mu_static[sb]
+        if contact_friction_mode(shape_material_friction_mode, sa, sb) == int(ShapeFrictionMode.NONE):
+            static_a = 0.0
+            static_b = 0.0
+        frame.mu_static[c] = wp.vec2(static_a, static_b)
     # One patch carries one set of angular rows, so its free-rigid contacts must share the angular coefficients.
     # Contacts that cannot take the free-rigid route keep a zero key and group as without angular rows.
     angular = wp.vec2(0.0)
@@ -290,6 +305,8 @@ def _compatible(frame: _PatchFrame, seed: int, c: int):
         wp.dot(frame.normal[seed], frame.normal[c]) >= 0.995
         and frame.mu[seed][0] == frame.mu[c][0]
         and frame.mu[seed][1] == frame.mu[c][1]
+        and frame.mu_static[seed][0] == frame.mu_static[c][0]
+        and frame.mu_static[seed][1] == frame.mu_static[c][1]
         and frame.angular[seed][0] == frame.angular[c][0]
         and frame.angular[seed][1] == frame.angular[c][1]
         and wp.abs(wp.dot(d, frame.normal[seed])) <= 0.02 * r
@@ -427,6 +444,7 @@ _FLOOD_CUDA = """
         wp::vec3 first_center = seed_center;
         const wp::vec3 seed_normal = normal.data[seed];
         const wp::vec2 seed_mu = mu.data[seed];
+        const wp::vec2 seed_mu_static = mu_static.data[seed];
         const wp::vec2 seed_angular = angular.data[seed];
         const float r = radius.data[seed];
         int cursor = seed;
@@ -451,9 +469,11 @@ _FLOOD_CUDA = """
                             position = center.data[c];
                             const wp::vec3 d = wp::sub(position, seed_center);
                             const wp::vec2 cmu = mu.data[c];
+                            const wp::vec2 cmu_static = mu_static.data[c];
                             const wp::vec2 cangular = angular.data[c];
                             const bool compatible = wp::dot(seed_normal, normal.data[c]) >= 0.995f
                                 && seed_mu[0] == cmu[0] && seed_mu[1] == cmu[1]
+                                && seed_mu_static[0] == cmu_static[0] && seed_mu_static[1] == cmu_static[1]
                                 && seed_angular[0] == cangular[0] && seed_angular[1] == cangular[1]
                                 && wp::abs(wp::dot(d, seed_normal)) <= 0.02f * r
                                 && wp::length_sq(d) <= 4.0f * r * r;
@@ -606,6 +626,7 @@ def _flood_native(
     center: wp.array[wp.vec3],
     normal: wp.array[wp.vec3],
     mu: wp.array[wp.vec2],
+    mu_static: wp.array[wp.vec2],
     angular: wp.array[wp.vec2],
     radius: wp.array[float],
     shape_a: wp.array[int],
@@ -704,6 +725,7 @@ def _flood_regions(
         frame.center,
         frame.normal,
         frame.mu,
+        frame.mu_static,
         frame.angular,
         frame.radius,
         frame.shape_a,
@@ -1588,6 +1610,7 @@ class _FrictionPatchState:
         ):
             setattr(frame, field, wp.zeros(n, dtype=wp.vec3, device=device))
         frame.mu = wp.zeros(n, dtype=wp.vec2, device=device)
+        frame.mu_static = wp.zeros(n, dtype=wp.vec2, device=device)
         frame.angular = wp.zeros(n, dtype=wp.vec2, device=device)
         frame.radius = wp.zeros(n, dtype=float, device=device)
         frame.support_gap_limit = wp.zeros(n, dtype=float, device=device)
@@ -1620,6 +1643,7 @@ class _FrictionPatchState:
         contacts,
         *,
         shape_material_mu,
+        shape_material_mu_static=None,
         contact_gap_limit=float("inf"),
         friction_gap_limit=float("inf"),
         frozen_bodies=None,
@@ -1632,7 +1656,8 @@ class _FrictionPatchState:
         ``angular_mu`` is ``(torsional, rolling, route, modes)`` with free-rigid angular rows: the per-shape
         coefficients [m], a per-body flag of the bodies whose contacts take the free-rigid route and the
         per-shape friction modes that enable the rows. Such
-        contacts then share a patch only if their pair coefficients match.
+        contacts then share a patch only if their pair coefficients match. ``shape_material_mu_static`` is given
+        with stick-slip friction: contacts then share a patch only if their static coefficients match too.
         """
         wp.launch(
             _prepare,
@@ -1648,6 +1673,7 @@ class _FrictionPatchState:
                 contacts.rigid_contact_margin1,
                 model.shape_body,
                 shape_material_mu,
+                shape_material_mu_static,
                 model.shape_material_friction_mode,
                 model.shape_gap,
                 self.body_radius,
