@@ -1,0 +1,422 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Stick-slip friction of SolverSteel: the static coefficient while an anchor sticks, the kinetic one while sliding."""
+
+import math
+import unittest
+import warnings
+
+import numpy as np
+import warp as wp
+
+import newton
+from newton import NewtonWarning
+from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_FRICTION
+from newton.solvers import SolverSteel
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
+
+DT = 1.0 / 240.0
+GRAVITY = 9.81
+MU_KINETIC = 0.3
+MU_STATIC = 0.6
+HALF = 0.1
+# tan(25 deg) = 0.466 lies between the two coefficients.
+RAMP_ANGLE = math.radians(25.0)
+RAMP_ACCELERATION = GRAVITY * (math.sin(RAMP_ANGLE) - MU_KINETIC * math.cos(RAMP_ANGLE))
+
+
+def _config(mu, mu_static):
+    return newton.ModelBuilder.ShapeConfig(mu=mu, mu_static=mu_static)
+
+
+def _ramp_model(device, mu=MU_KINETIC, mu_static=MU_STATIC):
+    """A box at rest on a ramp tilted about +y; returns the model and the downhill direction."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    tilt = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), RAMP_ANGLE)
+    cfg = _config(mu, mu_static)
+    builder.add_shape_box(-1, xform=wp.transform(wp.vec3(0.0), tilt), hx=5.0, hy=1.0, hz=0.05, cfg=cfg)
+    normal = wp.quat_rotate(tilt, wp.vec3(0.0, 0.0, 1.0))
+    body = builder.add_body(xform=wp.transform(normal * (0.05 + HALF), tilt))
+    builder.add_shape_box(body, hx=HALF, hy=HALF, hz=HALF, cfg=cfg)
+    return builder.finalize(device=device), np.array(wp.quat_rotate(tilt, wp.vec3(1.0, 0.0, 0.0)))
+
+
+def _flat_model(device, ground=(MU_KINETIC, MU_STATIC), box=(MU_KINETIC, MU_STATIC)):
+    """A box resting on the ground plane; each of ``ground`` and ``box`` is ``(mu, mu_static)``."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.add_ground_plane(cfg=_config(*ground))
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, HALF), wp.quat_identity()))
+    builder.add_shape_box(body, hx=HALF, hy=HALF, hz=HALF, cfg=_config(*box))
+    return builder.finalize(device=device)
+
+
+class _Rollout:
+    """Step one free box, optionally pulled along +x, and record its velocity and the friction force on it."""
+
+    def __init__(self, model, solver, direction=(1.0, 0.0, 0.0), deterministic=None):
+        self.model = model
+        self.solver = solver
+        self.direction = np.asarray(direction, dtype=np.float32)
+        options = {} if deterministic is None else {"deterministic": deterministic}
+        self.pipeline = newton.CollisionPipeline(model, **options)
+        self.contacts = self.pipeline.contacts()
+        self.state, self.next_state = model.state(), model.state()
+        self.control = model.control()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, self.state)
+        self.mass = float(model.body_mass.numpy()[0])
+        self.speed = 0.0
+
+    def set_speed(self, speed):
+        """Give the box a velocity along the rollout direction."""
+        joint_qd = self.state.joint_qd.numpy()
+        joint_qd[:3] = speed * self.direction
+        self.state.joint_qd.assign(joint_qd)
+        newton.eval_fk(self.model, self.state.joint_q, self.state.joint_qd, self.state)
+        self.speed = speed
+
+    def step(self, pull=0.0):
+        """Advance one step under a pull [N] along the direction; return the speed and the friction force [N]."""
+        self.pipeline.collide(self.state, self.contacts)
+        self.state.clear_forces()
+        if pull != 0.0:
+            wrench = np.zeros((1, 6), dtype=np.float32)
+            wrench[0, :3] = pull * self.direction
+            self.state.body_f.assign(wrench)
+        self.solver.step(self.state, self.next_state, self.control, self.contacts, DT)
+        self.state, self.next_state = self.next_state, self.state
+        speed = float(np.dot(self.state.body_qd.numpy()[0, :3], self.direction))
+        friction = pull - self.mass * (speed - self.speed) / DT
+        self.speed = speed
+        return speed, friction
+
+    def run(self, steps, pull=0.0):
+        """Return the speeds and friction forces of ``steps`` steps under a constant pull."""
+        samples = np.array([self.step(pull) for _ in range(steps)])
+        return samples[:, 0], samples[:, 1]
+
+    def breakaway(self, limit, start=0.0):
+        """Raise the pull by 0.25% of ``limit`` per step from ``start``; return the pull that first moves the box."""
+        pull = start
+        while pull < 2.0 * limit:
+            pull += 0.0025 * limit
+            speed, _friction = self.step(pull)
+            if speed > 1.0e-3:
+                return pull
+        return math.inf
+
+
+def test_ramp_holds_between_the_two_angles(test, device):
+    """A box at rest stays at rest on a slope steeper than the kinetic angle and below the static one."""
+    model, downhill = _ramp_model(device)
+    solver = SolverSteel(model, stick_slip_friction=True)
+    test.assertTrue(solver.stick_slip_friction)
+    rollout = _Rollout(model, solver, downhill)
+    start = rollout.state.body_q.numpy()[0, :3].copy()
+    speeds, _friction = rollout.run(480)
+    test.assertLess(np.abs(speeds).max(), 1.0e-3)
+    test.assertLess(np.linalg.norm(rollout.state.body_q.numpy()[0, :3] - start), 1.0e-4)
+
+
+def test_ramp_slides_at_the_kinetic_acceleration_once_pushed(test, device):
+    """A push breaks the box away; it then accelerates at g (sin(theta) - mu_k cos(theta))."""
+    model, downhill = _ramp_model(device)
+    rollout = _Rollout(model, SolverSteel(model, stick_slip_friction=True), downhill)
+    rollout.run(60)
+    rollout.set_speed(0.5)
+    speeds, _friction = rollout.run(240)
+    acceleration = np.diff(speeds[20:]) / DT
+    np.testing.assert_allclose(acceleration.mean(), RAMP_ACCELERATION, rtol=0.03)
+    # Every step slides on the kinetic bound: no step falls back to the static one.
+    np.testing.assert_allclose(acceleration, RAMP_ACCELERATION, rtol=0.05)
+
+
+def test_ramp_with_equal_coefficients_slides_from_rest(test, device):
+    """With ``mu_static == mu`` the box slides from rest."""
+    model, downhill = _ramp_model(device, mu_static=None)
+    speeds, _friction = _Rollout(model, SolverSteel(model, stick_slip_friction=True), downhill).run(240)
+    np.testing.assert_allclose((speeds[-1] - speeds[19]) / (220 * DT), RAMP_ACCELERATION, rtol=0.03)
+
+
+def test_pull_breaks_away_at_static_slides_at_kinetic_and_sticks_again(test, device):
+    """A rising pull breaks away at mu_s N, friction drops to mu_k N, and the stopped box holds mu_s N again."""
+    model = _flat_model(device)
+    rollout = _Rollout(model, SolverSteel(model, stick_slip_friction=True))
+    normal = rollout.mass * GRAVITY
+    np.testing.assert_allclose(rollout.breakaway(MU_STATIC * normal), MU_STATIC * normal, rtol=0.03)
+    _speeds, friction = rollout.run(60, pull=1.1 * MU_STATIC * normal)
+    np.testing.assert_allclose(friction[10:], MU_KINETIC * normal, rtol=0.03)
+    # Below mu_k N the box decelerates on the kinetic bound and stops.
+    speeds, friction = rollout.run(480, pull=0.5 * MU_KINETIC * normal)
+    np.testing.assert_allclose(friction[:20], MU_KINETIC * normal, rtol=0.03)
+    test.assertLess(np.abs(speeds[-120:]).max(), 1.0e-3)
+    # A pull between the two bounds does not move the box once it sticks again.
+    speeds, friction = rollout.run(120, pull=0.5 * (MU_KINETIC + MU_STATIC) * normal)
+    test.assertLess(np.abs(speeds).max(), 1.0e-3)
+    np.testing.assert_allclose(friction[-1], 0.5 * (MU_KINETIC + MU_STATIC) * normal, rtol=0.01)
+    np.testing.assert_allclose(rollout.breakaway(MU_STATIC * normal), MU_STATIC * normal, rtol=0.03)
+
+
+def test_static_coefficients_combine_like_mu(test, device):
+    """``friction_combine`` combines the pair's static coefficients as it combines the kinetic ones."""
+    for combine, expected in (("average", 0.6), ("min", 0.4), ("max", 0.8), ("multiply", 0.32)):
+        with test.subTest(friction_combine=combine):
+            model = _flat_model(device, ground=(0.3, 0.8), box=(0.3, 0.4))
+            rollout = _Rollout(model, SolverSteel(model, friction_combine=combine, stick_slip_friction=True))
+            normal = rollout.mass * GRAVITY
+            kinetic = 0.09 if combine == "multiply" else 0.3
+            np.testing.assert_allclose(rollout.breakaway(expected * normal), expected * normal, rtol=0.03)
+            _speeds, friction = rollout.run(40, pull=1.1 * expected * normal)
+            np.testing.assert_allclose(friction[10:], kinetic * normal, rtol=0.03)
+
+
+def test_contact_friction_scale_scales_both_coefficients(test, device):
+    model = _flat_model(device)
+    rollout = _Rollout(model, SolverSteel(model, contact_friction_scale=0.5, stick_slip_friction=True))
+    normal = rollout.mass * GRAVITY
+    np.testing.assert_allclose(rollout.breakaway(0.5 * MU_STATIC * normal), 0.5 * MU_STATIC * normal, rtol=0.03)
+    _speeds, friction = rollout.run(40, pull=0.6 * MU_STATIC * normal)
+    np.testing.assert_allclose(friction[10:], 0.5 * MU_KINETIC * normal, rtol=0.03)
+
+
+def _states(device, mu_static, stick_slip, deterministic=None):
+    """Body states of a box pushed down the ramp, held and released again, after every step."""
+    model, downhill = _ramp_model(device, mu_static=mu_static)
+    options = {} if deterministic is None else {"deterministic": deterministic}
+    solver = SolverSteel(model, stick_slip_friction=stick_slip, **options)
+    rollout = _Rollout(model, solver, downhill, deterministic=deterministic)
+    states = []
+    for step in range(180):
+        if step == 30:
+            rollout.set_speed(0.5)
+        rollout.step(pull=-40.0 if 90 <= step < 120 else 0.0)
+        states.append(np.concatenate([rollout.state.body_q.numpy().ravel(), rollout.state.body_qd.numpy().ravel()]))
+    return np.array(states)
+
+
+def test_option_off_ignores_the_static_coefficient(test, device):
+    """Without the option a model with ``mu_static > mu`` steps bitwise as one with a single coefficient."""
+    model, _downhill = _ramp_model(device)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", NewtonWarning)
+        solver = SolverSteel(model)
+        point = SolverSteel(model, friction_anchor_beta=0.0)
+    test.assertFalse(solver.stick_slip_friction)
+    test.assertFalse(point.stick_slip_friction)
+    single = _states(device, None, stick_slip=False)
+    np.testing.assert_array_equal(single, _states(device, MU_STATIC, stick_slip=False))
+    # The scene does exercise the feature: with the option the larger static coefficient changes the motion.
+    test.assertFalse(np.array_equal(single, _states(device, MU_STATIC, stick_slip=True)))
+
+
+def test_equal_coefficients_are_bitwise_equal_with_the_option_on(test, device):
+    """With ``mu_static == mu`` the stick-slip kernels change nothing: states equal the path without them."""
+    np.testing.assert_array_equal(_states(device, None, stick_slip=False), _states(device, None, stick_slip=True))
+
+
+def test_run_to_run_determinism(test, device):
+    mode = wp.DeterministicMode.RUN_TO_RUN
+    first = _states(device, MU_STATIC, stick_slip=True, deterministic=mode)
+    second = _states(device, MU_STATIC, stick_slip=True, deterministic=mode)
+    np.testing.assert_array_equal(first, second)
+    # The rollout sticks, slides and sticks again.
+    test.assertLess(np.abs(first[29, -6:]).max(), 1.0e-3)
+    test.assertGreater(np.abs(first[80, -6:]).max(), 0.1)
+
+
+def test_notify_changes_the_breakaway_force(test, device):
+    """An edited ``shape_material_mu_static`` reaches the solver, also on a model built with a single coefficient."""
+    for built_static in (MU_STATIC, None):
+        with test.subTest(built_static=built_static):
+            model = _flat_model(device, ground=(MU_KINETIC, built_static), box=(MU_KINETIC, built_static))
+            solver = SolverSteel(model, stick_slip_friction=True)
+            rollout = _Rollout(model, solver)
+            normal = rollout.mass * GRAVITY
+            built = MU_KINETIC if built_static is None else built_static
+            np.testing.assert_allclose(rollout.breakaway(built * normal), built * normal, rtol=0.03)
+            # Stop the box, then raise the static coefficient.
+            rollout.run(240)
+            test.assertLess(abs(rollout.speed), 1.0e-3)
+            model.shape_material_mu_static.fill_(0.9)
+            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+            rollout.run(2)
+            np.testing.assert_allclose(rollout.breakaway(0.9 * normal, start=0.5 * normal), 0.9 * normal, rtol=0.03)
+
+
+def test_runtime_edit_of_mu_alone(test, device):
+    """Editing only ``shape_material_mu`` leaves a stale static coefficient in the model.
+
+    Without the option the new ``mu`` is the single coefficient. With it, the static bound is never below the
+    kinetic one: a ``mu`` raised above the stale ``mu_static`` gives plain Coulomb friction.
+    """
+    for stick_slip, mu, breakaway in ((False, 0.2, 0.2), (False, 0.8, 0.8), (True, 0.8, 0.8), (True, 0.2, MU_STATIC)):
+        with test.subTest(stick_slip=stick_slip, mu=mu):
+            model = _flat_model(device)
+            solver = SolverSteel(model, stick_slip_friction=stick_slip)
+            model.shape_material_mu.fill_(mu)
+            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+            np.testing.assert_allclose(solver._shape_mu.numpy()[: model.shape_count], mu, rtol=1.0e-6)
+            rollout = _Rollout(model, solver)
+            normal = rollout.mass * GRAVITY
+            rollout.run(10)
+            # The friction rows of the resting box hold the pair coefficient shared by its two anchors.
+            rows = solver._mf_row_mu.numpy()[0, : int(solver._mf_constraint_count.numpy()[0])]
+            friction_rows = solver._mf_row_type.numpy()[0, : rows.shape[0]] == PGS_CONSTRAINT_TYPE_FRICTION
+            test.assertEqual(int(friction_rows.sum()), 4)
+            np.testing.assert_allclose(rows[friction_rows], breakaway / 2.0, rtol=1.0e-6)
+            np.testing.assert_allclose(rollout.breakaway(breakaway * normal), breakaway * normal, rtol=0.03)
+            _speeds, friction = rollout.run(40, pull=1.1 * breakaway * normal)
+            np.testing.assert_allclose(friction[10:], mu * normal, rtol=0.03)
+
+
+def test_reset_starts_anchors_sticking(test, device):
+    """A reset forgets that the pair was sliding, so a box put back at rest holds."""
+    model, downhill = _ramp_model(device)
+    solver = SolverSteel(model, stick_slip_friction=True)
+    rollout = _Rollout(model, solver, downhill)
+    rollout.run(30)
+    rollout.set_speed(0.5)
+    speeds, _friction = rollout.run(30)
+    test.assertGreater(speeds[-1], 0.5)
+    rollout.state.joint_q.assign(model.joint_q)
+    rollout.state.joint_qd.zero_()
+    newton.eval_fk(model, rollout.state.joint_q, rollout.state.joint_qd, rollout.state)
+    solver.reset(rollout.state)
+    rollout.speed = 0.0
+    speeds, _friction = rollout.run(240)
+    test.assertLess(np.abs(speeds).max(), 1.0e-3)
+
+
+def test_non_finite_static_coefficient_is_rejected(test, device):
+    pattern = r"shape_material_mu_static \* contact_friction_scale is not finite for shape 0"
+    model = _flat_model(device)
+    model.shape_material_mu_static.fill_(3.0e38)
+    with test.assertRaisesRegex(ValueError, pattern):
+        SolverSteel(model, contact_friction_scale=2.0, stick_slip_friction=True)
+    solver = SolverSteel(model, stick_slip_friction=True)
+    model.shape_material_mu_static.fill_(math.inf)
+    with test.assertRaisesRegex(ValueError, pattern):
+        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    # Without the option the static coefficient is not read.
+    SolverSteel(model, contact_friction_scale=2.0).notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+
+
+def test_point_friction_warns_and_uses_mu(test, device):
+    """Without friction patches the option has no effect and construction warns."""
+    model, downhill = _ramp_model(device)
+    with test.assertWarnsRegex(NewtonWarning, "stick_slip_friction=True needs friction patches"):
+        solver = SolverSteel(model, friction_anchor_beta=0.0, stick_slip_friction=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", NewtonWarning)
+        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    speeds, _friction = _Rollout(model, solver, downhill).run(240)
+    np.testing.assert_allclose((speeds[-1] - speeds[19]) / (220 * DT), RAMP_ACCELERATION, rtol=0.03)
+
+
+def _pinch_drop(device, load, **options):
+    """Return how far [m] a box held by two pads on prismatic joints drops under a downward ``load`` [N] in 1.5 s.
+
+    The pads are articulated links squeezed at 10 N each, with ``mu`` 0.4 and ``mu_static`` 0.8, so the two pads
+    carry up to 8 N at the kinetic bound and 16 N at the static bound.
+    """
+    half, grip = 0.015, 10.0
+    builder = newton.ModelBuilder()
+    cfg = newton.ModelBuilder.ShapeConfig(density=1000.0, mu=0.4, mu_static=0.8)
+    part = builder.add_body(xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()))
+    builder.add_shape_box(part, hx=half, hy=0.015, hz=0.015, cfg=cfg)
+    palm_xform = wp.transform((0.0, 0.0, 0.14), wp.quat_identity())
+    palm = builder.add_link(xform=palm_xform, mass=0.1)
+    joints = [builder.add_joint_fixed(parent=-1, child=palm, parent_xform=palm_xform)]
+    pad_cfg = cfg.copy()
+    pad_cfg.density = 0.0
+    for sign in (-1.0, 1.0):
+        x = sign * (half + 0.005)
+        pad = builder.add_link(xform=wp.transform((x, 0.0, 0.1), wp.quat_identity()), mass=0.05)
+        joints.append(
+            builder.add_joint_prismatic(
+                parent=palm,
+                child=pad,
+                axis=(-sign, 0.0, 0.0),
+                parent_xform=wp.transform((x, 0.0, -0.04), wp.quat_identity()),
+                target_kd=20.0,
+                limit_lower=-0.01,
+                limit_upper=0.01,
+            )
+        )
+        builder.add_shape_box(pad, hx=0.005, hy=0.012, hz=0.012, cfg=pad_cfg)
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(model)
+    solver = SolverSteel(model, **options)
+    contacts = pipeline.contacts()
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    squeeze = np.zeros(model.joint_dof_count, dtype=np.float32)
+    squeeze[model.joint_qd_start.numpy()[joints[1:]]] = grip
+    control.joint_f.assign(squeeze)
+    push = np.zeros((model.body_count, 6), dtype=np.float32)
+    push[part, 2] = -(load - float(model.body_mass.numpy()[part]) * GRAVITY)
+    for step in range(480):
+        if step == 120:  # the pads have closed
+            state_0.body_f.assign(push)
+            start = float(state_0.body_q.numpy()[part, 2])
+        elif step > 120:
+            state_0.body_f.assign(push)
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, DT)
+        state_0, state_1 = state_1, state_0
+    return start - float(state_0.body_q.numpy()[part, 2])
+
+
+def test_pinch_between_articulated_pads_holds_up_to_the_static_bound(test, device):
+    """Hold a box between two articulated pads at a load between the kinetic and the static bound."""
+    load = 12.0  # the pads carry 8 N at the kinetic bound and 16 N at the static bound
+    test.assertLess(abs(_pinch_drop(device, load, stick_slip_friction=True)), 1.0e-4)
+    test.assertGreater(_pinch_drop(device, load), 1.0e-2)
+    test.assertGreater(_pinch_drop(device, 17.0, stick_slip_friction=True), 1.0e-2)
+
+
+def test_captured_notify_updates_the_static_coefficient(test, device):
+    """A captured shape notification replays an in-place edit of ``shape_material_mu_static``."""
+    model = _flat_model(device)
+    solver = SolverSteel(model, contact_friction_scale=2.0, stick_slip_friction=True)
+    with wp.ScopedCapture(device) as capture:
+        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    model.shape_material_mu_static.fill_(0.9)
+    wp.capture_launch(capture.graph)
+    np.testing.assert_allclose(solver._shape_mu_static.numpy()[: model.shape_count], 1.8, rtol=1.0e-6)
+    np.testing.assert_allclose(solver._shape_mu.numpy()[: model.shape_count], 2.0 * MU_KINETIC, rtol=1.0e-6)
+
+
+class TestSteelStickSlipFriction(unittest.TestCase):
+    pass
+
+
+for _fn in (
+    test_ramp_holds_between_the_two_angles,
+    test_ramp_slides_at_the_kinetic_acceleration_once_pushed,
+    test_ramp_with_equal_coefficients_slides_from_rest,
+    test_pull_breaks_away_at_static_slides_at_kinetic_and_sticks_again,
+    test_static_coefficients_combine_like_mu,
+    test_contact_friction_scale_scales_both_coefficients,
+    test_option_off_ignores_the_static_coefficient,
+    test_equal_coefficients_are_bitwise_equal_with_the_option_on,
+    test_run_to_run_determinism,
+    test_notify_changes_the_breakaway_force,
+    test_runtime_edit_of_mu_alone,
+    test_reset_starts_anchors_sticking,
+    test_non_finite_static_coefficient_is_rejected,
+    test_point_friction_warns_and_uses_mu,
+    test_pinch_between_articulated_pads_holds_up_to_the_static_bound,
+):
+    add_function_test(TestSteelStickSlipFriction, _fn.__name__, _fn, devices=get_test_devices())
+
+add_function_test(
+    TestSteelStickSlipFriction,
+    test_captured_notify_updates_the_static_coefficient.__name__,
+    test_captured_notify_updates_the_static_coefficient,
+    devices=get_cuda_test_devices(),
+)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
