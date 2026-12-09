@@ -325,13 +325,15 @@ def _pinch_drop(device, load, **options):
     part = builder.add_body(xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()))
     builder.add_shape_box(part, hx=half, hy=0.015, hz=0.015, cfg=cfg)
     palm_xform = wp.transform((0.0, 0.0, 0.14), wp.quat_identity())
-    palm = builder.add_link(xform=palm_xform, mass=0.1)
+    # Explicit inertia: the palm has no shape and the pads have massless shapes, so finalize would correct them.
+    inertia = wp.mat33(np.eye(3, dtype=np.float32) * 5.0e-6)
+    palm = builder.add_link(xform=palm_xform, mass=0.1, inertia=inertia)
     joints = [builder.add_joint_fixed(parent=-1, child=palm, parent_xform=palm_xform)]
     pad_cfg = cfg.copy()
     pad_cfg.density = 0.0
     for sign in (-1.0, 1.0):
         x = sign * (half + 0.005)
-        pad = builder.add_link(xform=wp.transform((x, 0.0, 0.1), wp.quat_identity()), mass=0.05)
+        pad = builder.add_link(xform=wp.transform((x, 0.0, 0.1), wp.quat_identity()), mass=0.05, inertia=inertia)
         joints.append(
             builder.add_joint_prismatic(
                 parent=palm,
