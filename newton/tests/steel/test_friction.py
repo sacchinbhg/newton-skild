@@ -761,6 +761,7 @@ def _solve_contact_block(device, tangent_mass, rhs, initial, capacity=32):
             wp.zeros((1, 1), dtype=float, device=device),
             None,  # No momentum scratch.
             None,  # No split-sweep velocity history.
+            None,  # No per-world symmetric momentum flags.
             1,
             1.0,
             0,
@@ -1165,6 +1166,7 @@ def _mf_block(device, block, friction_mode="coulomb_newton"):
             wp.zeros((1, 4), dtype=float, device=device),
             None,  # No momentum scratch.
             None,  # No split-sweep velocity history.
+            None,  # No per-world symmetric momentum flags.
             1,
             1.0,
             0,
