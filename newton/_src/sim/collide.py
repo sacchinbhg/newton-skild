@@ -33,7 +33,7 @@ from ..geometry.contact_reduction_body_pairs import (
     build_group_reduction_config,
     build_reduction_groups,
 )
-from ..geometry.contact_reduction_global import CONTACT_ID_BITS, MAX_GROUP_ID
+from ..geometry.contact_reduction_global import MAX_DETERMINISTIC_CONTACTS, MAX_GROUP_ID
 from ..geometry.contact_sort import ContactSorter
 from ..geometry.flags import MeshProperties, ShapeFlags
 from ..geometry.kernels import create_soft_contacts
@@ -1329,8 +1329,8 @@ def _resolve_auto_triangle_pairs(
 ) -> int:
     """Apply route limits to an automatic estimate and warn about clipping or large allocations."""
     capacity = estimate.capacity
-    # Deterministic reduction packs reducer buffer indices into CONTACT_ID_BITS.
-    packing_limit = (1 << int(CONTACT_ID_BITS)) - 1
+    # Deterministic reduction packs reducer buffer indices into at most MAX_CONTACT_ID_BITS.
+    packing_limit = MAX_DETERMINISTIC_CONTACTS
     if has_reducer and deterministic and capacity > packing_limit:
         warnings.warn(
             f"CollisionPipeline estimated max_triangle_pairs={capacity:,} but deterministic contact reduction "
