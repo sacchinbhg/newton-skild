@@ -1,0 +1,1 @@
+Add the experimental `HydroelasticSDF.Config.output_pressure_faces`, `HydroelasticSDF.get_pressure_faces()` and `HydroelasticSDF.PressureFaceData`, which keep the unreduced hydroelastic contact-surface faces, and the experimental `newton.sensors.SensorHydroelasticTactile`, which rasterizes them into per-pad pressure and shear images.
