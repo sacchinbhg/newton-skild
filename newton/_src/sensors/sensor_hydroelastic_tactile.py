@@ -297,7 +297,7 @@ def _pixels_kernel(
     inv_pixel_area: float,
     # outputs
     pressure: wp.array3d[wp.float32],
-    pressure_solver: wp.array3d[wp.float32],
+    solver_pressure: wp.array3d[wp.float32],
     shear: wp.array3d[wp.vec2],
 ):
     s, r, c = wp.tid()
@@ -314,7 +314,7 @@ def _pixels_kernel(
             ps += q[3] * fn
             t += fn * wp.vec2(q[0], q[1]) + (fn * q[2]) * wp.vec2(-d[1], d[0])
     pressure[s, r, c] = p * inv_pixel_area
-    pressure_solver[s, r, c] = ps * inv_pixel_area
+    solver_pressure[s, r, c] = ps * inv_pixel_area
     shear[s, r, c] = t * inv_pixel_area
 
 
@@ -339,9 +339,8 @@ class SensorHydroelasticTactile:
     - :attr:`pressure`: compressive normal traction of the hydroelastic pressure
       field. It does not depend on the solver. Its magnitude is physical only when
       the solver's contact force follows the pressure field (a compliant contact
-      law); under a rigid contact law the pads barely penetrate and the image is
-      nearly empty.
-    - :attr:`pressure_solver`: per counterpart, :attr:`pressure` scaled so it
+      law).
+    - :attr:`solver_pressure`: per counterpart, :attr:`pressure` scaled so it
       integrates to the solver's normal force from that counterpart. When only part
       of a counterpart's faces lie inside the image, its whole solver force is put
       on the inside part.
@@ -357,6 +356,21 @@ class SensorHydroelasticTactile:
       pixel (``J`` below ``0.01 * w * pixel_area``), its normal torque cannot be
       represented and is dropped from :attr:`shear`; it stays in
       :attr:`counterpart_normal_torque`.
+
+    The images show a contact only when the pressure field carries its load, which
+    needs a contact law that lets the pads penetrate: with
+    :class:`~newton.solvers.SolverSteel`, ``contact_compliance=True`` and a ``kh`` soft
+    enough for the load. Under a law that keeps the penetration near zero (SolverSteel's
+    default), :attr:`pressure` is empty or covers only a sliver of the true contact area,
+    with a magnitude far below the load; :attr:`solver_pressure` and :attr:`shear` then
+    put the solver's whole force on whatever faces exist, so they do not show the
+    contact area either. To check, compare :attr:`counterpart_normal_force` (the field)
+    with :attr:`counterpart_solver_force`: when the field carries only a small fraction
+    of the solver's normal force, the images do not represent the contact, and a pad
+    with solver force but no field force carries load the images cannot show.
+
+    Keep the pixels no smaller than the SDF voxels: each face is splatted at its
+    centroid, so finer pixels make the images spiky, although their totals stay right.
 
     Only solver contacts between the pad and a counterpart enter the solver
     outputs; contacts with other shapes, or with counterparts whose faces miss the
@@ -395,7 +409,7 @@ class SensorHydroelasticTactile:
     The face buffer has a fixed capacity; faces past it are dropped from the
     images. :attr:`face_count` above :attr:`face_capacity` marks an overflow (the
     pipeline also warns periodically); raise
-    ``HydroelasticSDF.Config.buffer_mult_contact`` to make room. The images are
+    ``HydroelasticSDF.Config.pressure_face_buffer_fraction`` to make room. The images are
     summed with float atomics, so on GPU they are not bit-reproducible from run to
     run, also with a deterministic collision pipeline.
 
@@ -424,7 +438,7 @@ class SensorHydroelasticTactile:
     """
 
     solver_observable_kinds = frozenset({SolverBase.ObservableKind.CONTACT_F})
-    """Solver observables :meth:`update` reads for :attr:`shear` and :attr:`pressure_solver`.
+    """Solver observables :meth:`update` reads for :attr:`shear` and :attr:`solver_pressure`.
 
     .. experimental::
 
@@ -537,7 +551,7 @@ class SensorHydroelasticTactile:
             """Counterpart shape of each slot, ``-1`` for an empty slot, shape ``(S, C)``, dtype ``int32``."""
             self.pressure = wp.zeros((S, rows, cols), dtype=wp.float32)
             """Hydroelastic contact pressure [Pa], shape ``(S, H, W)``, dtype ``float32``."""
-            self.pressure_solver = wp.zeros((S, rows, cols), dtype=wp.float32)
+            self.solver_pressure = wp.zeros((S, rows, cols), dtype=wp.float32)
             """Pressure scaled per counterpart to the solver's normal force [Pa], shape ``(S, H, W)``, dtype
             ``float32``."""
             self.shear = wp.zeros((S, rows, cols), dtype=wp.vec2)
@@ -587,7 +601,7 @@ class SensorHydroelasticTactile:
             contacts: The contacts of that pass, required with ``observables``.
             observables: Solver observables with
                 :attr:`~newton.solvers.SolverBase.Observables.contact_f` for ``contacts``.
-                Without them, :attr:`shear`, :attr:`pressure_solver` and the solver
+                Without them, :attr:`shear`, :attr:`solver_pressure` and the solver
                 outputs are zero.
 
         Raises:
@@ -720,6 +734,6 @@ class SensorHydroelasticTactile:
                 half,
                 1.0 / self.pixel_area,
             ],
-            outputs=[self.pressure, self.pressure_solver, self.shear],
+            outputs=[self.pressure, self.solver_pressure, self.shear],
             device=d,
         )

@@ -127,9 +127,13 @@ def test_faces_outside_the_image_and_overflow(test, device):
     test.assertGreater(outside, 0.1 * image)
     np.testing.assert_allclose(image + outside, _face_force_z(pipeline), rtol=1.0e-3)
 
-    # Shrink the face buffer below the generated face count.
-    pipeline.hydroelastic_sdf._pressure_face_capacity = 16
-    pipeline.collide(state, contacts)
+    # A face buffer below the generated face count (the 64-face minimum) reports the overflow.
+    small = _pipeline(model, output_pressure_faces=True, pressure_face_buffer_fraction=1.0e-9)
+    sensor = SensorHydroelasticTactile(
+        model, small, pads, image_xform=PAD_TOP, resolution=(8, 8), extent=(0.024, 0.024)
+    )
+    test.assertEqual(sensor.face_capacity, 64)
+    small.collide(state, small.contacts())
     sensor.update(state)
     test.assertGreater(int(sensor.face_count.numpy()[0]), sensor.face_capacity)
 
@@ -183,6 +187,8 @@ def test_images_carry_each_counterparts_solver_wrench(test, device):
     # and their drags on the pad point in opposite directions.
     test.assertTrue(np.all(force[slots, 2] < -1.0))
     test.assertLess(force[slots[0], 0] * force[slots[1], 0], 0.0)
+    # The first cube is pushed along +x, so its friction drags the pad along +x.
+    test.assertGreater(force[slots[0], 0], 0.0)
     # Left half of the image is the first cube's, right half the second's.
     shear = sensor.shear.numpy()[0]
     half = shear.shape[1] // 2
@@ -203,7 +209,7 @@ def test_images_carry_each_counterparts_solver_wrench(test, device):
     # The scaled pressure carries each cube's solver normal force. How close the field itself comes depends on the
     # contact law and its speculative stiffness, so only its presence is checked here.
     pressure = sensor.pressure.numpy()[0]
-    scaled = sensor.pressure_solver.numpy()[0]
+    scaled = sensor.solver_pressure.numpy()[0]
     normal = -force[slots, 2]
     np.testing.assert_allclose([scaled[:, :half].sum() * area, scaled[:, half:].sum() * area], normal, rtol=1.0e-3)
     test.assertTrue(np.all([pressure[:, :half].sum() > 0.0, pressure[:, half:].sum() > 0.0]))
@@ -359,6 +365,72 @@ def test_contact_torque_convention_of_a_second_solver(test, device):
     np.testing.assert_allclose(sensor.counterpart_normal_torque.numpy()[0, slot], twist, rtol=0.1)
 
 
+def test_images_are_empty_without_penetrating_faces(test, device):
+    """Under SolverSteel's default contact law a resting cube barely penetrates: solver load, almost no field."""
+    builder = newton.ModelBuilder()
+    cfg = _shape_config(1.0e8)
+    pad = _pad(builder, cfg)
+    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.005), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.005, hy=0.005, hz=0.005, cfg=cfg)
+    builder.body_mass[body] = 1.0
+    builder.body_inv_mass[body] = 1.0
+    builder.body_inertia[body] = wp.mat33(np.eye(3) * 1.0e-4)
+    builder.body_inv_inertia[body] = wp.mat33(np.eye(3) * 1.0e4)
+    model = builder.finalize(device=device)
+    pipeline = _pipeline(model, output_pressure_faces=True)
+    solver = SolverSteel(model)
+    contacts = pipeline.contacts()
+    sensor = SensorHydroelasticTactile(
+        model, pipeline, [pad], image_xform=PAD_TOP, resolution=(16, 16), extent=(0.028, 0.028)
+    )
+    observables = solver.observables(kinds=sensor.solver_observable_kinds, contacts=contacts)
+    states = [model.state(), model.state()]
+    control = model.control()
+    for step in range(240):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], control, contacts, 1.0 / 240.0, observables=observables)
+        if step < 239:
+            states.reverse()
+    sensor.update(states[0], contacts, observables=observables)
+    slot = int(np.flatnonzero(sensor.counterparts.numpy()[0] == 1)[0])
+    weight = 9.81
+    # The solver carries the cube's weight while the pressure field carries almost none of it. solver_pressure and
+    # shear are not checked: when a few faces carry a trace of pressure, they put the whole solver force on them.
+    np.testing.assert_allclose(-sensor.counterpart_solver_force.numpy()[0, slot, 2], weight, rtol=0.02)
+    test.assertLess(float(sensor.counterpart_normal_force.numpy()[0, slot]), 1.0e-3 * weight)
+    test.assertLess(float(sensor.pressure.numpy().sum()) * sensor.pixel_area, 1.0e-3 * weight)
+
+
+def test_pressure_face_buffer_size(test, device):
+    """Size the pressure-face buffer as a fraction of the face estimate, with a floor, and only when enabled."""
+    kh = wp.zeros(2, dtype=wp.float32, device=device)
+
+    def build(**config):
+        return HydroelasticSDF(
+            num_shape_pairs=1,
+            total_num_tiles=64,
+            total_num_active_tiles=8,
+            shape_material_kh=kh,
+            n_shapes=2,
+            config=HydroelasticSDF.Config(**config),
+            device=device,
+        )
+
+    full = build(output_pressure_faces=True, pressure_face_buffer_fraction=1.0)
+    estimate = 2 * full.max_num_iso_voxels
+    test.assertEqual(full.get_pressure_faces().capacity, estimate)
+    default = build(output_pressure_faces=True)
+    test.assertEqual(default.get_pressure_faces().capacity, max(int(0.05 * estimate), 64))
+    test.assertEqual(default.get_pressure_faces().point.shape[0], default.get_pressure_faces().capacity)
+    test.assertEqual(
+        build(output_pressure_faces=True, pressure_face_buffer_fraction=1.0e-9).get_pressure_faces().capacity, 64
+    )
+    test.assertIsNone(build().get_pressure_faces())
+    for bad in (0.0, 1.5, float("nan")):
+        with test.assertRaisesRegex(ValueError, "pressure_face_buffer_fraction"):
+            build(output_pressure_faces=True, pressure_face_buffer_fraction=bad)
+
+
 class TestSensorHydroelasticTactile(unittest.TestCase):
     pass
 
@@ -370,6 +442,7 @@ for _fn in (
     test_images_carry_each_counterparts_solver_wrench,
     test_pressure_faces_off_by_default,
     test_worlds_are_separate,
+    test_images_are_empty_without_penetrating_faces,
 ):
     add_function_test(TestSensorHydroelasticTactile, _fn.__name__, _fn, devices=devices)
 add_function_test(
@@ -378,6 +451,12 @@ add_function_test(
     test_contact_torque_convention_of_a_second_solver,
     devices=devices,
     requires=("mujoco", "mujoco_warp"),
+)
+add_function_test(
+    TestSensorHydroelasticTactile,
+    "test_pressure_face_buffer_size",
+    test_pressure_face_buffer_size,
+    devices=get_test_devices(),
 )
 add_function_test(
     TestSensorHydroelasticTactile,

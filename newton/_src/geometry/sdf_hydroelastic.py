@@ -550,10 +550,24 @@ class HydroelasticSDF:
         The faces are those the hydroelastic force integrates over, including the ones
         that pre-pruning and reduction drop, so a tactile sensor can rasterize the
         pressure field (see :class:`~newton.sensors.SensorHydroelasticTactile`). Costs one
-        atomic and 40 bytes per penetrating face per step; the buffer holds two
-        faces per iso-voxel capacity (raise ``buffer_mult_contact`` on overflow). Read it with
+        atomic per penetrating face per step and 40 bytes per buffered face; the buffer
+        size is set by :attr:`pressure_face_buffer_fraction`. Read it with
         :meth:`HydroelasticSDF.get_pressure_faces`. The face order depends on
         thread scheduling, also in deterministic mode.
+
+        .. experimental::
+        """
+        pressure_face_buffer_fraction: float = 0.05
+        """Fraction of the face contact buffer estimate to allocate for the pressure faces
+        when ``output_pressure_faces`` is True. Range: (0, 1].
+
+        The estimate, ``2 * buffer_mult_contact`` faces per iso-voxel of capacity, bounds
+        what any scene can write and is far above what scenes write in practice: a pad
+        pressed flat over its whole 24 x 24 mm face wrote 2.1 % of it, a sphere or a cube
+        pressed into a pad 0.1 to 0.2 %. Faces past the buffer are dropped and the
+        pipeline warns periodically; raise this fraction, or ``buffer_mult_contact``,
+        when :attr:`PressureFaceData.count` exceeds :attr:`PressureFaceData.capacity`.
+        Only applied when ``output_pressure_faces`` is True.
 
         .. experimental::
         """
@@ -672,6 +686,9 @@ class HydroelasticSDF:
         contact_frac = float(self.config.contact_buffer_fraction)
         if contact_frac <= 0.0 or contact_frac > 1.0:
             raise ValueError(f"HydroelasticSDF.Config.contact_buffer_fraction must be in (0, 1], got {contact_frac}")
+        face_frac = float(self.config.pressure_face_buffer_fraction)
+        if not 0.0 < face_frac <= 1.0:  # also rejects NaN
+            raise ValueError(f"HydroelasticSDF.Config.pressure_face_buffer_fraction must be in (0, 1], got {face_frac}")
 
         self.max_num_blocks_broad = max(
             int(self.total_num_tiles * self.config.buffer_mult_broad * frac),
@@ -745,10 +762,15 @@ class HydroelasticSDF:
                 self.iso_vertex_depth = wp.empty((0,), dtype=wp.float32)
                 self.iso_vertex_shape_pair = wp.empty((0,), dtype=wp.vec2i)
 
-            # Unreduced penetrating faces for tactile output. Sized like the face
-            # buffer before the pre-prune fraction, since every face is kept.
+            # Unreduced penetrating faces for tactile output: a fraction of the face
+            # buffer estimate before pre-pruning, since every penetrating face is kept.
             n_faces = (
-                max(int(config.buffer_mult_contact * _FACE_CONTACTS_PER_ISO_VOXEL * self.max_num_iso_voxels), 64)
+                max(
+                    int(
+                        config.buffer_mult_contact * _FACE_CONTACTS_PER_ISO_VOXEL * self.max_num_iso_voxels * face_frac
+                    ),
+                    64,
+                )
                 if config.output_pressure_faces
                 else 0
             )
@@ -1137,7 +1159,7 @@ class HydroelasticSDF:
                     warnings.warn(
                         f"Hydroelastic pressure faces overflowed: {face_count} generated, "
                         f"{self._pressure_face_capacity} kept. Increase "
-                        "HydroelasticSDF.Config.buffer_mult_contact.",
+                        "HydroelasticSDF.Config.pressure_face_buffer_fraction.",
                         NewtonWarning,
                         stacklevel=2,
                     )
