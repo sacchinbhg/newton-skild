@@ -29,6 +29,7 @@ See Also:
 
 from __future__ import annotations
 
+import enum
 import warnings
 from copy import copy
 from dataclasses import dataclass
@@ -130,6 +131,58 @@ _ISO_REFINEMENT_MULTIPLIERS = (8, 32, 128, 256)
 # contact surfaces without making all face-storage allocations five times the
 # already conservative voxel capacity.
 _FACE_CONTACTS_PER_ISO_VOXEL = 2
+
+
+def _check_speculative_stiffness(config: Any) -> _SpeculativeStiffness:
+    """Validate ``config.speculative_stiffness`` against the rest of the config; return it as the enum."""
+    try:
+        mode = _SpeculativeStiffness(config.speculative_stiffness)
+    except ValueError:
+        raise ValueError(
+            "HydroelasticSDF.Config.speculative_stiffness must be a HydroelasticSDF.SpeculativeStiffness, "
+            f"got {config.speculative_stiffness!r}"
+        ) from None
+    if mode is not _SpeculativeStiffness.CONSTANT and not config.reduce_contacts:
+        raise ValueError(f"HydroelasticSDF.Config.speculative_stiffness={mode.value!r} requires reduce_contacts=True")
+    return mode
+
+
+class _SpeculativeStiffness(enum.Enum):
+    """Activation stiffness of speculative hydroelastic contacts (in the gap band, not yet penetrating).
+
+    ``CONSTANT`` is the default because the fixed activation area keeps fast or newly
+    touching bodies from tunneling, and ``PATCH`` still fails in three measured cases
+    (listed below); ``PATCH`` is therefore an opt-in mode for compliant contact laws that
+    need the pressure field to carry the load.
+
+    .. experimental::
+    """
+
+    CONSTANT = "constant"
+    """The pair's series hydroelastic stiffness times a fixed activation area of 0.01 m^2,
+    on every speculative contact. This area is much larger than a typical contact patch,
+    so under a compliant contact law (for example ``SolverSteel(contact_compliance=True)``)
+    the speculative contacts form a stiff layer at first touch and a light or slowly
+    loaded body can rest on it: the solver's normal force then far exceeds the pressure
+    integral of the contact surface."""
+
+    PATCH = "patch"
+    """Keep the constant while the pair has no penetrating contacts, which protects against
+    tunneling at first touch; once the pair has penetrating contacts, every speculative
+    contact of the pair takes its own face area times the series stiffness, so it is no
+    stiffer than the pressure field it is about to join. Under a compliant law the body
+    then settles where the pressure integral balances the load. Known failures: a heavy
+    body with a flat face loaded slowly onto stiff material (``kh`` >= 1e9 N/m^3) can still
+    rest on the speculative layer; a light body on stiff material is limited by the time
+    step; a soft pad can let a fast body pass through it (as the pressure field would).
+    The switch is per pair and without hysteresis, so a second face of a touching pair
+    that approaches from another direction gets no extra protection. If the reduction
+    hashtable overflows, a pair's penetrating entry can be missing and its speculative
+    contacts fall back to ``CONSTANT`` (counted in the hashtable-failure warning)."""
+
+
+_SpeculativeStiffness.__name__ = "SpeculativeStiffness"
+_SpeculativeStiffness.__qualname__ = "HydroelasticSDF.SpeculativeStiffness"
 
 
 @wp.func
@@ -425,6 +478,9 @@ class HydroelasticSDF:
         :class:`HydroelasticSDF.Config`: Configuration options for this class.
     """
 
+    SpeculativeStiffness = _SpeculativeStiffness
+    """Activation stiffness modes of speculative contacts; see :attr:`Config.speculative_stiffness`."""
+
     @dataclass
     class Config:
         """Controls properties of SDF hydroelastic collision handling."""
@@ -543,12 +599,18 @@ class HydroelasticSDF:
         See :ref:`hydroelastic damping <hydroelastic-contact-damping>`.
         """
 
+        speculative_stiffness: HydroelasticSDF.SpeculativeStiffness = _SpeculativeStiffness.CONSTANT
+        """Activation stiffness of speculative contacts (in the gap band, not yet penetrating);
+        see :class:`HydroelasticSDF.SpeculativeStiffness`. Requires ``reduce_contacts=True``
+        when not ``CONSTANT``."""
+
         def __post_init__(self):
             # NaN fails both bounds (NaN comparisons return False) and lands here too.
             if not (0.0 <= float(self.mc_edge_clamp_min) <= 0.5):
                 raise ValueError(
                     f"HydroelasticSDF.Config.mc_edge_clamp_min must be in [0.0, 0.5], got {self.mc_edge_clamp_min}"
                 )
+            self.speculative_stiffness = _check_speculative_stiffness(self)
             if not float(self.contact_reduction_hashtable_size_factor) > 0.0:
                 raise ValueError(
                     "HydroelasticSDF.Config.contact_reduction_hashtable_size_factor "
@@ -607,6 +669,8 @@ class HydroelasticSDF:
             config.pre_prune_contacts = False
 
         self.config = config
+        # Validate again here: a field changed after construction skips ``__post_init__``.
+        speculative_stiffness = _check_speculative_stiffness(config)
         if device is None:
             device = wp.get_device()
         self.device = device
@@ -756,6 +820,7 @@ class HydroelasticSDF:
                     anchor_contact=self.config.anchor_contact,
                     moment_matching=self.config.moment_matching,
                     hashtable_size_factor=self.config.contact_reduction_hashtable_size_factor,
+                    speculative_patch_stiffness=speculative_stiffness is _SpeculativeStiffness.PATCH,
                 )
                 self.contact_reduction = HydroelasticContactReduction(
                     capacity=self.max_num_face_contacts,
