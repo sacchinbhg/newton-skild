@@ -11,13 +11,16 @@ reset) starts sticking.
 
 The row builders write the kinetic coefficient. :func:`apply_static_friction` raises the bound of the sticking
 anchors once, before the solve, so a row's bound is fixed within a step. A pair's static bound is never below its
-kinetic one. The kernels are launched only by a solver constructed with ``stick_slip_friction=True``.
+kinetic one: :func:`prepare_static_bounds` stores each contact's static bound, or zero for a pair without one, and
+contacts share a friction patch only if these bounds are equal. The kernels are launched only by a solver
+constructed with ``stick_slip_friction=True``.
 """
 
 import warp as wp
 
 from ...core.reset import reset_world_selected
-from ...sim import BodyFlags
+from ...sim import BodyFlags, ShapeFrictionMode
+from ..solver import contact_friction_mode
 from .friction_patches import (
     WARP_DETERMINISM_OFF,
     FrictionPatches,
@@ -53,15 +56,43 @@ def _region_anchor_count(
 
 
 @wp.kernel
+def prepare_static_bounds(
+    count: wp.array[int],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    shape_mu: wp.array[float],
+    shape_mu_static: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
+    friction_combine: int,
+    bounds: wp.array[float],
+):
+    """Store each contact's static bound: the pair's static coefficient if it is above the kinetic one, else zero.
+
+    A pair without kinetic friction, by its coefficients or its friction mode, has no static bound. Pairs whose
+    static coefficient does not exceed the kinetic one all store zero, so stale static values that give the same
+    Coulomb friction compare equal.
+    """
+    c = wp.tid()
+    if c >= wp.min(count[0], wp.min(shape0.shape[0], bounds.shape[0])):
+        return
+    sa = shape0[c]
+    sb = shape1[c]
+    bound = float(0.0)
+    if contact_friction_mode(shape_material_friction_mode, sa, sb) != int(ShapeFrictionMode.NONE):
+        kinetic = combine_shape_coefficients(sa, sb, shape_mu, friction_combine)
+        static = combine_shape_coefficients(sa, sb, shape_mu_static, friction_combine)
+        if kinetic > 0.0 and static > kinetic:
+            bound = static
+    bounds[c] = bound
+
+
+@wp.kernel
 def apply_static_friction(
     count: wp.array[int],
     patches: FrictionPatches,
     frame: _PatchFrame,
     prev: _PatchFrame,
     slipped: wp.array[int],
-    shape_mu: wp.array[float],
-    shape_mu_static: wp.array[float],
-    friction_combine: int,
     world: wp.array[int],
     slot: wp.array[int],
     path: wp.array[int],
@@ -72,9 +103,10 @@ def apply_static_friction(
     """Raise the friction bound of this step's sticking anchors from the kinetic to the static coefficient.
 
     One thread per sorted contact. Runs after ``link_patch_rows``, so the rows hold the kinetic coefficient
-    divided among the region's anchors; the static coefficient is divided the same way. The bound is not
-    scaled by the ratio of the two coefficients, which overflows for a very small kinetic one. A pair without
-    kinetic friction, by its coefficients or its friction mode, stays frictionless.
+    divided among the region's anchors; the static bound of :func:`prepare_static_bounds` is divided the same
+    way. The bound is not scaled by the ratio of the two coefficients, which overflows for a very small kinetic
+    one, and the row value is not read, as a kinetic share can round to zero. A pair without a static bound keeps
+    its kinetic one, so a frictionless pair stays frictionless.
     """
     i = wp.tid()
     n = frame.center.shape[0]
@@ -86,9 +118,8 @@ def apply_static_friction(
     c = frame.indices[i]
     if slot[c] < 0 or path[c] != route or slots_needed[c] < 3 or frame.valid[c] == 0:
         return
-    kinetic = combine_shape_coefficients(frame.shape_a[c], frame.shape_b[c], shape_mu, friction_combine)
-    static = combine_shape_coefficients(frame.shape_a[c], frame.shape_b[c], shape_mu_static, friction_combine)
-    if not (kinetic > 0.0 and static > kinetic):
+    static = frame.mu_static[c]
+    if static <= 0.0:
         return
     if frame.source[c] < 0:
         # A new anchor slides only where the pair released an anchor by slipping in the previous step.
@@ -98,9 +129,6 @@ def apply_static_friction(
                 return
     w = world[c]
     s = slot[c]
-    if mu[w, s + 1] <= 0.0:
-        # A frictionless pair (friction mode) stays frictionless.
-        return
     share = static
     if patches.weight[c] > 0.0:
         share /= float(_region_anchor_count(patches, world, slot, path, slots_needed, route, c))
@@ -127,6 +155,7 @@ def record_slipped_anchors(
     com: wp.array[wp.vec3],
     body_inv_mass: wp.array[float],
     body_flags: wp.array[wp.int32],
+    body_has_response_dofs: wp.array[wp.int32],
     body_to_articulation: wp.array[int],
     contact_surface_velocity: wp.array[wp.vec3],
     slipped: wp.array[int],
@@ -135,8 +164,10 @@ def record_slipped_anchors(
 
     A release whose slip is slower than the speed the pair's kinetic friction removes from the two bodies' masses
     in one step is not flagged: at this step size it cannot be told from sticking, and an unconverged solve
-    releases resting anchors at such speeds. A kinematic body does not respond to friction, so its nominal mass
-    does not enter that speed.
+    releases resting anchors at such speeds. A body that does not respond to friction has no part in that speed:
+    a kinematic body, and a body whose path to the world has no degrees of freedom, such as one held by a fixed
+    joint. Any other body, including an articulated link, enters with its own inverse mass, not the effective
+    mass of its articulation.
     """
     c = wp.tid()
     if c >= count[0] or slot[c] < 0 or path[c] != route or slots_needed[c] < 3:
@@ -159,9 +190,9 @@ def record_slipped_anchors(
     n = frame.normal[c]
     speed -= n * wp.dot(speed, n)
     inv_mass = float(0.0)
-    if a >= 0 and body_to_articulation[a] >= 0 and (body_flags[a] & BodyFlags.KINEMATIC) == 0:
+    if a >= 0 and body_has_response_dofs[a] != 0 and (body_flags[a] & BodyFlags.KINEMATIC) == 0:
         inv_mass += body_inv_mass[a]
-    if b >= 0 and body_to_articulation[b] >= 0 and (body_flags[b] & BodyFlags.KINEMATIC) == 0:
+    if b >= 0 and body_has_response_dofs[b] != 0 and (body_flags[b] & BodyFlags.KINEMATIC) == 0:
         inv_mass += body_inv_mass[b]
     kinetic = combine_shape_coefficients(frame.shape_a[c], frame.shape_b[c], shape_mu, friction_combine)
     if wp.length(speed) > kinetic * load * inv_mass:

@@ -73,6 +73,7 @@ from .friction import FRICTION_PAIR_CUDA, coupled_contact_cuda
 from .friction_patches import _FrictionPatchState, finish_patch_impulses, link_patch_rows, seed_patch_impulses
 from .friction_stick_slip import (
     apply_static_friction,
+    prepare_static_bounds,
     record_slipped_anchors,
     reset_slipped_anchors,
 )
@@ -3102,9 +3103,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 that replace it on that body pair slide until one ends a step inside its
                 bound; every other new anchor sticks, so a body set down at rest holds up to
                 the static bound. A release slower than the speed the pair's kinetic
-                friction removes from the two bodies' masses in one step counts as sticking;
-                a kinematic body has no part in that speed. Contacts share a friction patch
-                only if their shapes' static coefficients match, as for ``mu``.
+                friction removes from the two bodies' masses in one step counts as sticking.
+                A kinematic body, and a body held to the world without degrees of freedom
+                (for example by a fixed joint), has no part in that speed; an articulated
+                link enters with its own mass. Contacts share a friction patch only if their
+                pairs' static bounds match, as for ``mu``; pairs whose static coefficient is
+                not above the kinetic one all have the kinetic bound and match.
                 For a body resting under gravity that speed is about ``mu g dt``, so it
                 scales with the step size: about 11 mm/s for ``mu`` 0.3 on a 25 degree ramp
                 at 240 Hz. Any slip slower than it keeps the static bound, not only the
@@ -4152,6 +4156,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             # belongs to the patch history snapshot of a coupled step, which may be taken during graph capture.
             self._stick_slip_slipped = wp.zeros(self._friction_patches.capacity, dtype=int, device=model.device)
             self._stick_slip_slipped_snapshot = wp.zeros_like(self._stick_slip_slipped)
+            self._friction_patches.reserve_static_bounds()
         # First shape whose enabled torsional or rolling coefficient, scaled, is negative or not finite.
         self._angular_mu_invalid = wp.full(2, _NO_INVALID_SHAPE, dtype=wp.int32, device=model.device)
         if self._free_rigid_angular_rows:
@@ -9915,6 +9920,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                                 model.body_com,
                                 model.body_inv_mass,
                                 model.body_flags,
+                                self._body_has_response_dofs,
                                 self._body_to_articulation,
                                 contacts.rigid_contact_surface_velocity,
                             ],
@@ -13462,6 +13468,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                     outputs=[recovery_phi],
                     device=model.device,
                 )
+            if self._stick_slip_active:
+                # Contacts share a friction patch only if their static bounds match.
+                wp.launch(
+                    prepare_static_bounds,
+                    dim=self._friction_patches.capacity,
+                    inputs=[
+                        contacts.rigid_contact_count,
+                        contacts.rigid_contact_shape0,
+                        contacts.rigid_contact_shape1,
+                        self._shape_mu,
+                        self._shape_mu_static,
+                        model.shape_material_friction_mode,
+                        self._friction_combine_id,
+                    ],
+                    outputs=[self._friction_patches.current.mu_static],
+                    device=model.device,
+                )
             if self._friction_anchors_enabled:
                 self._friction_patches.build(
                     model,
@@ -13469,7 +13492,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                     contacts,
                     # The solver's buffer: notified edits reach eager and captured steps alike.
                     shape_material_mu=self._shape_mu,
-                    shape_material_mu_static=self._shape_mu_static if self._stick_slip_active else None,
                     contact_gap_limit=self._contact_gap_limit,
                     friction_gap_limit=self._friction_gap,
                     frozen_bodies=frozen_bodies,
@@ -13806,9 +13828,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                                 self._friction_patches.current,
                                 self._friction_patches.previous,
                                 self._stick_slip_slipped,
-                                self._shape_mu,
-                                self._shape_mu_static,
-                                self._friction_combine_id,
                                 self._contact_world,
                                 self._contact_slot,
                                 self._contact_path,

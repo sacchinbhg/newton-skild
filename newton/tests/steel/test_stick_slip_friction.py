@@ -354,13 +354,20 @@ def test_patch_keeps_the_static_coefficient_of_the_loaded_pad(test, device):
             np.testing.assert_allclose(_pad_breakaway(device, 0.3, rows), 0.75, rtol=0.03)
 
 
-def _speed_on_kinematic_platform(device, platform_mass):
-    """Return the speed [m/s] of an 8 kg box 16 steps after it starts to slide at 0.9 m/s on a kinematic platform."""
+def _speed_on_kinematic_platform(device, platform_mass, welded=False):
+    """Return the speed [m/s] of an 8 kg box 16 steps after it starts to slide at 0.9 m/s on a still platform.
+
+    The platform is a kinematic body, or with ``welded`` a body held to the world by a fixed joint.
+    """
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     cfg = _config(MU_KINETIC, MU_STATIC)
     cfg.density = 0.0
     inertia = wp.mat33(np.eye(3, dtype=np.float32) * platform_mass)
-    platform = builder.add_body(mass=platform_mass, inertia=inertia, is_kinematic=True)
+    if welded:
+        platform = builder.add_link(mass=platform_mass, inertia=inertia)
+        builder.add_articulation([builder.add_joint_fixed(parent=-1, child=platform)])
+    else:
+        platform = builder.add_body(mass=platform_mass, inertia=inertia, is_kinematic=True)
     builder.add_shape_box(platform, hx=5.0, hy=1.0, hz=0.05, cfg=cfg)
     box_inertia = wp.mat33(np.eye(3, dtype=np.float32) * (8.0 * 2.0 * HALF * HALF / 3.0))
     box = builder.add_body(
@@ -389,6 +396,77 @@ def test_kinematic_platform_mass_does_not_change_sliding_friction(test, device):
     for platform_mass in (1000.0, 0.001):
         with test.subTest(platform_mass=platform_mass):
             np.testing.assert_allclose(_speed_on_kinematic_platform(device, platform_mass), expected, rtol=0.03)
+
+
+def test_welded_platform_mass_does_not_change_sliding_friction(test, device):
+    """A body held to the world by a fixed joint does not respond to friction, as a kinematic body."""
+    expected = 0.9 - MU_KINETIC * GRAVITY * 16 * DT
+    for platform_mass in (1000.0, 0.001):
+        with test.subTest(platform_mass=platform_mass):
+            speed = _speed_on_kinematic_platform(device, platform_mass, welded=True)
+            np.testing.assert_allclose(speed, expected, rtol=0.03)
+
+
+def _stale_static_rows(device, rows):
+    """Return the contact row count of a body on ``rows`` rows of three sphere pads after ``mu`` is raised to 0.8.
+
+    The static coefficients stay at their built values, all below 0.8: the pads of the first column 0.6, the
+    other pads and the plane 0.3. Every pair then has the kinetic bound 0.8, so all pads form one patch. The
+    solver's free-body row capacity fits that patch only.
+    """
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.add_ground_plane(cfg=_config(0.3, 0.3))
+    radius = 0.05
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, radius), wp.quat_identity()))
+    for row in range(rows):
+        for column in (-1, 0, 1):
+            xform = wp.transform(wp.vec3(0.09 * column, 0.09 * row, 0.0), wp.quat_identity())
+            builder.add_shape_sphere(body, xform=xform, radius=radius, cfg=_config(0.3, 0.6 if column < 0 else 0.3))
+    model = builder.finalize(device=device)
+    capacity = 3 * rows + 4
+    solver = SolverSteel(model, stick_slip_friction=True, free_body_constraint_max=capacity)
+    model.shape_material_mu.fill_(0.8)
+    solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    rollout = _Rollout(model, solver)
+    rollout.run(5)
+    count = int(solver._mf_constraint_count.numpy()[0])
+    solver.check_constraint_capacity()
+    return count, capacity
+
+
+def test_stale_static_coefficients_below_mu_share_a_patch(test, device):
+    """Contacts whose static coefficients are all below ``mu`` share one patch, so they fit the same rows."""
+    # Twelve rows give the body pair 36 contacts, more than the 32 that select the device flood on CUDA.
+    for rows in (1, 12):
+        with test.subTest(rows=rows):
+            count, capacity = _stale_static_rows(device, rows)
+            test.assertEqual(count, capacity)
+
+
+def test_static_share_survives_an_underflowed_kinetic_share(test, device):
+    """A kinetic share that rounds to zero does not take the pair's static share with it."""
+    model = _flat_model(device, ground=(4.0e-23, MU_STATIC), box=(4.0e-23, MU_STATIC))
+    solver = SolverSteel(model, friction_combine="multiply", stick_slip_friction=True)
+    rollout = _Rollout(model, solver)
+    rollout.run(1)
+    rows = solver._mf_row_mu.numpy()[0, : int(solver._mf_constraint_count.numpy()[0])]
+    friction_rows = solver._mf_row_type.numpy()[0, : rows.shape[0]] == PGS_CONSTRAINT_TYPE_FRICTION
+    test.assertEqual(int(friction_rows.sum()), 4)
+    np.testing.assert_allclose(rows[friction_rows], MU_STATIC * MU_STATIC / 2.0, rtol=1.0e-6)
+
+
+def test_static_coefficients_are_stored_only_with_the_option(test, device):
+    """The patch frames hold the static bounds only with stick-slip friction, and only in the current frame."""
+    model = _flat_model(device)
+    capacity = None
+    for stick_slip in (False, True):
+        with test.subTest(stick_slip=stick_slip):
+            patches = SolverSteel(model, stick_slip_friction=stick_slip)._friction_patches
+            capacity = patches.capacity
+            test.assertEqual(patches.current.mu_static.shape[0], capacity if stick_slip else 0)
+            test.assertEqual(patches.previous.mu_static.shape[0], 0)
+            test.assertEqual(patches.current.mu_static.dtype, wp.float32)
+    test.assertGreater(capacity, 0)
 
 
 def test_touchdown_after_contact_free_steps_starts_sticking(test, device):
@@ -544,6 +622,10 @@ for _fn in (
     test_touchdown_after_contact_free_steps_starts_sticking,
     test_static_bound_is_finite_with_a_tiny_kinetic_coefficient,
     test_frictionless_pair_stays_frictionless,
+    test_welded_platform_mass_does_not_change_sliding_friction,
+    test_stale_static_coefficients_below_mu_share_a_patch,
+    test_static_share_survives_an_underflowed_kinetic_share,
+    test_static_coefficients_are_stored_only_with_the_option,
 ):
     add_function_test(TestSteelStickSlipFriction, _fn.__name__, _fn, devices=get_test_devices())
 
