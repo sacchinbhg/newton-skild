@@ -3104,9 +3104,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 bound; every other new anchor sticks, so a body set down at rest holds up to
                 the static bound. A release slower than the speed the pair's kinetic
                 friction removes from the two bodies' masses in one step counts as sticking.
-                A kinematic body, and a body held to the world without degrees of freedom
-                (for example by a fixed joint), has no part in that speed; an articulated
-                link enters with its own mass. Contacts share a friction patch only if their
+                A body has a part in that speed only if a joint with degrees of freedom lies
+                between it and its nearest kinematic ancestor or the world: not a kinematic
+                body, nor one fixed to the world or to a kinematic parent (also after
+                ``notify_model_changed(BODY_PROPERTIES)``). An articulated link that can
+                move enters with its own mass. Contacts share a friction patch only if their
                 pairs' static bounds match, as for ``mu``; pairs whose static coefficient is
                 not above the kinetic one all have the kinetic bound and match.
                 For a body resting under gravity that speed is about ``mu g dt``, so it
@@ -4156,6 +4158,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             # belongs to the patch history snapshot of a coupled step, which may be taken during graph capture.
             self._stick_slip_slipped = wp.zeros(self._friction_patches.capacity, dtype=int, device=model.device)
             self._stick_slip_slipped_snapshot = wp.zeros_like(self._stick_slip_slipped)
+            # Per body: whether it can move relative to its nearest kinematic ancestor or the world.
+            self._stick_slip_mobile = wp.zeros(max(model.body_count, 1), dtype=wp.int32, device=model.device)
+            self._refresh_slip_mobility()
             self._friction_patches.reserve_static_bounds()
         # First shape whose enabled torsional or rolling coefficient, scaled, is negative or not finite.
         self._angular_mu_invalid = wp.full(2, _NO_INVALID_SHAPE, dtype=wp.int32, device=model.device)
@@ -4466,6 +4471,36 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._kinematic_joint_mask.assign(joint_mask)
         self._kinematic_dof_mask.assign(dof_mask)
         self._refresh_body_prescribed()
+        if getattr(self, "_stick_slip_mobile", None) is not None:
+            self._refresh_slip_mobility()
+
+    def _refresh_slip_mobility(self) -> None:
+        """Mark the bodies that friction can move, for the slip speed of stick-slip friction.
+
+        A body is mobile if a joint with degrees of freedom lies between it and its nearest kinematic ancestor or the
+        world. A kinematic body, a body fixed to a kinematic parent or to the world, and a body outside every joint
+        tree are not. Refreshed with the kinematic flags.
+        """
+        model = self.model
+        mobile = np.zeros(max(model.body_count, 1), dtype=np.int32)
+        if model.body_count and model.joint_count:
+            kinematic = (model.body_flags.numpy() & int(BodyFlags.KINEMATIC)) != 0
+            joint_parent = model.joint_parent.numpy()
+            joint_child = model.joint_child.numpy()
+            joint_qd_start = model.joint_qd_start.numpy()
+            joint_of = np.full(model.body_count, -1, dtype=np.int64)
+            joint_of[joint_child] = np.arange(model.joint_count)
+            for body in range(model.body_count):
+                current = body
+                while current >= 0 and not kinematic[current]:
+                    joint = joint_of[current]
+                    if joint < 0:
+                        break
+                    if joint_qd_start[joint + 1] > joint_qd_start[joint]:
+                        mobile[body] = 1
+                        break
+                    current = int(joint_parent[joint])
+        self._stick_slip_mobile.assign(mobile)
 
     def _refresh_body_prescribed(self) -> None:
         """Mark the kinematic articulation roots, whose contacts the colored sweep treats as prescribed.
@@ -9919,8 +9954,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                                 state_out.body_qd,
                                 model.body_com,
                                 model.body_inv_mass,
-                                model.body_flags,
-                                self._body_has_response_dofs,
+                                self._stick_slip_mobile,
                                 self._body_to_articulation,
                                 contacts.rigid_contact_surface_velocity,
                             ],

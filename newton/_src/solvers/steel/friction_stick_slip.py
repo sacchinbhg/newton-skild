@@ -19,7 +19,7 @@ constructed with ``stick_slip_friction=True``.
 import warp as wp
 
 from ...core.reset import reset_world_selected
-from ...sim import BodyFlags, ShapeFrictionMode
+from ...sim import ShapeFrictionMode
 from ..solver import contact_friction_mode
 from .friction_patches import (
     WARP_DETERMINISM_OFF,
@@ -154,8 +154,7 @@ def record_slipped_anchors(
     qd_out: wp.array[wp.spatial_vector],
     com: wp.array[wp.vec3],
     body_inv_mass: wp.array[float],
-    body_flags: wp.array[wp.int32],
-    body_has_response_dofs: wp.array[wp.int32],
+    body_slip_mobile: wp.array[wp.int32],
     body_to_articulation: wp.array[int],
     contact_surface_velocity: wp.array[wp.vec3],
     slipped: wp.array[int],
@@ -164,10 +163,10 @@ def record_slipped_anchors(
 
     A release whose slip is slower than the speed the pair's kinetic friction removes from the two bodies' masses
     in one step is not flagged: at this step size it cannot be told from sticking, and an unconverged solve
-    releases resting anchors at such speeds. A body that does not respond to friction has no part in that speed:
-    a kinematic body, and a body whose path to the world has no degrees of freedom, such as one held by a fixed
-    joint. Any other body, including an articulated link, enters with its own inverse mass, not the effective
-    mass of its articulation.
+    releases resting anchors at such speeds. A body has a part in that speed only if it can move relative to its
+    nearest kinematic ancestor or the world (``body_slip_mobile``): not a kinematic body, nor one fixed to the
+    world or to a kinematic parent. Any other body, including an articulated link, enters with its own inverse
+    mass, not the effective mass of its articulation.
     """
     c = wp.tid()
     if c >= count[0] or slot[c] < 0 or path[c] != route or slots_needed[c] < 3:
@@ -190,9 +189,9 @@ def record_slipped_anchors(
     n = frame.normal[c]
     speed -= n * wp.dot(speed, n)
     inv_mass = float(0.0)
-    if a >= 0 and body_has_response_dofs[a] != 0 and (body_flags[a] & BodyFlags.KINEMATIC) == 0:
+    if a >= 0 and body_slip_mobile[a] != 0:
         inv_mass += body_inv_mass[a]
-    if b >= 0 and body_has_response_dofs[b] != 0 and (body_flags[b] & BodyFlags.KINEMATIC) == 0:
+    if b >= 0 and body_slip_mobile[b] != 0:
         inv_mass += body_inv_mass[b]
     kinetic = combine_shape_coefficients(frame.shape_a[c], frame.shape_b[c], shape_mu, friction_combine)
     if wp.length(speed) > kinetic * load * inv_mass:

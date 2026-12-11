@@ -407,6 +407,99 @@ def test_welded_platform_mass_does_not_change_sliding_friction(test, device):
             np.testing.assert_allclose(speed, expected, rtol=0.03)
 
 
+def _relative_speed_over_support(device, support, platform_mass):
+    """Return the speed [m/s] of an 8 kg box relative to its platform 16 steps after it starts to slide at 0.9 m/s.
+
+    ``support`` is how the platform is held: ``"kinematic"`` (a kinematic body), ``"welded"`` (fixed to the world),
+    ``"kinematic_parent"`` (fixed to a kinematic root moving at 0.2 m/s), ``"kinematic_parent_late"`` (the same root
+    made kinematic after construction through a ``BODY_PROPERTIES`` notification), or ``"free"`` (a free body).
+    Returns the speed and the solver.
+    """
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    cfg = _config(MU_KINETIC, MU_STATIC)
+    cfg.density = 0.0
+    inertia = wp.mat33(np.eye(3, dtype=np.float32) * platform_mass)
+    root = None
+    if support == "kinematic":
+        platform = builder.add_body(mass=platform_mass, inertia=inertia, is_kinematic=True)
+    elif support == "welded":
+        platform = builder.add_link(mass=platform_mass, inertia=inertia)
+        builder.add_articulation([builder.add_joint_fixed(parent=-1, child=platform)])
+    elif support == "free":
+        platform = builder.add_body(mass=platform_mass, inertia=inertia)
+    else:
+        root = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3, dtype=np.float32)))
+        platform = builder.add_link(mass=platform_mass, inertia=inertia)
+        joints = [builder.add_joint_free(parent=-1, child=root), builder.add_joint_fixed(parent=root, child=platform)]
+        builder.add_articulation(joints)
+    builder.add_shape_box(platform, hx=5.0, hy=1.0, hz=0.05, cfg=cfg)
+    box_inertia = wp.mat33(np.eye(3, dtype=np.float32) * (8.0 * 2.0 * HALF * HALF / 3.0))
+    box = builder.add_body(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 0.05 + HALF), wp.quat_identity()), mass=8.0, inertia=box_inertia
+    )
+    builder.add_shape_box(box, hx=HALF, hy=HALF, hz=HALF, cfg=cfg)
+    model = builder.finalize(device=device)
+
+    def make_root_kinematic():
+        flags = model.body_flags.numpy()
+        flags[root] |= int(newton.BodyFlags.KINEMATIC)
+        model.body_flags.assign(flags)
+
+    if support == "kinematic_parent":
+        make_root_kinematic()
+    solver = SolverSteel(model, stick_slip_friction=True)
+    if support == "kinematic_parent_late":
+        make_root_kinematic()
+        solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+    if support == "free":
+        return None, solver
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state, next_state, control = model.state(), model.state(), model.control()
+    root_speed = 0.0 if root is None else 0.2
+    joint_child = model.joint_child.numpy()
+    q_start, qd_start = model.joint_q_start.numpy(), model.joint_qd_start.numpy()
+    box_qd = qd_start[int(np.nonzero(joint_child == box)[0][0])]
+    joint_qd = state.joint_qd.numpy()
+    joint_qd[box_qd] = 0.9 + root_speed
+    state.joint_qd.assign(joint_qd)
+    for step in range(16):
+        if root is not None:  # prescribe the kinematic root: constant velocity along x
+            root_joint = int(np.nonzero(joint_child == root)[0][0])
+            joint_q, joint_qd = state.joint_q.numpy(), state.joint_qd.numpy()
+            joint_q[q_start[root_joint]] = root_speed * step * DT
+            joint_qd[qd_start[root_joint]] = root_speed
+            state.joint_q.assign(joint_q)
+            state.joint_qd.assign(joint_qd)
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        pipeline.collide(state, contacts)
+        solver.step(state, next_state, control, contacts, DT)
+        state, next_state = next_state, state
+    body_qd = state.body_qd.numpy()
+    return float(body_qd[box, 0] - body_qd[platform, 0]), solver
+
+
+def test_slip_speed_counts_only_bodies_that_can_move(test, device):
+    """A body enters the slip speed only if it can move relative to its nearest kinematic ancestor or the world.
+
+    A platform that is kinematic, fixed to the world or fixed to a kinematic parent (also one made kinematic after
+    construction) does not respond to friction, so its nominal mass does not change the sliding friction: with a
+    1 g platform fixed to a moving kinematic root the box kept its static bound (0.508 instead of 0.692 m/s). A
+    free platform does respond.
+    """
+    expected = 0.9 - MU_KINETIC * GRAVITY * 16 * DT
+    for support in ("kinematic", "welded", "kinematic_parent", "kinematic_parent_late"):
+        for platform_mass in (1000.0, 0.001):
+            with test.subTest(support=support, platform_mass=platform_mass):
+                speed, solver = _relative_speed_over_support(device, support, platform_mass)
+                np.testing.assert_allclose(speed, expected, rtol=0.03)
+                platform = 0 if support in ("kinematic", "welded") else 1
+                test.assertEqual(int(solver._stick_slip_mobile.numpy()[platform]), 0)
+    with test.subTest(support="free"):
+        _speed, solver = _relative_speed_over_support(device, "free", 0.001)
+        test.assertEqual(solver._stick_slip_mobile.numpy()[:2].tolist(), [1, 1])
+
+
 def _stale_static_rows(device, rows):
     """Return the contact row count of a body on ``rows`` rows of three sphere pads after ``mu`` is raised to 0.8.
 
@@ -623,6 +716,7 @@ for _fn in (
     test_static_bound_is_finite_with_a_tiny_kinetic_coefficient,
     test_frictionless_pair_stays_frictionless,
     test_welded_platform_mass_does_not_change_sliding_friction,
+    test_slip_speed_counts_only_bodies_that_can_move,
     test_stale_static_coefficients_below_mu_share_a_patch,
     test_static_share_survives_an_underflowed_kinetic_share,
     test_static_coefficients_are_stored_only_with_the_option,
