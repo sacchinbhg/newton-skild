@@ -72,6 +72,7 @@ from .cpu_fallback import pgs_solve_mf_gs_cpu, pgs_solve_propagation_contact_cpu
 from .friction import FRICTION_PAIR_CUDA, coupled_contact_cuda
 from .friction_patches import _FrictionPatchState, finish_patch_impulses, link_patch_rows, seed_patch_impulses
 from .friction_stick_slip import (
+    SlipRows,
     apply_static_friction,
     prepare_static_bounds,
     record_slipped_anchors,
@@ -3103,12 +3104,26 @@ class SolverSteel(SolverBase, CouplingInterface):
                 that replace it on that body pair slide until one ends a step inside its
                 bound; every other new anchor sticks, so a body set down at rest holds up to
                 the static bound. A release slower than the speed the pair's kinetic
-                friction removes from the two bodies' masses in one step counts as sticking.
-                A body has a part in that speed only if a joint with degrees of freedom lies
-                between it and its nearest kinematic ancestor or the world: not a kinematic
-                body, nor one fixed to the world or to a kinematic parent (also after
-                ``notify_model_changed(BODY_PROPERTIES)``). An articulated link that can
-                move enters with its own mass. Contacts share a friction patch only if their
+                friction removes at the anchor in one step counts as sticking. That speed is
+                ``mu * load * w``: ``w`` is the slip response of the friction rows with the
+                region's normal rows held (``W_tt - W_tn W_nn^-1 W_nt`` of ``W = J H^-1 J^T``,
+                averaged over the region's anchors). A free body sliding on a face gets
+                ``1/m``; on an edge or a corner ``w`` adds the rolling response. A link adds
+                only what its joints let it move along the slip, so its nominal mass does not
+                enter where its joints hold it. ``H`` holds the joints and the drives folded
+                into the mass matrix (``drive_mode="augmented"``, where the drive gains enter
+                ``w``); joint-limit rows and drive rows (``drive_mode="rows"``) are not held.
+                With the option on, worlds with contact rows are kept out of the fused pair
+                solves and the factor-coordinate paired route, whose world buffers do not hold
+                ``H^-1 J^T`` for every degree of freedom. The whole solver falls back to the sum
+                of the movable bodies' inverse masses on the propagation route
+                (``articulated_contact_response="propagation"``) and wherever the sparse mass
+                matrix (selected automatically for suitable models on CUDA), the sparse-diagonal
+                contact solve or the sparse direct closure solve is active. A body enters that
+                sum only if a joint with degrees of freedom lies between it and its nearest
+                kinematic ancestor or the world (also after
+                ``notify_model_changed(BODY_PROPERTIES)``).
+                Contacts share a friction patch only if their
                 pairs' static bounds match, as for ``mu``; pairs whose static coefficient is
                 not above the kinetic one all have the kinetic bound and match.
                 For a body resting under gravity that speed is about ``mu g dt``, so it
@@ -4158,6 +4173,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             # belongs to the patch history snapshot of a coupled step, which may be taken during graph capture.
             self._stick_slip_slipped = wp.zeros(self._friction_patches.capacity, dtype=int, device=model.device)
             self._stick_slip_slipped_snapshot = wp.zeros_like(self._stick_slip_slipped)
+            # Diagnostics: the slip inverse mass of each released anchor, written only if a test sizes this array.
+            self._stick_slip_inverse_mass = wp.zeros(0, dtype=float, device=model.device)
             # Per body: whether it can move relative to its nearest kinematic ancestor or the world.
             self._stick_slip_mobile = wp.zeros(max(model.body_count, 1), dtype=wp.int32, device=model.device)
             self._refresh_slip_mobility()
@@ -7237,7 +7254,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._paired_response_primary_size is None:
             return
         self._paired_factor_coordinates = bool(
-            not self._local_internal_fast_path
+            # Factor coordinates store L^-1 J^T, not H^-1 J^T, in the world buffers that stick-slip friction reads.
+            not getattr(self, "_stick_slip_active", False)
+            and not self._local_internal_fast_path
             and not self._regularization_enabled
             and not self._contact_warmstart
             and not self._adhesion_enabled
@@ -7585,6 +7604,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                     local_residual_candidates[primary_dofs].append(primary_art)
                     local_residual_secondaries[primary_dofs].append(secondary_art)
 
+        if getattr(self, "_stick_slip_active", False):
+            # Stick-slip friction reads every contact row's response H^-1 J^T from the world buffers. The fused
+            # pair solves form the response of their pair inside the kernel and leave those buffers incomplete,
+            # so worlds with contact rows stay with the general sweep.
+            local_pair_articulation[:] = -1
+            local_residual_pair_articulation[:] = -1
+            for table in (local_pair_candidates, local_pair_secondaries, local_residual_candidates,
+                          local_residual_secondaries):  # fmt: skip
+                for size in table:
+                    table[size] = []
         device = model.device
         self._local_primary_articulation = wp.array(local_primary_articulation, dtype=wp.int32, device=device)
         self._local_pair_articulation = wp.array(local_pair_articulation, dtype=wp.int32, device=device)
@@ -9957,6 +9986,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                                 self._stick_slip_mobile,
                                 self._body_to_articulation,
                                 contacts.rigid_contact_surface_velocity,
+                                self._stick_slip_rows(route),
+                                self._stick_slip_inverse_mass,
                             ],
                             outputs=[self._stick_slip_slipped],
                             device=model.device,
@@ -12745,6 +12776,33 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._v_hat],
                 device=model.device,
             )
+
+    def _stick_slip_rows(self, route: int) -> SlipRows:
+        """The rows of a row family that the stick-slip slip inverse mass reads (mode 0 where they are not stored)."""
+        rows = SlipRows()
+        rows.mode = 0
+        if route == 0 and self._dense_rows_in_world():
+            rows.mode = 1
+            rows.J = self._J_world
+            rows.Y = self._Y_world
+            rows.dofs = self._world_dof_count
+        elif route == 1:
+            rows.mode = 2
+            rows.J_a = self._mf_J_a
+            rows.J_b = self._mf_J_b
+            rows.MiJt_a = self._mf_MiJt_a
+            rows.MiJt_b = self._mf_MiJt_b
+            rows.body_a = self._mf_body_a
+            rows.body_b = self._mf_body_b
+        return rows
+
+    def _dense_rows_in_world(self) -> bool:
+        """Whether ``_J_world`` and ``_Y_world`` hold this step's dense contact rows when the friction patches finish.
+
+        The sparse mass matrix stores factor-coordinate responses instead, the sparse-diagonal contact solve keeps its
+        rows out of the world buffers, and the sparse direct closure solve forms no response ``H^-1 J^T``.
+        """
+        return not (self._sparse_mass_matrix_active or self._sparse_diagonal_contact_solve or self._closure_ds_active)
 
     def _patch_row_arrays(self):
         """Yield ``(route, row_parent, row_mu, impulses)`` of each row family that can hold contact rows."""

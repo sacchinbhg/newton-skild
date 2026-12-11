@@ -354,10 +354,14 @@ def test_patch_keeps_the_static_coefficient_of_the_loaded_pad(test, device):
             np.testing.assert_allclose(_pad_breakaway(device, 0.3, rows), 0.75, rtol=0.03)
 
 
-def _speed_on_kinematic_platform(device, platform_mass, welded=False):
+def _speed_on_kinematic_platform(
+    device, platform_mass, welded=False, held=None, drive_mode="augmented", contact_response="immediate"
+):
     """Return the speed [m/s] of an 8 kg box 16 steps after it starts to slide at 0.9 m/s on a still platform.
 
-    The platform is a kinematic body, or with ``welded`` a body held to the world by a fixed joint.
+    The platform is a kinematic body, with ``welded`` a body held to the world by a fixed joint, or with ``held`` a
+    link on a ``"prismatic"`` joint along the contact normal or a ``"revolute"`` joint about it, held by a stiff
+    drive: either joint leaves the link free to move, but not along the box's slide.
     """
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     cfg = _config(MU_KINETIC, MU_STATIC)
@@ -366,6 +370,11 @@ def _speed_on_kinematic_platform(device, platform_mass, welded=False):
     if welded:
         platform = builder.add_link(mass=platform_mass, inertia=inertia)
         builder.add_articulation([builder.add_joint_fixed(parent=-1, child=platform)])
+    elif held is not None:
+        platform = builder.add_link(mass=platform_mass, inertia=inertia)
+        add_joint = builder.add_joint_prismatic if held == "prismatic" else builder.add_joint_revolute
+        joint = add_joint(parent=-1, child=platform, axis=(0.0, 0.0, 1.0), target_ke=1.0e7, target_kd=1.0e4)
+        builder.add_articulation([joint])
     else:
         platform = builder.add_body(mass=platform_mass, inertia=inertia, is_kinematic=True)
     builder.add_shape_box(platform, hx=5.0, hy=1.0, hz=0.05, cfg=cfg)
@@ -375,7 +384,9 @@ def _speed_on_kinematic_platform(device, platform_mass, welded=False):
     )
     builder.add_shape_box(box, hx=HALF, hy=HALF, hz=HALF, cfg=cfg)
     model = builder.finalize(device=device)
-    solver = SolverSteel(model, stick_slip_friction=True)
+    solver = SolverSteel(
+        model, stick_slip_friction=True, drive_mode=drive_mode, articulated_contact_response=contact_response
+    )
     pipeline = newton.CollisionPipeline(model)
     contacts = pipeline.contacts()
     state, next_state, control = model.state(), model.state(), model.control()
@@ -498,6 +509,509 @@ def test_slip_speed_counts_only_bodies_that_can_move(test, device):
     with test.subTest(support="free"):
         _speed, solver = _relative_speed_over_support(device, "free", 0.001)
         test.assertEqual(solver._stick_slip_mobile.numpy()[:2].tolist(), [1, 1])
+
+
+def test_held_platform_link_mass_does_not_change_sliding_friction(test, device):
+    """A link whose joints do not let it move along the slide adds nothing to the slip threshold, whatever its mass.
+
+    The threshold takes the pair's response to a tangential impulse from the friction rows. With the link's own
+    inverse mass, a 1 g platform raised the threshold so far that the sliding box kept its static bound: it slowed
+    to 0.508 m/s instead of about 0.69 m/s. A drive solved as rows gives the same result as a drive folded into the
+    mass matrix.
+    """
+    expected = 0.9 - MU_KINETIC * GRAVITY * 16 * DT
+    for held, drive_mode in (("prismatic", "augmented"), ("revolute", "augmented"), ("revolute", "rows")):
+        for platform_mass in (1000.0, 0.001):
+            with test.subTest(held=held, drive_mode=drive_mode, platform_mass=platform_mass):
+                speed = _speed_on_kinematic_platform(device, platform_mass, held=held, drive_mode=drive_mode)
+                np.testing.assert_allclose(speed, expected, rtol=0.03)
+
+
+def _slow_push_on_ramp(device, push, platform_mass=None):
+    """Return the downhill speed [m/s] of the 8 kg box 1 s after a push of ``push`` [m/s] from rest on the ramp.
+
+    The ramp is static, or with ``platform_mass`` a link held along its normal by a stiff drive. After the push the
+    static bound slows the box by 4.95 mm/s in a step; the anchors then release at ``push - 4.95 mm/s``, and the
+    threshold ``mu * load * w`` is 11.1 mm/s for ``w = 1/m``: a release below it keeps the static bound and the
+    box stops, a faster one starts the box sliding on the kinetic bound.
+    """
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    tilt = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), RAMP_ANGLE)
+    cfg = _config(MU_KINETIC, MU_STATIC)
+    if platform_mass is None:
+        builder.add_shape_box(-1, xform=wp.transform(wp.vec3(0.0), tilt), hx=5.0, hy=1.0, hz=0.05, cfg=cfg)
+    else:
+        inertia = wp.mat33(np.eye(3, dtype=np.float32) * platform_mass)
+        platform = builder.add_link(mass=platform_mass, inertia=inertia)
+        joint = builder.add_joint_prismatic(
+            parent=-1,
+            child=platform,
+            parent_xform=wp.transform(wp.vec3(0.0), tilt),
+            axis=(0.0, 0.0, 1.0),
+            target_ke=1.0e7,
+            target_kd=1.0e4,
+        )
+        builder.add_articulation([joint])
+        platform_cfg = _config(MU_KINETIC, MU_STATIC)
+        platform_cfg.density = 0.0
+        builder.add_shape_box(platform, hx=5.0, hy=1.0, hz=0.05, cfg=platform_cfg)
+    normal = wp.quat_rotate(tilt, wp.vec3(0.0, 0.0, 1.0))
+    box_cfg = _config(MU_KINETIC, MU_STATIC)
+    box_cfg.density = 0.0
+    box_inertia = wp.mat33(np.eye(3, dtype=np.float32) * (8.0 * 2.0 * HALF * HALF / 3.0))
+    box = builder.add_body(xform=wp.transform(normal * (0.05 + HALF), tilt), mass=8.0, inertia=box_inertia)
+    builder.add_shape_box(box, hx=HALF, hy=HALF, hz=HALF, cfg=box_cfg)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, stick_slip_friction=True)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state, next_state, control = model.state(), model.state(), model.control()
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    downhill = np.array(wp.quat_rotate(tilt, wp.vec3(1.0, 0.0, 0.0)))
+    start = model.joint_qd_start.numpy()[int(np.nonzero(model.joint_child.numpy() == box)[0][0])]
+    for step in range(300):
+        if step == 60:
+            joint_qd = state.joint_qd.numpy()
+            joint_qd[start : start + 3] = push * downhill
+            state.joint_qd.assign(joint_qd)
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        pipeline.collide(state, contacts)
+        solver.step(state, next_state, control, contacts, DT)
+        state, next_state = next_state, state
+    return float(np.dot(state.body_qd.numpy()[box, :3], downhill))
+
+
+def test_slow_push_on_a_held_ramp_link_is_decided_by_the_threshold(test, device):
+    """A push that releases the anchors below the threshold stops; one above it slides, on a link as on the ground.
+
+    The releases come at 8.6 and 17 mm/s against a threshold of 11.1 mm/s, so half or twice the right inverse mass
+    reverses one of the two outcomes. With the 1 g link's own inverse mass the faster push also stopped.
+    """
+    for platform_mass in (None, 0.001):
+        with test.subTest(platform_mass=platform_mass):
+            test.assertLess(abs(_slow_push_on_ramp(device, 0.0135, platform_mass)), 1.0e-3)
+            test.assertGreater(_slow_push_on_ramp(device, 0.022, platform_mass), 0.5)
+
+
+def _slip_inverse_masses(device, contact, joint=None):
+    """Return the slip inverse masses [1/kg] the solver used for the anchors of an 8 kg box sliding at 0.9 m/s.
+
+    ``contact`` is ``"face"``, ``"edge"`` or ``"corner"``; ``joint`` is ``None`` (a free body), ``"free"`` (a
+    floating-base articulation) or ``"planar"`` (a link that slides along x, lifts and pitches).
+    """
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.add_ground_plane(cfg=_config(MU_KINETIC, MU_STATIC))
+    rotation, height = wp.quat_identity(), HALF
+    if contact == "edge":
+        rotation, height = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.25 * math.pi), HALF * math.sqrt(2.0)
+    elif contact == "corner":
+        axis = wp.normalize(wp.vec3(1.0, -1.0, 0.0))
+        rotation, height = wp.quat_from_axis_angle(axis, math.acos(1.0 / math.sqrt(3.0))), HALF * math.sqrt(3.0)
+    xform = wp.transform(wp.vec3(0.0, 0.0, height), rotation)
+    inertia = wp.mat33(np.eye(3, dtype=np.float32) * (8.0 * 2.0 * HALF * HALF / 3.0))
+    if joint is None:
+        box = builder.add_body(xform=xform, mass=8.0, inertia=inertia)
+    else:
+        box = builder.add_link(xform=xform, mass=8.0, inertia=inertia)
+        if joint == "free":
+            builder.add_articulation([builder.add_joint_free(parent=-1, child=box)])
+        else:
+            dof = newton.ModelBuilder.JointDofConfig
+            planar = builder.add_joint_d6(
+                parent=-1,
+                child=box,
+                parent_xform=xform,
+                linear_axes=[dof(axis=newton.Axis.X), dof(axis=newton.Axis.Z)],
+                angular_axes=[dof(axis=newton.Axis.Y)],
+            )
+            builder.add_articulation([planar])
+    cfg = _config(MU_KINETIC, MU_STATIC)
+    cfg.density = 0.0
+    builder.add_shape_box(box, hx=HALF, hy=HALF, hz=HALF, cfg=cfg)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, stick_slip_friction=True)
+    solver._stick_slip_inverse_mass = wp.zeros(solver._friction_patches.capacity, dtype=float, device=device)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state, next_state, control = model.state(), model.state(), model.control()
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    for step in range(36):
+        if step == 30:
+            joint_qd = state.joint_qd.numpy()
+            joint_qd[model.joint_qd_start.numpy()[int(np.nonzero(model.joint_child.numpy() == box)[0][0])]] = 0.9
+            state.joint_qd.assign(joint_qd)
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+            solver._stick_slip_inverse_mass.zero_()
+        pipeline.collide(state, contacts)
+        solver.step(state, next_state, control, contacts, DT)
+        state, next_state = next_state, state
+    values = solver._stick_slip_inverse_mass.numpy()
+    return values[values != 0.0]
+
+
+def test_slip_inverse_mass_is_the_response_with_the_normals_held(test, device):
+    """On a face the slip inverse mass is 1/m for a free body, a floating base and a planar link alike.
+
+    On an edge the box is free to roll about it, so the response adds ``r^2 / I`` with ``r`` the edge's distance
+    from the center of mass: 1/8 + 0.02 / (0.16 / 3) = 0.5 1/kg.
+    """
+    for contact, joint, expected in (
+        ("face", None, 0.125),
+        ("face", "free", 0.125),
+        ("face", "planar", 0.125),
+        ("edge", None, 0.5),
+    ):
+        with test.subTest(contact=contact, joint=joint):
+            values = _slip_inverse_masses(device, contact, joint)
+            test.assertGreater(len(values), 0)
+            np.testing.assert_allclose(values, expected, rtol=0.01)
+
+
+def test_propagation_route_uses_the_bodies_inverse_masses(test, device):
+    """The documented fallback: the propagation route stores no rows for the threshold, so ``w`` is the sum of the
+    movable bodies' inverse masses (here 1/8 + 1/0.001 1/kg for the box and the 1 g platform link)."""
+    model_speed, used = _speed_on_held_platform_with_w(device, 0.001, "propagation")
+    np.testing.assert_allclose(used, 1.0 / 8.0 + 1.0 / 0.001, rtol=1.0e-4)
+    # The fallback keeps the old outcome there: the box keeps its static bound.
+    np.testing.assert_allclose(model_speed, 0.9 - MU_STATIC * GRAVITY * 16 * DT, rtol=0.03)
+
+
+def _speed_on_held_platform_with_w(device, platform_mass, contact_response):
+    """Return the box speed after 16 steps on a held platform link and the slip inverse masses the solver used."""
+    used = []
+    original = SolverSteel.step
+
+    def step(self, *args, **kwargs):
+        if self._stick_slip_inverse_mass.shape[0] == 0:
+            self._stick_slip_inverse_mass = wp.zeros(self._friction_patches.capacity, dtype=float, device=device)
+        result = original(self, *args, **kwargs)
+        values = self._stick_slip_inverse_mass.numpy()
+        used.extend(values[values != 0.0].tolist())
+        return result
+
+    SolverSteel.step = step
+    try:
+        speed = _speed_on_kinematic_platform(device, platform_mass, held="prismatic", contact_response=contact_response)
+    finally:
+        SolverSteel.step = original
+    return speed, np.asarray(used)
+
+
+def _gripper_slide(device):
+    """Return the object's speed [m/s] after each of 16 steps of a slide between two prismatic fingers.
+
+    A 0.5 kg object is held between two 0.05 kg fingers on prismatic joints along the contact normal, squeezed at
+    10 N each (``mu`` 0.4, ``mu_static`` 0.8: 7.99 N kinetic, 15.99 N static), without gravity. Once held, it is
+    set sliding at 0.2 m/s along the pads and pulled with 8 N. The object leaves the pads later, so only 16 steps
+    are used.
+    """
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.4, mu_static=0.8, density=0.0)
+    half = 0.015
+    inertia = wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-4)
+    part = builder.add_body(xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()), mass=0.5, inertia=inertia)
+    builder.add_shape_box(part, hx=half, hy=0.015, hz=0.04, cfg=cfg)
+    palm_xform = wp.transform((0.0, 0.0, 0.2), wp.quat_identity())
+    link_inertia = wp.mat33(np.eye(3, dtype=np.float32) * 5.0e-6)
+    palm = builder.add_link(xform=palm_xform, mass=0.1, inertia=link_inertia)
+    joints = [builder.add_joint_fixed(parent=-1, child=palm, parent_xform=palm_xform)]
+    for sign in (-1.0, 1.0):
+        x = sign * (half + 0.005)
+        finger = builder.add_link(
+            xform=wp.transform((x, 0.0, 0.1), wp.quat_identity()), mass=0.05, inertia=link_inertia
+        )
+        joints.append(
+            builder.add_joint_prismatic(
+                parent=palm,
+                child=finger,
+                axis=(-sign, 0.0, 0.0),
+                parent_xform=wp.transform((x, 0.0, -0.1), wp.quat_identity()),
+                target_kd=20.0,
+                limit_lower=-0.01,
+                limit_upper=0.01,
+            )
+        )
+        builder.add_shape_box(finger, hx=0.005, hy=0.012, hz=0.012, cfg=cfg)
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device)
+    # The fingers' limits stay unenforced, as in the pinch test.
+    solver = SolverSteel(model, stick_slip_friction=True, enable_joint_limits=False)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state, next_state, control = model.state(), model.state(), model.control()
+    squeeze = np.zeros(model.joint_dof_count, dtype=np.float32)
+    squeeze[model.joint_qd_start.numpy()[joints[1:]]] = 10.0
+    control.joint_f.assign(squeeze)
+    for _ in range(120):  # close the fingers
+        pipeline.collide(state, contacts)
+        solver.step(state, next_state, control, contacts, DT)
+        state, next_state = next_state, state
+    part_qd = model.joint_qd_start.numpy()[int(np.nonzero(model.joint_child.numpy() == part)[0][0])]
+    joint_qd = state.joint_qd.numpy()
+    joint_qd[part_qd + 2] = -0.2
+    state.joint_qd.assign(joint_qd)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    pull = np.zeros((model.body_count, 6), dtype=np.float32)
+    pull[part, 2] = -8.0
+    speeds = []
+    for _ in range(16):
+        state.body_f.assign(pull)
+        pipeline.collide(state, contacts)
+        solver.step(state, next_state, control, contacts, DT)
+        state, next_state = next_state, state
+        speeds.append(-float(state.body_qd.numpy()[part, 2]))
+    return np.asarray(speeds)
+
+
+def test_gripper_object_slides_on_the_kinetic_bound(test, device):
+    """An object pulled along two prismatic fingers keeps sliding: the fingers cannot move along the slide.
+
+    With the fingers' own inverse mass in the slip speed, every release looked like creep, the object kept the
+    static bound (15.99 N against the 8 N pull) and stopped within 1 mm. The friction rows' response leaves the
+    fingers out, so the object slides on the kinetic bound (7.99 N), at 0.133 m/s after 16 steps.
+    """
+    speeds = _gripper_slide(device)
+    test.assertGreater(speeds[-1], 0.1)
+    test.assertLess(speeds[-1], 0.2)
+
+
+def _arm_with_box(device, worlds=1):
+    """A 2-link revolute arm (joints about z, a coupled mass matrix) whose end link is a plate, and an 8 kg box on it."""
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    cfg = _config(MU_KINETIC, MU_STATIC)
+    cfg.density = 0.0
+    parent, joints = -1, []
+    for k in range(2):
+        link = world.add_link(
+            xform=wp.transform((0.3 * k, 0.0, 0.0), wp.quat_identity()),
+            mass=0.5,
+            inertia=wp.mat33(np.eye(3, dtype=np.float32) * 0.01),
+        )
+        joints.append(
+            world.add_joint_revolute(
+                parent=parent,
+                child=link,
+                axis=(0.0, 0.0, 1.0),
+                parent_xform=wp.transform((0.3 if parent >= 0 else 0.0, 0.0, 0.0), wp.quat_identity()),
+                target_ke=50.0,
+                target_kd=5.0,
+            )
+        )
+        parent = link
+    world.add_articulation(joints)
+    world.add_shape_box(
+        parent, xform=wp.transform((0.6, 0.0, 0.0), wp.quat_identity()), hx=0.5, hy=0.5, hz=0.05, cfg=cfg
+    )
+    box_inertia = wp.mat33(np.eye(3, dtype=np.float32) * (8.0 * 2.0 * HALF * HALF / 3.0))
+    box = world.add_body(xform=wp.transform(wp.vec3(0.9, 0.0, 0.15), wp.quat_identity()), mass=8.0, inertia=box_inertia)
+    world.add_shape_box(box, hx=HALF, hy=HALF, hz=HALF, cfg=cfg)
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, worlds, spacing=(3.0, 3.0, 0.0))
+    return builder.finalize(device=device), box
+
+
+def test_coupled_arm_response_enters_the_slip_inverse_mass(test, device):
+    """A box sliding across the plate of a light 2-link arm: the arm's coupled response enters ``w``.
+
+    On CUDA this world was solved by the fused pair solve, whose world buffers lack the pair's response; ``w`` then
+    came out as the box's 1/m alone. With the option on the world stays with the general sweep.
+    """
+    model, box = _arm_with_box(device)
+    solver = SolverSteel(model, stick_slip_friction=True)
+    solver._stick_slip_inverse_mass = wp.zeros(solver._friction_patches.capacity, dtype=float, device=device)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state, next_state, control = model.state(), model.state(), model.control()
+    joint_qd = state.joint_qd.numpy()
+    joint_qd[model.joint_qd_start.numpy()[int(np.nonzero(model.joint_child.numpy() == box)[0][0])] + 1] = 0.9
+    state.joint_qd.assign(joint_qd)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    values = []
+    for _ in range(3):
+        pipeline.collide(state, contacts)
+        solver.step(state, next_state, control, contacts, DT)
+        state, next_state = next_state, state
+        test.assertEqual(int(solver._local_solve_owner.numpy()[0]), 0)
+        step_values = solver._stick_slip_inverse_mass.numpy()
+        values.extend(step_values[step_values != 0.0].tolist())
+    test.assertGreater(len(values), 0)
+    # The 0.5 kg links add far more than the box's 0.125 1/kg on some anchors.
+    test.assertGreater(max(values), 1.0)
+
+
+def test_captured_step_with_stick_slip_friction(test, device):
+    """A step captured before any eager step replays with stick-slip friction on."""
+    model, _box = _arm_with_box(device, worlds=4)
+    solver = SolverSteel(model, stick_slip_friction=True)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state, next_state, control = model.state(), model.state(), model.control()
+    with wp.ScopedCapture(device) as capture:
+        pipeline.collide(state, contacts)
+        solver.step(state, next_state, control, contacts, DT)
+    for _ in range(8):
+        wp.capture_launch(capture.graph)
+    test.assertTrue(np.isfinite(next_state.body_q.numpy()).all())
+
+
+def _rotation(q):
+    x, y, z, w = q[3:7]
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]
+    )
+
+
+def test_slip_inverse_mass_matches_a_numpy_reference(test, device):
+    """The slip inverse mass of a box sliding across a 2-link arm's plate equals a NumPy Schur complement.
+
+    The reference builds ``W = J H^-1 J^T`` from scratch at the step's start pose: the arm's 2x2 mass matrix (link
+    centers on their joint axes, ``Izz`` 0.01, no drives, armature from the model), the box's inverse mass and
+    inertia, and each row's direction and point (the anchors' tangent rows along the slip, every region member's
+    normal row). It holds the normals, takes the anchor's mean over the region's anchors and compares with the value
+    the kernel used. The value depends on the anchors and the slip direction, which differ between devices.
+    """
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    cfg = _config(MU_KINETIC, MU_STATIC)
+    cfg.density = 0.0
+    parent, joints, links = -1, [], []
+    for k in range(2):
+        link = builder.add_link(
+            xform=wp.transform((0.3 * k, 0.0, 0.0), wp.quat_identity()),
+            mass=0.5,
+            inertia=wp.mat33(np.eye(3, dtype=np.float32) * 0.01),
+        )
+        parent_xform = wp.transform((0.3 if parent >= 0 else 0.0, 0.0, 0.0), wp.quat_identity())
+        joints.append(
+            builder.add_joint_revolute(parent=parent, child=link, axis=(0.0, 0.0, 1.0), parent_xform=parent_xform)
+        )
+        parent = link
+        links.append(link)
+    builder.add_articulation(joints)
+    builder.add_shape_box(
+        parent, xform=wp.transform((0.6, 0.0, 0.0), wp.quat_identity()), hx=0.5, hy=0.5, hz=0.05, cfg=cfg
+    )
+    box_izz = 8.0 * 2.0 * HALF * HALF / 3.0
+    box = builder.add_body(
+        xform=wp.transform(wp.vec3(0.9, 0.0, 0.15), wp.quat_identity()),
+        mass=8.0,
+        inertia=wp.mat33(np.eye(3, dtype=np.float32) * box_izz),
+    )
+    builder.add_shape_box(box, hx=HALF, hy=HALF, hz=HALF, cfg=cfg)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, stick_slip_friction=True)
+    solver._stick_slip_inverse_mass = wp.zeros(solver._friction_patches.capacity, dtype=float, device=device)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state, next_state, control = model.state(), model.state(), model.control()
+    joint_qd = state.joint_qd.numpy()
+    joint_qd[model.joint_qd_start.numpy()[int(np.nonzero(model.joint_child.numpy() == box)[0][0])] + 1] = 0.9
+    state.joint_qd.assign(joint_qd)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    q_in = state.body_q.numpy().copy()
+    pipeline.collide(state, contacts)
+    solver.step(state, next_state, control, contacts, DT)
+
+    used = solver._stick_slip_inverse_mass.numpy()
+    frame, view = solver._friction_patches.current, solver._friction_patches.view
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    next_contact, weight = view.next_contact.numpy(), view.weight.numpy()
+    body_a, body_b, normal = frame.body_a.numpy(), frame.body_b.numpy(), frame.normal.numpy()
+    anchor_a, anchor_b = frame.anchor_a.numpy(), frame.anchor_b.numpy()
+    surface_a, surface_b = frame.surface_a.numpy(), frame.surface_b.numpy()
+    q_out, qd_out, com = next_state.body_q.numpy(), next_state.body_qd.numpy(), model.body_com.numpy()
+    joint2 = q_in[links[1], :3]
+    mass_matrix = np.array([[0.02 + 0.5 * (joint2[0] ** 2 + joint2[1] ** 2), 0.01], [0.01, 0.01]])
+    mass_matrix += np.diag(model.joint_armature.numpy()[:2])
+    arm_inverse = np.linalg.inv(mass_matrix)
+    axis = np.array([0.0, 0.0, 1.0])
+    box_center = q_in[box, :3] + _rotation(q_in[box]) @ com[box]
+
+    def row(point, direction):
+        arm = np.array(
+            [direction @ np.cross(axis, point - q_in[links[0], :3]), direction @ np.cross(axis, point - joint2)]
+        )
+        return arm, direction, np.cross(point - box_center, direction)
+
+    def entry(row_i, row_j):
+        return row_i[0] @ arm_inverse @ row_j[0] + row_i[1] @ row_j[1] / 8.0 + row_i[2] @ row_j[2] / box_izz
+
+    def box_point(contact, anchor):
+        on_a = body_a[contact] == box
+        local = (anchor_a if on_a else anchor_b)[contact] if anchor else (surface_a if on_a else surface_b)[contact]
+        return q_in[box, :3] + _rotation(q_in[box]) @ local
+
+    def point_velocity(body, local):
+        if body < 0:
+            return np.zeros(3)
+        return qd_out[body, :3] + np.cross(qd_out[body, 3:], _rotation(q_out[body]) @ (local - com[body]))
+
+    checked = 0
+    for contact in range(count):
+        if used[contact] == 0.0:
+            continue
+        members, member = [contact], next_contact[contact]
+        while member >= 0 and member != contact:
+            members.append(member)
+            member = next_contact[member]
+        anchors = [member for member in members if weight[member] > 0.0]
+        slip = point_velocity(body_a[contact], anchor_a[contact]) - point_velocity(body_b[contact], anchor_b[contact])
+        slip -= normal[contact] * (slip @ normal[contact])
+        slip /= np.linalg.norm(slip)
+        tangents = [row(box_point(anchor, True), slip) for anchor in anchors]
+        normals = [row(box_point(member, False), normal[member]) for member in members]
+        w_tt = np.array([[entry(i, j) for j in tangents] for i in tangents])
+        w_tn = np.array([[entry(i, j) for j in normals] for i in tangents])
+        w_nn = np.array([[entry(i, j) for j in normals] for i in normals])
+        schur = w_tt - w_tn @ np.linalg.pinv(w_nn, rcond=1.0e-6) @ w_tn.T
+        reference = float(np.mean(schur[anchors.index(contact)]))
+        np.testing.assert_allclose(used[contact], reference, rtol=1.0e-3)
+        checked += 1
+    test.assertGreater(checked, 0)
+
+
+def test_flipped_contacts_give_the_same_slip_inverse_mass(test, device):
+    """A contact whose shape order is the reverse of its body order (the box's shape added after the platform's) is
+    flipped; its tangent rows act along the basis of -n. The slip inverse mass and the slide are unchanged."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    cfg = _config(MU_KINETIC, MU_STATIC)
+    cfg.density = 0.0
+    box_inertia = wp.mat33(np.eye(3, dtype=np.float32) * (8.0 * 2.0 * HALF * HALF / 3.0))
+    box = builder.add_body(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 0.05 + HALF), wp.quat_identity()), mass=8.0, inertia=box_inertia
+    )
+    platform = builder.add_link(mass=0.001, inertia=wp.mat33(np.eye(3, dtype=np.float32) * 0.001))
+    joint = builder.add_joint_prismatic(
+        parent=-1, child=platform, axis=(0.0, 0.0, 1.0), target_ke=1.0e7, target_kd=1.0e4
+    )
+    builder.add_articulation([joint])
+    builder.add_shape_box(platform, hx=5.0, hy=1.0, hz=0.05, cfg=cfg)
+    builder.add_shape_box(box, hx=HALF, hy=HALF, hz=HALF, cfg=cfg)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, stick_slip_friction=True)
+    solver._stick_slip_inverse_mass = wp.zeros(solver._friction_patches.capacity, dtype=float, device=device)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state, next_state, control = model.state(), model.state(), model.control()
+    joint_qd = state.joint_qd.numpy()
+    joint_qd[model.joint_qd_start.numpy()[int(np.nonzero(model.joint_child.numpy() == box)[0][0])]] = 0.9
+    state.joint_qd.assign(joint_qd)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    used, flipped = [], 0
+    for _ in range(16):
+        pipeline.collide(state, contacts)
+        solver.step(state, next_state, control, contacts, DT)
+        state, next_state = next_state, state
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        flipped += int(solver._friction_patches.current.flipped.numpy()[:count].sum())
+        values = solver._stick_slip_inverse_mass.numpy()
+        used.extend(values[values != 0.0].tolist())
+    test.assertGreater(flipped, 0)
+    np.testing.assert_allclose(used, 0.125, rtol=0.01)
+    np.testing.assert_allclose(state.body_qd.numpy()[box, 0], 0.9 - MU_KINETIC * GRAVITY * 16 * DT, rtol=0.03)
 
 
 def _stale_static_rows(device, rows):
@@ -718,11 +1232,21 @@ for _fn in (
     test_frictionless_pair_stays_frictionless,
     test_welded_platform_mass_does_not_change_sliding_friction,
     test_slip_speed_counts_only_bodies_that_can_move,
+    test_held_platform_link_mass_does_not_change_sliding_friction,
+    test_slow_push_on_a_held_ramp_link_is_decided_by_the_threshold,
+    test_slip_inverse_mass_is_the_response_with_the_normals_held,
+    test_gripper_object_slides_on_the_kinetic_bound,
+    test_slip_inverse_mass_matches_a_numpy_reference,
+    test_flipped_contacts_give_the_same_slip_inverse_mass,
+    test_propagation_route_uses_the_bodies_inverse_masses,
     test_stale_static_coefficients_below_mu_share_a_patch,
     test_static_share_survives_an_underflowed_kinetic_share,
     test_static_coefficients_are_stored_only_with_the_option,
 ):
     add_function_test(TestSteelStickSlipFriction, _fn.__name__, _fn, devices=get_test_devices())
+
+for _fn in (test_coupled_arm_response_enters_the_slip_inverse_mass, test_captured_step_with_stick_slip_friction):
+    add_function_test(TestSteelStickSlipFriction, _fn.__name__, _fn, devices=get_cuda_test_devices())
 
 add_function_test(
     TestSteelStickSlipFriction,
