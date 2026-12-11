@@ -649,7 +649,8 @@ def _pinch_drop(device, load, **options):
     builder.add_articulation(joints)
     model = builder.finalize(device=device)
     pipeline = newton.CollisionPipeline(model)
-    solver = SolverSteel(model, **options)
+    # The pads' joint limits only bound the builder's joints; the test does not use them.
+    solver = SolverSteel(model, enable_joint_limits=False, **options)
     contacts = pipeline.contacts()
     state_0, state_1, control = model.state(), model.state(), model.control()
     squeeze = np.zeros(model.joint_dof_count, dtype=np.float32)
