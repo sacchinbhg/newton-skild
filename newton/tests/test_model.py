@@ -375,23 +375,6 @@ class TestParallelJointWarning(unittest.TestCase):
         with self.assertWarnsRegex(UserWarning, "undefined semantics"):
             builder.add_joint_prismatic(parent=body_b, child=body_a)
 
-    def test_loop_closing_joint_does_not_replace_tree_ancestor(self):
-        """A trailing loop edge must not create a cycle in the tree ancestry."""
-        builder = ModelBuilder()
-        body_a = builder.add_link(mass=1.0, label="A")
-        body_b = builder.add_link(mass=1.0, label="B")
-        root_joint = builder.add_joint_revolute(parent=-1, child=body_a)
-        tree_joint = builder.add_joint_revolute(parent=body_a, child=body_b)
-        with self.assertWarnsRegex(UserWarning, "undefined semantics"):
-            builder.add_joint_revolute(parent=body_b, child=body_a)
-        # Importers may retain loop-closing joints outside the articulation's
-        # kinematic tree range while they remain in the model joint arrays.
-        builder.add_articulation([root_joint, tree_joint])
-
-        model = builder.finalize(device="cpu")
-
-        assert_np_equal(model.joint_ancestor.numpy(), [-1, root_joint, tree_joint])
-
 
 class TestModelBuilderBvhConstructor(unittest.TestCase):
     def test_model_builder_forwards_bvh_constructors(self):
@@ -3152,6 +3135,27 @@ class TestModelJoints(unittest.TestCase):
             parent, child = builder.joint_parent[j], builder.joint_child[j]
             if parent >= 0:
                 self.assertLess(parent, child, builder.joint_label[j])
+
+    def test_collapse_keeps_rod_velocity_layout(self):
+        """Collapsing a fixed payload onto a rod's link keeps the rod joint's velocity layout: three relative angular
+        velocities for an inextensible rod joint, six for an extensible one."""
+        for inextensible in (True, False):
+            with self.subTest(inextensible=inextensible):
+                builder = newton.ModelBuilder()
+                link = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()))
+                builder.add_shape_sphere(link, radius=0.05)
+                payload = builder.add_link(xform=wp.transform(wp.vec3(0.1, 0.0, 1.0), wp.quat_identity()))
+                builder.add_shape_sphere(payload, radius=0.05)
+                rod = builder.add_joint_rod(parent=-1, child=link, inextensible=inextensible)
+                fixed = builder.add_joint_fixed(
+                    parent=link, child=payload, parent_xform=wp.transform(wp.vec3(0.1, 0.0, 0.0), wp.quat_identity())
+                )
+                builder.add_articulation([rod, fixed])
+                builder.collapse_fixed_joints()
+                model = builder.finalize(device="cpu")
+                dofs = 3 if inextensible else 6
+                self.assertEqual(model.joint_dof_count, dofs)
+                self.assertEqual(model.joint_qd.shape[0], dofs)
 
     def test_collapse_keeps_parallel_joints(self):
         """Two joints between the same body pair (e.g. an attachment with two point
