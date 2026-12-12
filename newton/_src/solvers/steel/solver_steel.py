@@ -1633,9 +1633,9 @@ def _use_mfgs_torsion_links(
     velocity_limit_units: bool = False,
     stream_mf_lambda: bool = False,
 ) -> bool:
-    """Select the linked contact-torsion sweep when its row lists fit the static shared-memory bound.
+    """Keep the contact-torsion row lists in shared memory when they fit the static shared-memory bound.
 
-    Otherwise the sweep scans every dense row for torsion groups, with identical results.
+    Otherwise the lists live in global memory, with identical results.
     """
     block_bytes = _mfgs_block_shared_bytes(
         max_constraints,
@@ -1981,7 +1981,9 @@ class SolverSteel(SolverBase, CouplingInterface):
       Imported MJCF ``dampratio`` position drives are resolved at construction into zero
       entries of :attr:`~newton.Model.joint_target_kd`, as :class:`~newton.solvers.SolverMuJoCo`
       does, from the joint-space inertia at MuJoCo's ``qpos0`` with kinematic DOFs held fixed.
-      :attr:`~newton.Model.joint_armature` is applied. Positive passive
+      :attr:`~newton.Model.joint_armature` is applied. At construction, the solver also reflects
+      imported MJCF joint actuator armature through the squared gear ratio on PRISMATIC,
+      REVOLUTE and individual D6 axes. Positive passive
       :attr:`~newton.Model.joint_damping` on PRISMATIC, REVOLUTE, BALL and D6 DOFs is
       integrated implicitly by adding ``dt * damping`` to the mass diagonal in either
       drive mode. Passive damping is independent of drive targets and effort limits.
@@ -2216,7 +2218,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         every articulation report zero.
 
         Like :class:`~newton.solvers.SolverMuJoCo`, the reconstruction uses the bodies' rigid mass
-        and inertia, not :attr:`~newton.Model.joint_armature`. For a dynamic DOF the wrench
+        and inertia, excluding joint and reflected actuator armature. For a dynamic DOF the wrench
         projected onto the joint's motion subspace is therefore its generalized load
         (:attr:`~newton.Control.joint_f`, explicit passive spring forces, passive damping and
         joint-space rows) less ``armature * qdd``. Positive passive damping on PRISMATIC,
@@ -4038,7 +4040,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._model_plan.prescribed_articulation, dtype=wp.int32, device=model.device
         )
         self._has_prescribed_response = bool(np.any(self._model_plan.prescribed_articulation != 0))
-        self._resolve_joint_target_dampratio()
+        self._initialize_joint_actuators()
         self._refresh_body_prescribed()
         # A body variant row can take a surface-velocity mesh after construction.
         self._has_surface_velocity = any(
@@ -4846,8 +4848,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         """The model's per-shape torsion radius [m], or ``None`` when it is not registered."""
         return self._namespaced_attribute("min_torsional_patch_radius")
 
-    def _resolve_joint_target_dampratio(self) -> None:
-        """Write imported MJCF ``dampratio`` drives into zero entries of ``model.joint_target_kd``.
+    def _initialize_joint_actuators(self) -> None:
+        """Collect reflected armature and resolve imported MJCF ``dampratio`` drives.
 
         The MJCF importer keeps a position actuator's ``dampratio`` unresolved, as a positive
         ``model.mujoco.actuator_biasprm[:, 2]``. Like MuJoCo's compiler and :class:`~newton.solvers.SolverMuJoCo`,
@@ -4859,11 +4861,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         model = self.model
         attrs = getattr(model, "mujoco", None)
         row_count = int(model.custom_frequency_counts.get("mujoco:actuator", 0))
+        self._actuator_armature = None
         biasprm_array = getattr(attrs, "actuator_biasprm", None)
         if row_count == 0 or biasprm_array is None:
             return
         biasprm = biasprm_array.numpy()
-        if not np.any(biasprm[:, 2] > 0.0):
+        actuator_armature = getattr(attrs, "actuator_armature", None)
+        armature = actuator_armature.numpy() if actuator_armature is not None else None
+        has_armature = armature is not None and np.any(armature != 0.0)
+        if not has_armature and not np.any(biasprm[:, 2] > 0.0):
             return
 
         from ..mujoco.solver_mujoco import SolverMuJoCo  # noqa: PLC0415
@@ -4874,11 +4880,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         trnid = attrs.actuator_trnid.numpy()
         ctrl_type = attrs.ctrl_type.numpy() if getattr(attrs, "ctrl_type", None) is not None else None
         joint_qd_start = model.joint_qd_start.numpy()
-        mode = model.joint_target_mode.numpy()
-        ke = model.joint_target_ke.numpy().astype(np.float64)
-        kd = model.joint_target_kd.numpy()
-        kinematic = self._kinematic_dof_mask_host
-
         # SolverMuJoCo rebuilds at most one position and one velocity target per DOF, using the last source row.
         targets: dict[tuple[int, bool], int] = {}
         for row in np.flatnonzero(
@@ -4896,31 +4897,30 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Position-like actuators only (gain kp, bias -kp), as MuJoCo's compiler requires.
             if not velocity and ratio > 0.0 and abs(kp + float(biasprm[row, 1])) <= 1e-12 * max(1.0, abs(kp)):
                 drives.append((row, dof, ratio))
-        if not drives:
+        if not drives and not has_armature:
             return
 
-        articulation_start = model.articulation_start.numpy()
-        tree_end = self._model_plan.articulation_joint_end
-        joint_articulation = model.joint_articulation.numpy()
-        joint_label = list(getattr(model, "joint_label", None) or ())
-        # MuJoCo's qpos0: each joint at its reference (zero coordinates, identity ball), free roots where they are.
-        # A free root's pose does not change the inertia its descendants' DOFs see.
         joint_type = model.joint_type.numpy()
-        joint_q_start = model.joint_q_start.numpy()
-        q0 = model.joint_q.numpy().copy()
-        for joint in range(model.joint_count):
-            if joint_type[joint] in (JointType.FREE, JointType.DISTANCE):
-                continue
-            q = slice(int(joint_q_start[joint]), int(joint_q_start[joint + 1]))
-            q0[q] = (0.0, 0.0, 0.0, 1.0) if joint_type[joint] == JointType.BALL else 0.0
-        state = model.state()
-        eval_fk(model, wp.array(q0, dtype=float, device=model.device), model.joint_qd, state)
-        mass_matrix = eval_mass_matrix(model, state).numpy().astype(np.float64)
-        # eval_mass_matrix includes joint armature. Each joint actuator also contributes gear² times its armature
-        # before inversion, even when another joint in the same articulation is the one with a damping ratio.
-        actuator_armature = getattr(attrs, "actuator_armature", None)
-        if actuator_armature is not None:
-            armature = actuator_armature.numpy()
+        joint_articulation = model.joint_articulation.numpy()
+        articulation_start = model.articulation_start.numpy()
+        if drives:
+            # MuJoCo's qpos0: each joint at its reference (zero coordinates, identity ball), free roots where they are.
+            # A free root's pose does not change the inertia its descendants' DOFs see.
+            joint_q_start = model.joint_q_start.numpy()
+            q0 = model.joint_q.numpy().copy()
+            for joint in range(model.joint_count):
+                if joint_type[joint] in (JointType.FREE, JointType.DISTANCE):
+                    continue
+                q = slice(int(joint_q_start[joint]), int(joint_q_start[joint + 1]))
+                q0[q] = (0.0, 0.0, 0.0, 1.0) if joint_type[joint] == JointType.BALL else 0.0
+            state = model.state()
+            eval_fk(model, wp.array(q0, dtype=float, device=model.device), model.joint_qd, state)
+            mass_matrix = eval_mass_matrix(model, state).numpy().astype(np.float64)
+
+        # Use the same joint transmission rows for the reference inertia and the step.
+        # Keep this contribution separate so joint armature edits and other solvers see the original model.
+        if has_armature:
+            reflected = np.zeros(model.joint_dof_count, dtype=np.float64)
             gear_array = getattr(attrs, "actuator_gear", None)
             gear = gear_array.numpy()[:, 0] if gear_array is not None else None
             active_target_rows = set(targets.values())
@@ -4940,14 +4940,33 @@ class SolverSteel(SolverBase, CouplingInterface):
                 end = (
                     int(joint_qd_start[joint + 1]) if joint_type[joint] in (JointType.BALL, JointType.FREE) else dof + 1
                 )
-                indices = np.arange(dof, end) - joint_qd_start[articulation_start[art]]
-                # The MJCF importer already folds scalar joint-target gear into armature and sets its gear to one.
-                mass_matrix[art, indices, indices] += float(armature[row]) * (
-                    float(gear[row]) ** 2 if gear is not None else 1.0
-                )
+                # The importer folds scalar joint-target gear into armature and sets its gear to one.
+                inertia = float(armature[row]) * (float(gear[row]) ** 2 if gear is not None else 1.0)
+                if joint_type[joint] in (JointType.PRISMATIC, JointType.REVOLUTE, JointType.D6):
+                    reflected[dof] += inertia
+                if drives:
+                    indices = np.arange(dof, end) - joint_qd_start[articulation_start[art]]
+                    mass_matrix[art, indices, indices] += inertia
+            if np.any(reflected):
+                self._actuator_armature = wp.array(reflected, dtype=float, device=model.device)
+
+        if not drives:
+            return
+        tree_end = self._model_plan.articulation_joint_end
+        joint_label = list(getattr(model, "joint_label", None) or ())
+        mode = model.joint_target_mode.numpy()
+        ke = model.joint_target_ke.numpy().astype(np.float64)
+        kd = model.joint_target_kd.numpy()
+        kinematic = self._kinematic_dof_mask_host
+
         # Per articulation: its first DOF and the diagonal of the inverse inertia over dynamic DOFs.
         inverse_weight: dict[int, tuple[int, np.ndarray]] = {}
 
+        # On CPU numpy() aliases the model. Stage both outputs until every drive has validated
+        # so a singular articulation cannot consume an earlier world's damping ratio.
+        if model.device.is_cpu:
+            kd = kd.copy()
+            biasprm = biasprm.copy()
         for row, base_dof, ratio in drives:
             joint = int(np.searchsorted(joint_qd_start, base_dof, side="right")) - 1
             name = joint_label[joint] if joint < len(joint_label) else f"joint {joint}"
@@ -5058,7 +5077,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             wp.launch(
                 compute_effective_joint_armature,
                 model.joint_dof_count,
-                inputs=[model.joint_armature, self._kinematic_dof_mask],
+                inputs=[model.joint_armature, self._actuator_armature, self._kinematic_dof_mask],
                 outputs=[self._joint_armature_device],
                 device=model.device,
             )
@@ -9474,6 +9493,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._pgs_solve_mf_gs_kernels = {}
         self._mfgs_pair_cache = False
         self._mfgs_torsion_links = False
+        self._mfgs_torsion_link_rows = None
         self._init_propagation_kernels(model)
         triples = self._sparse_diagonal_contact_triples
         self._mark_independent_sparse_contact_candidates_kernel = (
@@ -9539,11 +9559,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 **mfgs_rows,
             }
             mfgs_residency = {"world_count": self._world_count, "sm_count": int(getattr(model.device, "sm_count", 0))}
-            # The lists come first: without them each torsion row rescans every dense row, a cost that grows with
-            # contacts. The pair cache is added only if every world stays resident beside them.
+            # Shared lists come first; the pair cache is added only if every world stays resident beside them.
             self._mfgs_torsion_links = self._contact_torsion_enabled and _use_mfgs_torsion_links(
                 *mfgs_shape, **mfgs_metadata, pair_cache=False
             )
+            global_torsion_links = self._contact_torsion_enabled and not self._mfgs_torsion_links
+            if global_torsion_links and model.device.is_cuda:
+                self._mfgs_torsion_link_rows = wp.empty(
+                    (self._world_count, 2 * self._articulation_constraint_max), dtype=wp.int32, device=model.device
+                )
             # The cache's prologue runs once per launch, so it pays off only when a launch runs several sweeps.
             self._mfgs_pair_cache = (
                 self._friction_mode == "fixed_normal"
@@ -9576,7 +9600,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 articulated_rolling=self._articulated_rolling,
                 pair_cache=self._mfgs_pair_cache,
                 stream_mf_lambda=self._mfgs_stream_mf_lambda,
-                torsion_links=self._mfgs_torsion_links,
+                torsion_links=self._contact_torsion_enabled,
+                global_torsion_links=global_torsion_links,
                 nesterov_momentum=self._nesterov_momentum,
                 symmetric_momentum=self._symmetric_momentum,
             )
@@ -10838,17 +10863,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                     freeze_drive_rows=freeze_drive_rows,
                 )
             wp.copy(self._qd_work, self._v_out_snap)
+            # Integration can overwrite the input velocity. Reuse the consumed position-solve
+            # snapshot for the final acceleration and free-root transport on in-place steps.
+            start_qd = state_in.joint_qd
+            if start_qd.ptr == state_out.joint_qd.ptr:
+                wp.copy(self._v_out_snap, start_qd)
+                start_qd = self._v_out_snap
             self._integrate(state_in, state_aug, state_out, dt, self._qd_work)
             wp.launch(
                 update_qdd_from_velocity,
                 dim=model.joint_dof_count,
-                inputs=[state_in.joint_qd, self._kinematic_dof_mask, 1.0 / dt, self._dynamics_dof_active],
+                inputs=[start_qd, self._kinematic_dof_mask, 1.0 / dt, self._dynamics_dof_active],
                 outputs=[self._v_out, state_aug._joint_qdd],
                 device=model.device,
             )
             if computed_parent_f is not None:
                 # Measure the wrench from the final velocity, transport-corrected as _integrate does.
-                self._remove_free_root_transport(state_in, state_aug)
+                self._remove_free_root_transport(start_qd, state_aug)
             if self._free_root_joint_count:
                 # The integrator damped the position-solve velocity; damp the published one alike.
                 wp.launch(
@@ -11094,7 +11125,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._rod_material.integrate(self, state_in, state_aug, state_out, velocity, dt)
             return
         # Invert the free-root transport of the integrator so it realizes the solved velocity.
-        self._remove_free_root_transport(state_in, state_aug)
+        self._remove_free_root_transport(state_in.joint_qd, state_aug)
         wp.launch(
             kernel=integrate_generalized_joints,
             dim=model.joint_count,
@@ -11123,7 +11154,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._rod_material is not None and self._rod_material.world_twists:
             self._rod_material.integrate(self, state_in, state_aug, state_out, velocity, dt)
 
-    def _remove_free_root_transport(self, state_in: State, state_aug: State) -> None:
+    def _remove_free_root_transport(self, start_qd: wp.array[float], state_aug: State) -> None:
         """Remove the integrator's free-root transport term from ``joint_qdd``."""
         if not self._free_root_joint_count:
             return
@@ -11135,7 +11166,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._free_root_joint_indices,
                 model.joint_qd_start,
                 self._kinematic_joint_mask,
-                state_in.joint_qd,
+                start_qd,
                 self._dynamics_joint_active,
             ],
             outputs=[state_aug._joint_qdd],
@@ -17777,6 +17808,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             dim=[self._world_count],
             inputs=[
                 *owner,
+                self._mfgs_torsion_link_rows,
                 *self._mf_gs_inputs(self._rhs if rhs is None else rhs),
                 int(iterations),
                 self._relaxation,
@@ -18404,6 +18436,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._paired_factor_coordinates
             and not self._sparse_mass_matrix_active
             and not self._sparse_diagonal_contact_solve
+            # Its row passes take no global torsion lists.
+            and self._mfgs_torsion_link_rows is None
             and bool(self._kernel_overrides.get("propagation_latency_fused", True))
             and 0 < self._world_count <= model.device.sm_count
             # Ordered (deterministic) rows step the momentum in row order, which the loop does not.
@@ -21816,6 +21850,7 @@ def _get_pgs_solve_mf_gs_kernel(
     pair_cache: bool = False,
     stream_mf_lambda: bool = False,
     torsion_links: bool = False,
+    global_torsion_links: bool = False,
     nesterov_momentum: bool = False,
     patch_anchors: bool = False,
     split_phases_only: bool = False,
@@ -21878,6 +21913,8 @@ def _get_pgs_solve_mf_gs_kernel(
             are the same.
         torsion_links: Find the contact torsion rows and their members through shared row lists built once
             per launch (``contact_torsion.torque_links_source``); the results are the same.
+        global_torsion_links: Keep the ``torsion_links`` lists in the ``torsion_link_rows`` launch argument, one
+            ``2 * max_constraints`` slice per world, instead of shared memory.
         split_phases_only: Build only the row passes of a fused propagation iteration. Its outer
             block advances momentum once for the complete iteration.
         nesterov_momentum: Extrapolate the impulses with Nesterov momentum at the start of every sweep
@@ -21908,6 +21945,8 @@ def _get_pgs_solve_mf_gs_kernel(
         raise ValueError("row_phase requires row_phases")
     if torsion_links and not contact_torsion:
         raise ValueError("torsion_links requires contact_torsion")
+    if global_torsion_links and not torsion_links:
+        raise ValueError("global_torsion_links requires torsion_links")
     if symmetric_momentum and not nesterov_momentum:
         raise ValueError("symmetric_momentum requires nesterov_momentum")
     if pair_cache and (friction_mode != "fixed_normal" or factor_coordinates):
@@ -22129,7 +22168,7 @@ def _get_pgs_solve_mf_gs_kernel(
     )
     torsion_skip = f"if (row_type == {int(PGS_CONSTRAINT_TYPE_TORSION)}) continue;" if contact_torsion else ""
     torsion_sweep = torque_sweep_source(D, linked=torsion_links) if contact_torsion else ""
-    torsion_link_build = torque_links_source(M_D) if torsion_links else ""
+    torsion_link_build = torque_links_source(M_D, global_lists=global_torsion_links) if torsion_links else ""
     # The velocity-limit pass of every sweep visits only the span of this world's velocity-limit rows.
     # Row phases without that pass skip the scan; velocity_limit_pass is uniform across the warp.
     velocity_limit_range = (
@@ -23053,6 +23092,8 @@ def _get_pgs_solve_mf_gs_kernel(
     )
     if stream_mf_lambda:
         name += "_stream"
+    if global_torsion_links:
+        name += "_global"
     if nesterov_momentum and split_phases_only:
         name += "_split"
     if symmetric_momentum:
@@ -23063,6 +23104,7 @@ def _get_pgs_solve_mf_gs_kernel(
     @wp.func_native(snippet)
     def pgs_solve_mf_gs_native(
         world: int,
+        torsion_link_rows: wp.array2d[int],
         world_constraint_count: wp.array[int],
         world_dof_indices: wp.array2d[int],
         rhs_bias: wp.array2d[float],
@@ -23109,6 +23151,7 @@ def _get_pgs_solve_mf_gs_kernel(
     ): ...
 
     def pgs_solve_mf_gs(  # pragma: no cover - compiled by wp.kernel
+        torsion_link_rows: wp.array2d[int],
         world_constraint_count: wp.array[int],
         world_dof_indices: wp.array2d[int],
         rhs_bias: wp.array2d[float],
@@ -23156,6 +23199,7 @@ def _get_pgs_solve_mf_gs_kernel(
         world, _lane = wp.tid()
         pgs_solve_mf_gs_native(
             world,
+            torsion_link_rows,
             world_constraint_count,
             world_dof_indices,
             rhs_bias,
@@ -23317,6 +23361,7 @@ def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
     def pgs_solve_mf_gs_local_native(
         world: int,
         local_solve_owner: wp.array[int],
+        torsion_link_rows: wp.array2d[int],
         world_constraint_count: wp.array[int],
         world_dof_indices: wp.array2d[int],
         rhs_bias: wp.array2d[float],
@@ -23364,6 +23409,7 @@ def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
 
     def pgs_solve_mf_gs_local(  # pragma: no cover - compiled by wp.kernel
         local_solve_owner: wp.array[int],
+        torsion_link_rows: wp.array2d[int],
         world_constraint_count: wp.array[int],
         world_dof_indices: wp.array2d[int],
         rhs_bias: wp.array2d[float],
@@ -23412,6 +23458,7 @@ def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
         pgs_solve_mf_gs_local_native(
             world,
             local_solve_owner,
+            torsion_link_rows,
             world_constraint_count,
             world_dof_indices,
             rhs_bias,
