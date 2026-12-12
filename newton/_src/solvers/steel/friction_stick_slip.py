@@ -271,6 +271,11 @@ def _tangent_coefficients(frame: _PatchFrame, c: int, direction: wp.vec3):
     return wp.vec2(wp.dot(direction, t0), wp.dot(direction, t1))
 
 
+# A slip response at or below this fraction of the tangential terms it is the difference of is roundoff of the
+# single-precision elimination (the same bound as for a vanished normal pivot).
+_SLIP_RESPONSE_ROUNDOFF = wp.constant(1.0e-5)
+
+
 @wp.func
 def _held_slip_inverse_mass(
     patches: FrictionPatches,
@@ -291,8 +296,9 @@ def _held_slip_inverse_mass(
     acts at every anchor of the region in equal shares, so the value is the mean over the anchors ``j`` of that
     complement between ``c`` and ``j``. The held normals are the anchor's own and up to three members at the
     footprint's extremes: the one farthest from the anchor and the farthest on either side of that line.
-    Returns -1 if the rows show no positive response along the slip (``W_tt <= 0`` or a complement ``<= 0``); the
-    caller then uses the movable bodies' inverse masses, as where no rows are stored.
+    Returns -1 if the rows show no response along the slip: ``W_tt <= 0``, or a complement that is not above the
+    single-precision roundoff of the terms it is the difference of (``1e-5`` of the tangential terms before the
+    normals are held). The caller then uses the movable bodies' inverse masses, as where no rows are stored.
     """
     w = world[c]
     # Region members: anchors (up to two) and the held normal members.
@@ -363,6 +369,10 @@ def _held_slip_inverse_mass(
     if M[0, 0] <= 0.0:
         # The rows show no tangential response.
         return float(-1.0)
+    # The tangential terms before the normals are held: the scale of the roundoff that the elimination leaves.
+    before = M[0, 0]
+    if anchor1 >= 0:
+        before = 0.5 * (M[0, 0] + wp.abs(M[0, 1]))
     # Hold the normals one at a time (the Schur complement by elimination). A footprint's normal rows are dependent
     # on a line or a point: a pivot that has vanished is a direction the earlier rows already hold; skip it.
     for k in range(2, 6):
@@ -380,7 +390,8 @@ def _held_slip_inverse_mass(
     value = M[0, 0]
     if anchor1 >= 0:
         value = 0.5 * (M[0, 0] + M[0, 1])
-    if value <= 0.0:
+    if value <= _SLIP_RESPONSE_ROUNDOFF * before:
+        # The held normals cancel the response down to roundoff: no response along the slip.
         return float(-1.0)
     return value
 
@@ -437,8 +448,8 @@ def record_slipped_anchors(
     torque. A link adds what its joints let it move along the slip. ``w`` is read from this step's dense articulated
     rows or free-body rows; with the option on, the solver keeps contact worlds out of the fused pair solves and the
     factor-coordinate paired route, so the dense rows hold every degree of freedom's response. Where they are not
-    stored (``rows.mode == 0``), or give no positive response along the slip (``W_tt <= 0`` or a complement
-    ``<= 0``), ``w`` is the sum of the inverse masses of the bodies that can move relative to their nearest kinematic ancestor or the world
+    stored (``rows.mode == 0``), or give no response along the slip (``W_tt <= 0`` or a complement within
+    roundoff of zero), ``w`` is the sum of the inverse masses of the bodies that can move relative to their nearest kinematic ancestor or the world
     (``body_slip_mobile``). ``slip_inverse_mass``, if sized, receives ``w`` for each anchor (diagnostics).
     """
     c = wp.tid()

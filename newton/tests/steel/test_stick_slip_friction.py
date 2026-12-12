@@ -1426,12 +1426,10 @@ def test_a_held_normal_reads_only_its_own_row(test, device):
             np.testing.assert_allclose(value, float((0.6 * J[0, 4] + 0.8 * J[0, 5]) @ Y[0, 6]), rtol=1.0e-5)
 
 
-def test_rows_without_slip_response_use_the_inverse_masses(test, device):
-    """Rows that give no response along the slip fall back to the movable bodies' inverse masses, as documented.
+def _slip_inverse_masses_of_a_held_link(device, axis, platform_speed):
+    """Return the slip inverse masses used for a 2 kg link on a prismatic joint along ``axis`` over a moving platform.
 
-    A 2 kg link on a prismatic joint along the contact normal rests on a kinematic platform that moves under it at
-    0.2 m/s. The link cannot move along the slip and the platform does not respond, so the rows give ``W_tt = 0``.
-    The link can still move along its joint, so the threshold uses its inverse mass, 0.5 1/kg, not zero.
+    The link rests on a kinematic platform that moves under it along x. The link can only move along its joint.
     """
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
     cfg = _config(MU_KINETIC, MU_STATIC)
@@ -1441,7 +1439,7 @@ def test_rows_without_slip_response_use_the_inverse_masses(test, device):
     link_xform = wp.transform(wp.vec3(0.0, 0.0, 0.05 + HALF), wp.quat_identity())
     inertia = wp.mat33(np.eye(3, dtype=np.float32) * (2.0 * 2.0 * HALF * HALF / 3.0))
     link = builder.add_link(xform=link_xform, mass=2.0, inertia=inertia)
-    joint = builder.add_joint_prismatic(parent=-1, child=link, axis=(0.0, 0.0, 1.0), parent_xform=link_xform)
+    joint = builder.add_joint_prismatic(parent=-1, child=link, axis=axis, parent_xform=link_xform)
     builder.add_articulation([joint])
     builder.add_shape_box(link, hx=HALF, hy=HALF, hz=HALF, cfg=cfg)
     model = builder.finalize(device=device)
@@ -1454,7 +1452,7 @@ def test_rows_without_slip_response_use_the_inverse_masses(test, device):
     used = []
     for _ in range(40):
         joint_qd = state.joint_qd.numpy()
-        joint_qd[qd_start] = 0.2
+        joint_qd[qd_start] = platform_speed
         state.joint_qd.assign(joint_qd)
         newton.eval_fk(model, state.joint_q, state.joint_qd, state)
         solver._stick_slip_inverse_mass.fill_(-7.0)
@@ -1463,8 +1461,33 @@ def test_rows_without_slip_response_use_the_inverse_masses(test, device):
         state, next_state = next_state, state
         values = solver._stick_slip_inverse_mass.numpy()
         used.extend(values[values != -7.0].tolist())
+    return used
+
+
+def test_rows_without_slip_response_use_the_inverse_masses(test, device):
+    """Rows that give no response along the slip fall back to the movable bodies' inverse masses, as documented.
+
+    A 2 kg link on a prismatic joint along the contact normal rests on a kinematic platform that moves under it at
+    0.2 m/s. The link cannot move along the slip and the platform does not respond, so the rows give ``W_tt = 0``.
+    The link can still move along its joint, so the threshold uses its inverse mass, 0.5 1/kg, not zero.
+    """
+    used = _slip_inverse_masses_of_a_held_link(device, (0.0, 0.0, 1.0), 0.2)
     test.assertGreater(len(used), 10)
     np.testing.assert_allclose(used, 0.5, rtol=1.0e-5)
+
+
+def test_a_roundoff_slip_response_uses_the_inverse_masses(test, device):
+    """A response that the held normals cancel down to roundoff counts as no response.
+
+    The joint axis is tilted from the normal, so the rows show a tangential response (``W_tt`` about 0.04 1/kg), but
+    with the normal held the link cannot move at all: the complement is zero. In single precision it came out as
+    3.7e-9 1/kg for a tilt of 0.3 rad and exactly zero for 0.3000001 rad; both must use the fallback, 0.5 1/kg.
+    """
+    for tilt in (0.3, 0.3000001):
+        with test.subTest(tilt=tilt):
+            used = _slip_inverse_masses_of_a_held_link(device, (math.sin(tilt), 0.0, math.cos(tilt)), 0.005)
+            test.assertGreater(len(used), 10)
+            np.testing.assert_allclose(used, 0.5, rtol=1.0e-5)
 
 
 def _pinch_drop(device, load, **options):
@@ -1551,6 +1574,7 @@ class TestSteelStickSlipFriction(unittest.TestCase):
 for _fn in (
     test_a_held_normal_reads_only_its_own_row,
     test_rows_without_slip_response_use_the_inverse_masses,
+    test_a_roundoff_slip_response_uses_the_inverse_masses,
     test_ramp_holds_between_the_two_angles,
     test_ramp_holds_at_six_iterations,
     test_ramp_slides_at_the_kinetic_acceleration_once_pushed,
