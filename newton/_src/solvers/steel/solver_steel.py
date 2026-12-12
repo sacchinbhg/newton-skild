@@ -3119,7 +3119,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 of the movable bodies' inverse masses on the propagation route
                 (``articulated_contact_response="propagation"``) and wherever the sparse mass
                 matrix (selected automatically for suitable models on CUDA), the sparse-diagonal
-                contact solve or the sparse direct closure solve is active. A body enters that
+                contact solve or the sparse direct closure solve is active. An anchor whose rows
+                give no positive response along the slip uses the same sum. A body enters that
                 sum only if a joint with degrees of freedom lies between it and its nearest
                 kinematic ancestor or the world (also after
                 ``notify_model_changed(BODY_PROPERTIES)``).
