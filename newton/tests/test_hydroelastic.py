@@ -11,13 +11,18 @@ import warp as wp
 from warp.geometry import IsoSurfaceMarchingCubes
 
 import newton
+from newton._src.geometry.contact_data import ContactData
+from newton._src.geometry.contact_reduction_global import GlobalContactReducerData
 from newton._src.geometry.contact_reduction_hydroelastic import (
     FIXED_EXP_NONE,
     SPECULATIVE_BIN_OFFSET,
+    HydroelasticContactReduction,
+    HydroelasticReductionConfig,
     _fixed_mantissa_bits,
     _fixed_shift,
     _from_fixed,
     _to_fixed,
+    export_hydroelastic_contact_to_buffer,
 )
 from newton._src.geometry.sdf_hydroelastic import (
     _MAX_DETERMINISTIC_ISO_VOXELS,
@@ -2937,6 +2942,122 @@ def test_speculative_stiffness_patch(test, device):
     test.assertTrue(np.all(lowered["rigid_contact_stiffness"][speculative] <= area_max * k_eff))
 
 
+@wp.struct
+class _FaceStiffnessOutput:
+    count: wp.array[wp.int32]
+    distance: wp.array[wp.float32]
+    stiffness: wp.array[wp.float32]
+
+
+@wp.func
+def _write_face_stiffness(contact_data: ContactData, output: _FaceStiffnessOutput, output_index: int):
+    index = wp.atomic_add(output.count, 0, 1)
+    if index < output.distance.shape[0]:
+        output.distance[index] = contact_data.contact_distance
+        output.stiffness[index] = contact_data.contact_stiffness
+
+
+@wp.kernel
+def _buffer_faces_kernel(
+    position: wp.array[wp.vec3],
+    normal: wp.array[wp.vec3],
+    separation: wp.array[wp.float32],
+    area: wp.array[wp.float32],
+    pressure: wp.array[wp.float32],
+    reducer_data: GlobalContactReducerData,
+):
+    i = wp.tid()
+    export_hydroelastic_contact_to_buffer(
+        0, 1, position[i], normal[i], separation[i], area[i], pressure[i], i + 1, reducer_data
+    )
+
+
+def _reduce_faces(device, faces, speculative_patch_stiffness):
+    """Reduce hand-made faces of one shape pair; return each exported contact's separation and stiffness.
+
+    ``faces`` holds ``(position, normal, separation [m], area [m^2], pressure [Pa])`` tuples.
+    Both shapes have a material slope of 2e8 N/m^3, so the series slope is 1e8 N/m^3.
+    """
+    reduction = HydroelasticContactReduction(
+        capacity=64,
+        device=device,
+        writer_func=_write_face_stiffness,
+        config=HydroelasticReductionConfig(speculative_patch_stiffness=speculative_patch_stiffness),
+        deterministic=True,
+    )
+    reduction.clear()
+    columns = list(zip(*faces, strict=True))
+    wp.launch(
+        _buffer_faces_kernel,
+        dim=len(faces),
+        inputs=[
+            wp.array(columns[0], dtype=wp.vec3, device=device),
+            wp.array(columns[1], dtype=wp.vec3, device=device),
+            wp.array(columns[2], dtype=wp.float32, device=device),
+            wp.array(columns[3], dtype=wp.float32, device=device),
+            wp.array(columns[4], dtype=wp.float32, device=device),
+            reduction.get_data_struct(),
+        ],
+        device=device,
+    )
+    k_hydro = wp.full(2, 2.0e8, dtype=wp.float32, device=device)
+    transform = wp.full(2, wp.transform_identity(), dtype=wp.transform, device=device)
+    lower = wp.full(2, wp.vec3(-0.1), dtype=wp.vec3, device=device)
+    upper = wp.full(2, wp.vec3(0.1), dtype=wp.vec3, device=device)
+    resolution = wp.full(2, wp.vec3i(4), dtype=wp.vec3i, device=device)
+    gap = wp.full(2, 0.001, dtype=float, device=device)
+    reduction.reduce(k_hydro, transform, lower, upper, resolution, 1)
+    output = _FaceStiffnessOutput()
+    output.count = wp.zeros(1, dtype=wp.int32, device=device)
+    output.distance = wp.zeros(64, dtype=wp.float32, device=device)
+    output.stiffness = wp.zeros(64, dtype=wp.float32, device=device)
+    reduction.export(k_hydro, gap, transform, output, 1)
+    count = int(output.count.numpy()[0])
+    return output.distance.numpy()[:count], output.stiffness.numpy()[:count]
+
+
+def test_speculative_patch_counts_zero_pressure_penetration(test, device):
+    """Treat a pair whose penetrating face carries zero pressure as penetrating, in any normal bin."""
+    up = (0.0, 0.0, 1.0)
+    # The penetrating face grazes the other shape by 10 nm; its neighbor is 0.1 mm short of contact.
+    neighbor = ((0.001, 0.0, 0.0), up, 1.0e-4, 1.0e-6, 0.0)
+    k_patch = 1.0e-6 * 1.0e8  # face area times the series slope [N/m]
+    k_first_touch = 1.0e-2 * 1.0e8  # fixed activation area times the series slope [N/m]
+    for normal in (up, (1.0, 0.0, 0.0)):  # same normal bin as the neighbor, then another bin
+        for pressure in (1.0, 0.0):
+            faces = [((0.0, 0.0, 0.0), normal, -1.0e-8, 1.0e-6, pressure), neighbor]
+            with test.subTest(normal=normal, pressure=pressure):
+                distance, stiffness = _reduce_faces(device, faces, speculative_patch_stiffness=True)
+                speculative = distance >= 0.0
+                test.assertTrue(speculative.any())
+                test.assertTrue((~speculative).any())
+                np.testing.assert_allclose(stiffness[speculative], k_patch, rtol=1.0e-5)
+                if pressure > 0.0:
+                    # 1 Pa on 1e-6 m^2 over 10 nm: the copies of the face share 100 N/m.
+                    np.testing.assert_allclose(np.sum(stiffness[~speculative]), k_patch, rtol=1.0e-4)
+                else:
+                    # Zero pressure: each copy falls back to its face area times the series slope.
+                    np.testing.assert_allclose(stiffness[~speculative], k_patch, rtol=1.0e-5)
+
+                distance, stiffness = _reduce_faces(device, faces, speculative_patch_stiffness=False)
+                speculative = distance >= 0.0
+                np.testing.assert_array_equal(stiffness[speculative], np.float32(k_first_touch))
+                np.testing.assert_allclose(np.sum(stiffness[~speculative]), pressure * k_patch, rtol=1.0e-4)
+
+
+def test_speculative_patch_keeps_first_touch_guard(test, device):
+    """Keep the fixed activation area for a pair with no penetrating face."""
+    up = (0.0, 0.0, 1.0)
+    # Two speculative faces in different voxels, one 10 nm and one 0.1 mm short of contact.
+    faces = [((0.0, 0.0, 0.0), up, 1.0e-8, 1.0e-6, 0.0), ((0.06, 0.0, 0.0), up, 1.0e-4, 1.0e-6, 0.0)]
+    k_first_touch = np.float32(1.0e-2 * 1.0e8)
+    for patch in (True, False):
+        distance, stiffness = _reduce_faces(device, faces, speculative_patch_stiffness=patch)
+        test.assertEqual(len(distance), 2)
+        test.assertTrue(np.all(distance >= 0.0))
+        np.testing.assert_array_equal(stiffness, k_first_touch)
+
+
 add_function_test(
     TestHydroelastic,
     "test_hydroelastic_contact_band_boundaries",
@@ -3988,6 +4109,18 @@ add_function_test(
     "test_speculative_stiffness_patch",
     test_speculative_stiffness_patch,
     devices=cuda_devices,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_speculative_patch_counts_zero_pressure_penetration",
+    test_speculative_patch_counts_zero_pressure_penetration,
+    devices=scan_devices,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_speculative_patch_keeps_first_touch_guard",
+    test_speculative_patch_keeps_first_touch_guard,
+    devices=scan_devices,
 )
 
 

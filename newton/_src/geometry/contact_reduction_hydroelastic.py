@@ -1041,7 +1041,7 @@ def create_export_hydroelastic_reduced_contacts_kernel(
         deterministic_sort_keys: Whether to tag normal-bin and voxel-bin
             exports so deterministic contact sort keys remain unique.
         speculative_patch_stiffness: Whether a speculative contact of a pair that
-            already has penetrating force takes its own face area, instead of
+            already has a penetrating contact takes its own face area, instead of
             ``SPECULATIVE_CONTACT_AREA``, as activation area, and a penetrating contact
             with zero stiffness takes its face area times the series stiffness (see
             ``HydroelasticSDF.Config.speculative_stiffness``).
@@ -1283,10 +1283,12 @@ def create_export_hydroelastic_reduced_contacts_kernel(
             gap_b = shape_gap[shape_b_first]
             gap_sum = gap_a + gap_b
 
-            # Whether the pair already presses in some normal bin: then its speculative faces join a patch whose
+            # Whether the pair already penetrates in some normal bin: then its speculative faces join a patch whose
             # stiffness is area * pressure / depth, and they are activated with their own area so the ring around
-            # the patch is no stiffer than the field it joins. Decided once per entry that holds speculative faces.
-            pair_pressing = int(0)
+            # the patch is no stiffer than the field it joins. Only penetrating faces register normal-bin entries,
+            # so an entry marks penetration even when its faces carry zero pressure (a grazing face then gets the
+            # face-area fallback below). Decided once per entry that holds speculative faces.
+            pair_penetrating = int(0)
             if wp.static(speculative_patch_stiffness):
                 has_speculative = int(0)
                 for idx in range(num_exported):
@@ -1294,11 +1296,10 @@ def create_export_hydroelastic_reduced_contacts_kernel(
                         has_speculative = 1
                 if has_speculative != 0:
                     for nb in range(wp.static(NUM_NORMAL_BINS)):
-                        if pair_pressing == 0:
+                        if pair_penetrating == 0:
                             pen_entry = hashtable_find(make_contact_key(shape_a_first, shape_b_first, nb), ht_keys)
                             if pen_entry >= 0:
-                                if wp.length(agg_force[pen_entry]) > wp.static(EPS_SMALL):
-                                    pair_pressing = 1
+                                pair_penetrating = 1
 
             # === Second pass: export contacts ===
             for idx in range(num_exported):
@@ -1439,7 +1440,7 @@ def create_export_hydroelastic_reduced_contacts_kernel(
                     # force/wrench-matching stiffness from a mixed bin.
                     c_stiffness = SPECULATIVE_CONTACT_AREA * k_eff_first
                     if wp.static(speculative_patch_stiffness):
-                        if pair_pressing != 0:
+                        if pair_penetrating != 0:
                             c_stiffness = area_i * k_eff_first
                     c_friction_scale = 1.0
 
@@ -1538,7 +1539,7 @@ class HydroelasticReductionConfig:
         hashtable_size_factor: Multiplier applied to the contact buffer capacity
             when allocating the reduction hashtable. Must be positive.
         speculative_patch_stiffness: Activate speculative contacts of a pair that
-            already has penetrating force with their own face area instead of
+            already has a penetrating contact with their own face area instead of
             ``SPECULATIVE_CONTACT_AREA``.
     """
 
