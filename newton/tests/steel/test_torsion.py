@@ -1484,6 +1484,16 @@ def test_hydroelastic_groups_match_host(test, device):
                 spread = (weight * np.linalg.norm(offset, axis=1)).sum() / weight.sum()
                 np.testing.assert_allclose(group["effective_radius_m"], max(spread, 0.01), rtol=1e-4)
 
+    def mix(solver, contacts):
+        # Every third witness loses its stiffness, so most shape pairs mix both kinds and group as before.
+        modify(solver, contacts)
+        stiffness = contacts.rigid_contact_stiffness.numpy()
+        stiffness[::3] = 0.0
+        contacts.rigid_contact_stiffness.assign(stiffness)
+
+    with test.subTest(mixed=True):
+        compare(test, device=device, patches=False, modify=mix)
+
 
 def test_touching_threshold_preserves_host_rounding(test, device):
     """Keep admission identical when cancelling dot products straddle the gap gate."""
@@ -4118,6 +4128,15 @@ class TestTorsionLinkSharedMemory(unittest.TestCase):
         self.assertFalse(
             _use_mfgs_torsion_links(2500, 0, 16, device_limit, shared_metadata=False, pair_cache=True, **options)
         )
+        # 1536 rows: the lists lower the resident blocks per SM from 9 to 6, which queues 1024 worlds on 128 SMs.
+        residency = {"shared_metadata": False, "pair_cache": False, "sm_count": 128, **options}
+        self.assertTrue(_use_mfgs_torsion_links(1536, 1024, 8, device_limit, world_count=64, **residency))
+        self.assertTrue(_use_mfgs_torsion_links(1536, 1024, 8, device_limit, world_count=768, **residency))
+        self.assertFalse(_use_mfgs_torsion_links(1536, 1024, 8, device_limit, world_count=1024, **residency))
+        # Past one wave without the lists, they would still make the waves larger.
+        self.assertFalse(_use_mfgs_torsion_links(1536, 1024, 8, device_limit, world_count=4096, **residency))
+        # Small blocks keep thousands of worlds resident beside the lists.
+        self.assertTrue(_use_mfgs_torsion_links(64, 16, 8, device_limit, world_count=4096, **residency))
         # The lists cut the pair cache's resident blocks per SM from 6 to 4, or 5 without Warp 1.19's tile storage.
         residency = {"shared_metadata": False, "world_count": 600, "sm_count": 100, **options}
         self.assertTrue(_use_mfgs_pair_cache(1024, 0, 16, device_limit, **residency))

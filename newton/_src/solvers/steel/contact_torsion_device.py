@@ -89,6 +89,7 @@ class _Workspace:
     gap: wp.array[float]
     hydroelastic: wp.array[int]
     weight: wp.array[float]
+    pure: wp.array[int]
     owner: wp.array[int]
     eligible: wp.array[int]
     anchor: wp.array[int]
@@ -223,6 +224,7 @@ def _gather(
     work.lead[c] = -1
     work.coefficient[c] = 0.0
     work.spare[c] = -1
+    work.pure[c] = 0
     if c == 0 and (count[0] > input_capacity or count[0] < 0):
         wp.atomic_or(work.status, 0, 1)
     if c >= wp.min(count[0], input_capacity):
@@ -566,6 +568,83 @@ def _link_propagation_group(
 
 
 @wp.kernel(enable_backward=False)
+def _link_hydroelastic_pairs(contact_capacity: int, work: _Workspace):
+    """Group the contacts of each shape pair whose eligible contacts are all hydroelastic, one thread per contact.
+
+    Such a pair forms one group whatever its normals: its first contact leads it and the members chain in contact
+    order, which is what the ordered greedy clustering of :func:`_group_world` builds for it, one contact at a time.
+    """
+    i = wp.tid()
+    key = work.keys[i]
+    if key == wp.int64(9223372036854775807):
+        return
+    c = work.indices[i]
+    if work.eligible[c] != 1 or work.hydroelastic[c] == 0:
+        return
+    stride = wp.int64(contact_capacity + 1)
+    segment = key // stride
+    start = _lower_bound(work.keys, segment * stride, contact_capacity)
+    end = _lower_bound(work.keys, (segment + wp.int64(1)) * stride, contact_capacity)
+    head = int(-1)
+    following = int(-1)
+    last = int(-1)
+    for j in range(start, end):
+        other = work.indices[j]
+        if work.eligible[other] != 1:
+            continue
+        if work.shape_a[other] != work.shape_a[c] or work.shape_b[other] != work.shape_b[c]:
+            continue
+        if work.hydroelastic[other] == 0:
+            return
+        if head < 0:
+            head = other
+        if j > i and following < 0:
+            following = other
+        last = other
+    work.pure[c] = 1
+    work.group[c] = head
+    work.first_pair[c] = head
+    work.next_member[c] = following
+    if c == head:
+        work.tail[c] = last
+
+
+@wp.kernel(enable_backward=False)
+def _summarize_hydroelastic_pairs(
+    mu: wp.array2d[float],
+    propagation_mu: wp.array2d[float],
+    shape_radius: wp.array[float],
+    work: _Workspace,
+):
+    """Give each group of :func:`_link_hydroelastic_pairs` its coefficient, radius and lead, as :func:`_group_world` does."""
+    rep = wp.tid()
+    if work.pure[rep] == 0 or work.group[rep] != rep:
+        return
+    anchor_count = int(0)
+    first_anchor = int(-1)
+    touching = int(-1)
+    radius = float(0.0)
+    member = rep
+    while member >= 0:
+        radius = wp.max(radius, wp.max(shape_radius[work.shape_a[member]], shape_radius[work.shape_b[member]]))
+        if work.anchor[member] != 0:
+            anchor_count += 1
+            if first_anchor < 0:
+                first_anchor = member
+        if touching < 0 and work.gap[member] <= _TOUCH_TOLERANCE:
+            touching = member
+        member = work.next_member[member]
+    if first_anchor < 0 or touching < 0:
+        return
+    coefficient = _family_mu(work.family[rep], mu, propagation_mu, work.world[rep], work.slot[first_anchor] + 1)
+    if coefficient <= 0.0:
+        return
+    work.coefficient[rep] = coefficient
+    work.radius[rep] = wp.max(radius, _hydroelastic_spread(work, rep, touching))
+    work.lead[rep] = touching
+
+
+@wp.kernel(enable_backward=False)
 def _group_world(
     contact_capacity: int,
     world_count: int,
@@ -597,7 +676,8 @@ def _group_world(
     # greedy clustering without any scan over another world's witnesses.
     for i in range(start, end):
         c = work.indices[i]
-        if work.eligible[c] != 1:
+        # _link_hydroelastic_pairs grouped the pairs whose contacts are all hydroelastic.
+        if work.eligible[c] != 1 or work.pure[c] != 0:
             continue
         first_pair = c
         chosen = int(-1)
@@ -639,7 +719,7 @@ def _group_world(
 
     for i in range(start, end):
         rep = work.indices[i]
-        if work.group[rep] != rep:
+        if work.group[rep] != rep or work.pure[rep] != 0:
             continue
         rejected = bool(False)
         anchor_count = int(0)
@@ -691,6 +771,16 @@ def _group_world(
     for i in range(start, end):
         rep = work.indices[i]
         if patch_mode != 0:
+            if work.lead[rep] >= 0:
+                if family == _DENSE:
+                    requested += 1
+                    row = _append_group(work, rep, world, row, row_capacity)
+                else:
+                    spin = _link_propagation_group(
+                        work, rep, world, spin, host_last_row, torsion_head, torsion_first, torsion_next
+                    )
+        elif work.group[rep] == rep and work.pure[rep] != 0:
+            # A pair of hydroelastic contacts forms a single group.
             if work.lead[rep] >= 0:
                 if family == _DENSE:
                     requested += 1
@@ -929,6 +1019,7 @@ class DeviceTorsionPreparation:
             "family",
             "spare",
             "hydroelastic",
+            "pure",
         ):
             setattr(w, name, wp.empty(self.capacity, dtype=int, device=device))
         for name in ("gap", "coefficient", "radius", "weight"):
@@ -1214,6 +1305,19 @@ class DeviceTorsionPreparation:
             )
         else:
             wp.utils.radix_sort_pairs(w.keys, w.indices, self.capacity)
+            if not patches:
+                wp.launch(_link_hydroelastic_pairs, dim=self.capacity, inputs=[self.capacity, w], device=device)
+                wp.launch(
+                    _summarize_hydroelastic_pairs,
+                    dim=self.capacity,
+                    inputs=[
+                        s._row_mu,
+                        *self._propagation_rows("_propagation_row_mu"),
+                        s._contact_torsion_shape_radius,
+                        w,
+                    ],
+                    device=device,
+                )
             wp.launch(
                 _group_world,
                 dim=self.families * s._world_count,
