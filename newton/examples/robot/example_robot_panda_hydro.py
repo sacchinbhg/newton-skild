@@ -337,6 +337,9 @@ class Example:
                 iterations=args.pgs_iterations,
                 articulation_constraint_max=1536,
                 free_body_constraint_max=1024,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN
+                if self.deterministic_solver
+                else wp.DeterministicMode.NOT_GUARANTEED,
             )
         else:
             # Create MuJoCo solver with Newton contacts
@@ -635,8 +638,8 @@ class Example:
             action=argparse.BooleanOptionalAction,
             default=False,
             help=(
-                "Additionally make the solver bit-exact. Separate from --deterministic because "
-                "it instruments every atomic scatter in the solver and costs ~7x step time, "
+                "Additionally make the solver (MuJoCo or Steel) bit-exact. Separate from --deterministic "
+                "because it can cost much more step time (~7x for MuJoCo), "
                 "while contact ordering is what varies between runs."
             ),
         )
