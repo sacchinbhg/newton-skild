@@ -87,6 +87,8 @@ class _Workspace:
     normal: wp.array[wp.vec3]
     point: wp.array[wp.vec3]
     gap: wp.array[float]
+    hydroelastic: wp.array[int]
+    weight: wp.array[float]
     owner: wp.array[int]
     eligible: wp.array[int]
     anchor: wp.array[int]
@@ -120,6 +122,56 @@ def _member_contact(work: _Workspace, family: int, world: int, row: int):
     elif row >= 0 and row < work.row_contact.shape[1]:
         return work.row_contact[world, row]
     return -1
+
+
+@wp.func
+def _footprint_weight(work: _Workspace, c: int, unit: int):
+    """Return a member's footprint weight: its own, or with ``unit`` 1 when it is a touching hydroelastic member."""
+    if unit == 0:
+        return work.weight[c]
+    if work.hydroelastic[c] != 0 and work.gap[c] <= _TOUCH_TOLERANCE:
+        return 1.0
+    return 0.0
+
+
+@wp.func
+def _hydroelastic_spread(work: _Workspace, rep: int, lead: int):
+    """Return the weighted mean radius of a group's hydroelastic members, or 0 without one.
+
+    Members weigh their stiffness times their penetration; when none penetrates, each touching hydroelastic member
+    weighs 1. A group with weight also turns its lead's normal to the members' weighted mean normal, which the row
+    then uses. The walk follows the group's member chain in contact order, as the host oracle sums.
+    """
+    unit = int(1)
+    member = rep
+    while member >= 0:
+        if work.weight[member] > 0.0:
+            unit = 0
+        member = work.next_member[member]
+    total = float(0.0)
+    normal = wp.vec3(0.0)
+    center = wp.vec3(0.0)
+    member = rep
+    while member >= 0:
+        weight = _footprint_weight(work, member, unit)
+        total = total + weight
+        normal = normal + weight * work.normal[member]
+        center = center + weight * work.point[member]
+        member = work.next_member[member]
+    length = wp.sqrt(_host_dot3(normal, normal))
+    if total <= 0.0 or length <= 0.0:
+        return 0.0
+    normal = normal / length
+    center = center / total
+    spread = float(0.0)
+    member = rep
+    while member >= 0:
+        offset = work.point[member] - center
+        offset = offset - _host_dot3(normal, offset) * normal
+        spread = spread + _footprint_weight(work, member, unit) * wp.sqrt(_host_dot3(offset, offset))
+        member = work.next_member[member]
+    work.normal[lead] = normal
+    return spread / total
 
 
 @wp.kernel(enable_backward=False)
@@ -175,8 +227,6 @@ def _gather(
         wp.atomic_or(work.status, 0, 1)
     if c >= wp.min(count[0], input_capacity):
         return
-    if has_stiffness != 0 and stiffness[c] > 0.0:
-        wp.atomic_or(work.status, 0, 2)
     world = worlds[c]
     slot = slots[c]
     if slot < 0 or world < 0 or world >= world_count:
@@ -213,7 +263,11 @@ def _gather(
         return
     if wp.max(shape_radius[a], shape_radius[b]) <= 0.0:
         return
-    if supported[a] == 0 or supported[b] == 0:
+    hydroelastic = int(0)
+    if has_stiffness != 0 and stiffness[c] > 0.0:
+        hydroelastic = 1
+    # A hydroelastic footprint is measured, so its geometry needs no closed-form radius.
+    if hydroelastic == 0 and (supported[a] == 0 or supported[b] == 0):
         return
     anchor = int(base_rows == 3)
     row_end = row_count[world]
@@ -248,7 +302,8 @@ def _gather(
     pa -= margin_a[c] * normal
     pb += margin_b[c] * normal
     gap = _host_dot3(normal, pa - pb)
-    if gap > _TOUCH_TOLERANCE and patch_mode == 0:
+    # A hydroelastic group also holds its separated (speculative) contacts, which can carry load.
+    if gap > _TOUCH_TOLERANCE and patch_mode == 0 and hydroelastic == 0:
         work.eligible[c] = 0
         return
     work.eligible[c] = 1
@@ -259,6 +314,10 @@ def _gather(
     work.normal[c] = normal
     work.point[c] = 0.5 * (pa + pb)
     work.gap[c] = gap
+    work.hydroelastic[c] = hydroelastic
+    work.weight[c] = 0.0
+    if hydroelastic != 0:
+        work.weight[c] = stiffness[c] * wp.max(-gap, 0.0)
     work.anchor[c] = anchor
     # Valid row allocation gives a unique contact per normal slot.
     if family == _DENSE:
@@ -344,7 +403,7 @@ def _group_patches(
     if coefficient <= 0.0:
         return
     work.coefficient[rep] = coefficient
-    work.radius[rep] = radius
+    work.radius[rep] = wp.max(radius, _hydroelastic_spread(work, rep, touching))
     work.lead[rep] = touching
 
 
@@ -557,7 +616,8 @@ def _group_world(
             if work.group[other] != other:
                 continue
             compatible = bool(True)
-            if patch_mode == 0:
+            # The touching hydroelastic contacts of one shape pair form one curved patch.
+            if patch_mode == 0 and (work.hydroelastic[c] == 0 or work.hydroelastic[other] == 0):
                 member = other
                 while member >= 0:
                     if _host_dot3(work.normal[c], work.normal[member]) < _NORMAL_COSINE:
@@ -567,6 +627,8 @@ def _group_world(
                     member = work.next_member[member]
             if compatible and chosen < 0:
                 chosen = other
+                # Later witnesses have higher indices: neither the choice nor first_pair can change.
+                break
         if chosen < 0:
             chosen = c
         else:
@@ -620,7 +682,7 @@ def _group_world(
         if coefficient <= 0.0:
             continue
         work.coefficient[rep] = coefficient
-        work.radius[rep] = radius
+        work.radius[rep] = wp.max(radius, _hydroelastic_spread(work, rep, touching))
         work.lead[rep] = touching
 
     row = row_count[world]
@@ -866,9 +928,10 @@ class DeviceTorsionPreparation:
             "spin_row",
             "family",
             "spare",
+            "hydroelastic",
         ):
             setattr(w, name, wp.empty(self.capacity, dtype=int, device=device))
-        for name in ("gap", "coefficient", "radius"):
+        for name in ("gap", "coefficient", "radius", "weight"):
             setattr(w, name, wp.empty(self.capacity, dtype=float, device=device))
         for name in ("normal", "point"):
             setattr(w, name, wp.empty(self.capacity, dtype=wp.vec3, device=device))
@@ -966,8 +1029,6 @@ class DeviceTorsionPreparation:
             status = int(self.work.status.numpy()[0])
         if status & 1:
             raise RuntimeError("Contact input overflow before contact torsion")
-        if status & 2:
-            raise ValueError("Contact torsion does not support hydroelastic contacts")
         if status & 16:
             raise RuntimeError("Persistent friction patch load ring does not match its contact torsion group")
 

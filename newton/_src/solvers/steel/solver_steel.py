@@ -3134,7 +3134,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 carry no spin history; free-body contacts get none. Supported geometry is
                 sphere, box, capsule, cylinder, cone, ellipsoid, plane and convex mesh.
                 A warm-started solve starts each torsion row cold (only contact and friction rows
-                carry history); contacts with hydroelastic stiffness are rejected. Dense torsion rows count against ``articulation_constraint_max`` after
+                carry history). Hydroelastic contacts (positive contact stiffness) measure their
+                footprint instead: with point friction the hydroelastic contacts of one shape
+                pair, touching or separated, form one group whatever their normals (a patch region
+                stays one group). The row turns about their mean normal weighted by stiffness times
+                penetration (each touching contact weighs 1 when none penetrates), and the radius is
+                their weighted mean distance from the weighted centroid, but not less than the
+                shapes' radius; their geometry needs no supported type. On a small patch the tangent rows hold
+                twist only through lever arms of the patch size, which the sweep converges
+                slowly, so such a grasp turns without this row. Dense torsion rows count against ``articulation_constraint_max`` after
                 the world's other dense rows. A world whose groups do not all fit keeps the rows
                 that fit, and a world that dropped dense rows gets no dense torsion rows; both set
                 the world's :attr:`constraint_overflow` entry and warn when
@@ -3144,7 +3152,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 the contacts back every step and cannot be captured in a CUDA graph. The
                 device preparation builds the same groups and rows with preallocated
                 buffers and supports CUDA graph capture of :meth:`step`. Invalid torsion
-                input (contact-buffer overflow, hydroelastic contacts, or a friction-patch load
+                input (contact-buffer overflow, or a friction-patch load
                 ring that does not match its group) makes an eager step raise before it applies
                 torsion rows. In a captured step the error is deferred: the failing step
                 restores its output motion arrays
@@ -3848,7 +3856,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 name
                 for name, requested in (
                     ("contact_compliance=True", self._contact_compliance and not colored),
-                    # Contact torsion rejects hydroelastic contacts, and every compliant contact is one.
+                    # The colored sweep solves no torsion row of a compliant contact.
                     (
                         "contact torsion with contact_compliance=True",
                         self._contact_torsion_enabled and self._contact_compliance and colored,

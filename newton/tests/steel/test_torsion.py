@@ -47,6 +47,7 @@ from newton._src.solvers.steel.solver_steel import (
     _use_mfgs_pair_cache,
     _use_mfgs_torsion_links,
 )
+from newton.geometry import HydroelasticSDF
 from newton.solvers import SolverBase, SolverSteel
 from newton.tests.steel._fixtures import (
     COLORED_VARIANTS,
@@ -471,12 +472,92 @@ def test_capture_is_explicitly_rejected(test, device):
             solver.step(initial, output, model.control(), contacts, 0.0025)
 
 
-def test_hydro_combination_is_rejected(test, device):
-    """Reject actual hydro contact stiffness before combining contact mechanisms."""
-    _, solver, model, initial, contacts = fixture(0.01, device=device)
-    contacts.rigid_contact_stiffness = wp.ones(contacts.rigid_contact_max, device=model.device)
-    with test.assertRaisesRegex(ValueError, "hydroelastic"):
-        solver.step(initial, model.state(), model.control(), contacts, 0.0025)
+def _hydroelastic_pinch(radius, torque, *, device, steps=120, dt=1.0 / 600.0):
+    """Squeeze a 11.5 g bar between two hydroelastic sphere pads and twist it about the grasp axis.
+
+    Each pad touches the bar on a patch about 1 mm wide, so the contacts' tangent rows hold twist only through
+    lever arms of the patch size. Returns the bar's turn [deg] after ``steps`` and its mean spin rate [rad/s] over
+    the torque-free steps before the torque starts at a third of the run.
+    """
+    with wp.ScopedDevice(device):
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        SolverSteel.register_custom_attributes(b)
+        cfg = newton.ModelBuilder.ShapeConfig(
+            mu=1.0, kh=1e11, gap=0.005, is_hydroelastic=True, sdf_max_resolution=64, sdf_narrow_band_range=(-0.01, 0.01)
+        )
+        for side in (1.0, -1.0):
+            pose = wp.transform(wp.vec3(0.0, side * 0.025, 0.0), wp.quat_identity())
+            link = b.add_link(xform=pose, mass=0.1)
+            b.add_shape_sphere(link, radius=0.02, cfg=cfg)
+            joint = b.add_joint_prismatic(
+                parent=-1,
+                child=link,
+                parent_xform=pose,
+                axis=(0.0, 1.0, 0.0),
+                target_q=-side * 0.02,
+                target_ke=400.0,
+                target_kd=20.0,
+                effort_limit=10.0,
+                armature=0.5,
+            )
+            b.add_articulation([joint])
+        bar = b.add_body(xform=wp.transform_identity())
+        bar_cfg = cfg.copy()
+        bar_cfg.density = 0.0115 / (0.14 * 0.01 * 0.01)
+        if radius > 0.0:
+            bar_cfg.friction_mode = newton.ShapeFrictionMode.SLIDING_TORSIONAL
+        b.add_shape_box(
+            bar,
+            hx=0.07,
+            hy=0.005,
+            hz=0.005,
+            cfg=bar_cfg,
+            custom_attributes={"steel:min_torsional_patch_radius": radius},
+        )
+        model = b.finalize()
+        solver = SolverSteel(
+            model,
+            contact_compliance=True,
+            friction_anchor_beta=0.0,
+            enable_restitution=False,
+            iterations=16,
+            contact_torsion_device=True,
+            articulation_constraint_max=512,
+            free_body_constraint_max=64,
+        )
+        pipeline = newton.CollisionPipeline(
+            model, reduce_contacts=True, broad_phase="explicit", sdf_hydroelastic_config=HydroelasticSDF.Config()
+        )
+        contacts = pipeline.contacts()
+        s0, s1 = model.state(), model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, s0)
+        control = model.control()
+        wrench = np.zeros((model.body_count, 6), np.float32)
+        spins = []
+        for step in range(steps):
+            wrench[bar, 4] = torque if step >= steps // 3 else 0.0
+            s0.body_f.assign(wrench)
+            pipeline.collide(s0, contacts)
+            solver.step(s0, s1, control, contacts, dt)
+            s0, s1 = s1, s0
+            spins.append(abs(float(s0.body_qd.numpy()[bar, 4])))
+        q = s0.body_q.numpy()[bar]
+        axis = np.array(wp.quat_rotate(wp.quat(*q[3:]), wp.vec3(1.0, 0.0, 0.0)))
+        return float(np.degrees(np.arctan2(-axis[2], axis[0]))), float(np.mean(spins[steps // 6 : steps // 3]))
+
+
+def test_hydroelastic_pinch_holds_twist(test, device):
+    """Hold a pinched bar against twist on small hydroelastic patches at 16 iterations, which point friction does not.
+
+    The pads hold about 9 mN m at their measured radius; 3 mN m stays well inside it.
+    """
+    turn, spin = _hydroelastic_pinch(1.0e-4, 0.003, device=device)
+    test.assertLess(spin, 0.01)
+    test.assertLess(abs(turn), 0.5)
+    # Without the spin rows the same grasp turns with no torque and loses the bar under it.
+    turn, spin = _hydroelastic_pinch(0.0, 0.003, device=device)
+    test.assertGreater(spin, 0.01)
+    test.assertGreater(abs(turn), 5.0)
 
 
 def test_constructor_accepts_torsion_with_patches(test, device):
@@ -584,7 +665,7 @@ for _fn in (
     test_per_shape_radius_selects_contacts,
     test_invalid_input_and_unsupported_modes,
     test_capture_is_explicitly_rejected,
-    test_hydro_combination_is_rejected,
+    test_hydroelastic_pinch_holds_twist,
 ):
     add_function_test(TestContactTorsion, _fn.__name__, _fn, devices=get_cuda_test_devices())
 
@@ -874,15 +955,29 @@ def test_selected_unsupported_shape_fails_at_construction(test, device):
         SolverSteel(model)
 
 
-def test_hydro_contact_input_is_rejected(test, device):
-    """Reject actual positive hydro contact stiffness, not a synthetic solver flag."""
+def test_hydro_contact_input_takes_a_measured_radius(test, device):
+    """Group hydroelastic witnesses by shape pair and measure the radius, on the host and on the device.
+
+    The pads touch without penetrating, so each touching witness weighs the same and the radius is their mean
+    distance from their centroid, which exceeds the shapes' radius.
+    """
+    radii = []
     for device_preparation in (False, True):
         _, solver, model, initial, contacts = fixture(
-            0.01, device=device, center_only=True, contact_torsion_device=device_preparation, step=False
+            0.001, device=device, contact_torsion_device=device_preparation, step=False
         )
         contacts.rigid_contact_stiffness = wp.ones(contacts.rigid_contact_max, device=model.device)
-        with test.subTest(device_preparation=device_preparation), test.assertRaisesRegex(ValueError, "hydroelastic"):
-            solver.step(initial, model.state(), model.control(), contacts, 0.0025)
+        solver.step(initial, model.state(), model.control(), contacts, 0.0025)
+        stats = solver._device_torsion.read_stats() if device_preparation else solver._torsion_stats
+        test.assertEqual(stats["rows"], 1)
+        radii.append(stats["groups"][0]["effective_radius_m"])
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        points = contacts.rigid_contact_point0.numpy()[:count].astype(np.float64)
+        test.assertEqual(len(stats["groups"][0]["normal_rows"]), count)
+    in_plane = points[:, :2] - points[:, :2].mean(axis=0)
+    expected = np.mean(np.linalg.norm(in_plane, axis=1))
+    test.assertGreater(expected, 0.001)
+    np.testing.assert_allclose(radii, expected, rtol=1e-5)
 
 
 def test_contact_input_overflow_is_rejected(test, device):
@@ -998,7 +1093,7 @@ for _fn in (
     test_torsion_keeps_free_body_velocity_limits,
     test_contact_row_loss_fails_without_diagnostics,
     test_selected_unsupported_shape_fails_at_construction,
-    test_hydro_contact_input_is_rejected,
+    test_hydro_contact_input_takes_a_measured_radius,
     test_contact_input_overflow_is_rejected,
     test_patch_spanning_shape_pairs_takes_the_largest_radius,
 ):
@@ -1331,6 +1426,63 @@ def test_patch_eligibility_and_point_cluster_edges(test, device):
         for patches in (False, True):
             with test.subTest(scenario=scenario, patches=patches):
                 compare(test, device=device, patches=patches, modify=modify)
+
+
+def test_hydroelastic_groups_match_host(test, device):
+    """Match the host oracle on curved, partly separated hydroelastic patches, and check the measured radius.
+
+    With point friction each shape pair forms one group although its normals differ by up to 0.1 rad; the radius
+    is the stiffness-times-penetration weighted mean distance from the weighted centroid, in the plane normal to the
+    weighted normal; separated witnesses join the group but weigh nothing.
+    """
+
+    def modify(_solver, contacts):
+        rng = np.random.default_rng(31)
+        n = contacts.rigid_contact_max
+        angles = rng.uniform(-0.05, 0.05, size=(n, 2))
+        normal = np.column_stack((np.sin(angles[:, 0]), np.sin(angles[:, 1]), np.ones(n)))
+        normal /= np.linalg.norm(normal, axis=1, keepdims=True)
+        depth = rng.uniform(0.0, 1e-3, size=n)
+        depth[::4] = -2e-3
+        point1 = contacts.rigid_contact_point1.numpy()
+        point0 = point1 - depth[:, None] * normal
+        contacts.rigid_contact_normal.assign((-normal).astype(np.float32))
+        contacts.rigid_contact_point0.assign(point0.astype(np.float32))
+        contacts.rigid_contact_stiffness = wp.array(
+            rng.uniform(1e3, 1e4, size=n).astype(np.float32), dtype=float, device=device
+        )
+
+    for patches in (False, True):
+        with test.subTest(patches=patches):
+            expected, state, augmented, contacts = synthetic_fixture(device=device, patches=patches)
+            modify(expected, contacts)
+            compare(test, device=device, patches=patches, modify=modify)
+            run_oracle(expected, state, augmented, contacts)
+            count = int(contacts.rigid_contact_count.numpy()[0])
+            slots = expected._contact_slot.numpy()[:count]
+            worlds = expected._contact_world.numpy()[:count]
+            normals = -contacts.rigid_contact_normal.numpy()[:count].astype(np.float64)
+            p0 = contacts.rigid_contact_point0.numpy()[:count].astype(np.float64)
+            p1 = contacts.rigid_contact_point1.numpy()[:count].astype(np.float64)
+            stiffness = contacts.rigid_contact_stiffness.numpy()[:count].astype(np.float64)
+            gaps = np.sum(normals * (p0 - p1), axis=1)
+            groups = expected._torsion_stats["groups"]
+            if not patches:
+                # One group per shape pair: two per world.
+                test.assertEqual(len(groups), 2 * expected._world_count)
+            for group in groups:
+                members = [
+                    c for c in range(count) if worlds[c] == group["world"] and slots[c] in set(group["normal_rows"])
+                ]
+                weight = stiffness[members] * np.maximum(-gaps[members], 0.0)
+                normal = (weight[:, None] * normals[members]).sum(axis=0)
+                normal /= np.linalg.norm(normal)
+                points = 0.5 * (p0[members] + p1[members])
+                center = (weight[:, None] * points).sum(axis=0) / weight.sum()
+                offset = points - center
+                offset -= np.outer(offset @ normal, normal)
+                spread = (weight * np.linalg.norm(offset, axis=1)).sum() / weight.sum()
+                np.testing.assert_allclose(group["effective_radius_m"], max(spread, 0.01), rtol=1e-4)
 
 
 def test_touching_threshold_preserves_host_rounding(test, device):
@@ -1818,6 +1970,7 @@ for _fn in (
     test_capacity_losses_drop_rows_of_their_world_only,
     test_patch_segments_match_world_scan,
     test_patch_eligibility_and_point_cluster_edges,
+    test_hydroelastic_groups_match_host,
     test_touching_threshold_preserves_host_rounding,
     test_rejected_region_and_normal_clusters,
     test_more_than_host_global_capacity,

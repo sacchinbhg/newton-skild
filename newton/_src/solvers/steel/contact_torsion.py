@@ -12,6 +12,20 @@ shared sliding budget. Normal rows stay independent in both cases. It uses the
 same articulated response and bilateral projection as existing dense rows. All
 state is rebuilt per step; there is no anchor or elastic orientation memory.
 Host grouping precludes graphs and throughput use.
+
+Hydroelastic contacts (positive contact stiffness) measure their own footprint.
+With point friction the hydroelastic contacts of one shape pair, touching or
+separated, form one group whatever their normals, because a curved pressure patch
+is not coplanar and a separated (speculative) contact can carry load; a patch
+region stays one group. Each witness weighs its stiffness times its penetration,
+the force of its piece of the pressure field, and each touching witness weighs 1
+when none penetrates. The group's row turns about the weighted mean normal, and
+its radius is the weighted mean distance of the witnesses from their weighted
+centroid, but not less than the shapes' radius. A bounded spin row matters most
+on such small patches: the contacts' own tangent rows hold twist only through
+lever arms of the patch size, a mode that the Gauss-Seidel sweep converges at
+about the ratio of the body's spin inertia to its mass times the squared patch
+radius.
 """
 
 import warnings
@@ -131,6 +145,10 @@ class _Witness:
     gap: float
     anchor: bool
     """Whether this normal row is followed by its own tangent pair."""
+    hydroelastic: bool = False
+    """Whether the contact carries a positive hydroelastic stiffness."""
+    weight: float = 0.0
+    """Stiffness times penetration of a hydroelastic witness [N]; zero otherwise."""
 
 
 def _dot3(a, b):
@@ -166,8 +184,7 @@ def _contact_groups(solver, state, contacts):
     if count == 0:
         return []
     stiffness = contacts.rigid_contact_stiffness
-    if stiffness is not None and np.any(stiffness.numpy()[:count] > 0):
-        raise ValueError("Contact torsion does not support hydroelastic contacts")
+    stiffness = stiffness.numpy()[:count] if stiffness is not None else np.zeros(count, dtype=np.float32)
     paths = solver._contact_path.numpy()[:count]
     slots = solver._contact_slot.numpy()[:count]
     worlds = solver._contact_world.numpy()[:count]
@@ -205,7 +222,9 @@ def _contact_groups(solver, state, contacts):
         if a < 0 or b < 0 or radii is None or max(radii[a], radii[b]) <= 0.0:
             rejected.add(region)
             continue
-        if shape_types[a] not in _SUPPORTED_TYPES or shape_types[b] not in _SUPPORTED_TYPES:
+        hydroelastic = bool(stiffness[c] > 0.0)
+        # A hydroelastic footprint is measured, so its geometry needs no closed-form radius.
+        if not hydroelastic and (shape_types[a] not in _SUPPORTED_TYPES or shape_types[b] not in _SUPPORTED_TYPES):
             rejected.add(region)
             continue
         # Point friction gives every admitted normal its tangent pair. Patches give
@@ -242,18 +261,20 @@ def _contact_groups(solver, state, contacts):
         pa -= margins_a[c] * normals[c]
         pb += margins_b[c] * normals[c]
         gap = float(_dot3(normals[c], pa - pb))
-        if gap > _TOUCH_TOLERANCE and not patches:
+        # A hydroelastic group also holds its separated (speculative) contacts, which can carry load.
+        if gap > _TOUCH_TOLERANCE and not patches and not hydroelastic:
             continue
         admitted += 1
         if admitted > _MAX_GROUP_CONTACTS:
             raise RuntimeError("Contact torsion host grouping capacity exceeded; refusing dropped work")
-        witness = _Witness(world, slot, a, b, ba, bb, normals[c], (pa + pb) * 0.5, gap, anchor)
+        weight = float(np.float32(stiffness[c]) * np.float32(max(-gap, 0.0))) if hydroelastic else 0.0
+        witness = _Witness(world, slot, a, b, ba, bb, normals[c], (pa + pb) * 0.5, gap, anchor, hydroelastic, weight)
         if patches:
             groups.setdefault(region, []).append(witness)
             continue
         clusters = groups.setdefault((world, a, b, ba, bb), [])
         for cluster in clusters:
-            if all(
+            if (witness.hydroelastic and cluster[0].hydroelastic) or all(
                 _dot3(witness.normal, other.normal) >= _NORMAL_COSINE
                 and abs(_dot3(witness.normal, witness.point - other.point)) <= _TOUCH_TOLERANCE
                 for other in cluster
@@ -272,6 +293,44 @@ def _contact_groups(solver, state, contacts):
         if any(int(parents[witness.world, witness.slot]) not in members for witness in group):
             raise RuntimeError("Persistent friction patch load ring does not match its contact torsion group")
     return regions
+
+
+def _footprint_weights(group):
+    """Return the footprint weight of each witness of a group.
+
+    A hydroelastic witness weighs its stiffness times its penetration. When no witness penetrates, each touching
+    hydroelastic witness weighs 1.
+    """
+    weights = [np.float32(witness.weight) for witness in group]
+    if any(weight > 0.0 for weight in weights):
+        return weights
+    return [np.float32(witness.hydroelastic and witness.gap <= _TOUCH_TOLERANCE) for witness in group]
+
+
+def _hydroelastic_footprint(group):
+    """Return the weighted mean normal and radius of a group's hydroelastic witnesses, or None without one.
+
+    Sums run in float32 in member order, as the device preparation runs them.
+    """
+    weights = _footprint_weights(group)
+    total = np.float32(0.0)
+    normal = np.zeros(3, dtype=np.float32)
+    center = np.zeros(3, dtype=np.float32)
+    for witness, weight in zip(group, weights, strict=True):
+        total = np.float32(total + weight)
+        normal = (normal + weight * witness.normal.astype(np.float32)).astype(np.float32)
+        center = (center + weight * witness.point.astype(np.float32)).astype(np.float32)
+    length = np.float32(np.sqrt(np.float32(_dot3(normal, normal))))
+    if total <= 0.0 or length <= 0.0:
+        return None
+    normal = (normal / length).astype(np.float32)
+    center = (center / total).astype(np.float32)
+    spread = np.float32(0.0)
+    for witness, weight in zip(group, weights, strict=True):
+        offset = (witness.point.astype(np.float32) - center).astype(np.float32)
+        offset = (offset - _dot3(normal, offset) * normal).astype(np.float32)
+        spread = np.float32(spread + weight * np.float32(np.sqrt(_dot3(offset, offset))))
+    return normal, float(np.float32(spread / total))
 
 
 def _group_budget(solver, group, row_mu):
@@ -432,10 +491,14 @@ def prepare_torsion_rows(solver, state, augmented_state, contacts):
         fields["row_mu"][world, row] = coefficient
         # A patch can span shape pairs; it takes the largest radius, as one pair takes the larger of its two.
         radius = float(max(max(shape_radius[w.shape_a], shape_radius[w.shape_b]) for w in group))
+        normal = lead.normal
+        footprint = _hydroelastic_footprint(group)
+        if footprint is not None:
+            normal = footprint[0]
+            radius = max(radius, footprint[1])
         row_radius[world, row] = radius
         for witness in group:
             membership[world, witness.slot] = row
-        normal = lead.normal
         for body, sign in ((lead.body_a, 1.0), (lead.body_b, -1.0)):
             if body < 0:
                 continue
