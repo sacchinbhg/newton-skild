@@ -2087,9 +2087,14 @@ class SolverSteel(SolverBase, CouplingInterface):
       contacts share a patch only if their angular coefficients match. A contact with angular rows takes
       up to 6 rows instead of 3, free-body rows under the ``"immediate"`` response and propagation rows
       under ``"propagation"``; raise that capacity if :attr:`constraint_overflow` reports dropped rows.
-      The rows run with every solve mode and articulated contact response and need a CUDA device,
-      ``row_schedule="interleaved"``, ``friction_mode="fixed_normal"`` and no contact compliance; otherwise
-      free-body contacts keep sliding friction. Construction warns about rolling friction that gets no
+      The rows need a CUDA device, ``row_schedule="interleaved"``, ``friction_mode="fixed_normal"`` and no
+      contact compliance; otherwise free-body contacts keep sliding friction. They run with
+      ``solve_mode="serial"`` under either articulated contact response and with ``solve_mode="colored"``
+      under the ``"propagation"`` response. ``solve_mode="colored"`` with the ``"immediate"`` response on CUDA
+      raises :class:`NotImplementedError` at construction for these rows, as it does for contact torsion,
+      adhesion, contact compliance and a ``friction_mode`` other than ``"fixed_normal"``, when a world has more
+      than one responding articulation; with at most one per world the colored sweep is the serial one and
+      keeps them. Construction warns about rolling friction that gets no
       rolling pair: under unsupported options whenever a shape enables it, else for a candidate contact
       pair off the free-body route, since a contact takes rolling friction from either shape. The solver
       decides at construction whether to build the rows, so a solver built without them must be rebuilt
@@ -2111,8 +2116,9 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     Limitations:
 
-    - On a CPU device both solve modes run world-serial portable kernels (``"colored"``
-      sweeps in serial order). Features with only CUDA rows (contact compliance, a
+    - On a CPU device ``"serial"`` and ``"colored"`` with the ``"propagation"`` response run world-serial
+      portable kernels; the latter warns and sweeps in serial order. ``"colored"`` with the ``"immediate"``
+      response raises :class:`ValueError` on CPU, since immediate coloring needs CUDA. Features with only CUDA rows (contact compliance, a
       ``friction_mode`` other than ``"fixed_normal"``, joint friction and ``nesterov_momentum``) raise
       :class:`NotImplementedError` there, as does sleeping with ``solve_mode="colored"``;
       contact torsion raises :class:`ValueError`.
@@ -2444,7 +2450,8 @@ class SolverSteel(SolverBase, CouplingInterface):
           Construction and :meth:`notify_model_changed` with ``SHAPE_PROPERTIES`` raise :class:`ValueError`
           for a negative or non-finite value. Adhesion keeps the dense mass factors and raises
           :class:`NotImplementedError` with ``enable_sleeping``, ``contact_compliance``,
-          ``contact_regularization > 0`` and contact torsion.
+          ``contact_regularization > 0`` and contact torsion, and with ``solve_mode="colored"`` and the
+          ``"immediate"`` response when a world has more than one responding articulation.
 
           .. experimental::
 
@@ -2701,9 +2708,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 across all worlds; contacts left without a color run last, in the order set by
                 ``propagation_color_order``. With immediate response, colored CUDA sweeps
                 schedule independent articulations together and apply full generalized
-                impulse responses after each color. On CPU, serial sweeps and the portable
-                propagation ordering are available. The CUDA-only features
-                listed in the class description raise :class:`NotImplementedError`.
+                impulse responses after each color. On CPU, ``"colored"`` with the ``"propagation"``
+                response warns and runs the serial propagation sweep in row order, so its results differ
+                from CUDA; ``"colored"`` with the ``"immediate"`` response needs CUDA and raises
+                :class:`ValueError` on CPU. The CUDA-only features listed in the class description raise
+                :class:`NotImplementedError`.
 
                 .. deprecated:: 1.8
                     ``"matrix_free"`` maps to ``"serial"``, and ``"split"``, whose dense Delassus
@@ -2957,8 +2966,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                 :func:`newton.eval_fk`'s in their last bit.
             use_parallel_streams: Run the factorization, unconstrained solve and response
                 kernels of each articulation-size group on a CUDA stream of its own, so groups
-                of different sizes overlap. Results are unchanged; CPU devices and models with
-                one size group ignore it.
+                of different sizes overlap. On CUDA, with augmented drives, no loop-closing joints and
+                DOFs owned by one articulation each, it also selects the fused mass-matrix assembly and
+                factorization of size groups whose articulations share one topology (also with a single
+                size group, for example free bodies only), and, with joint limits, the sparse-diagonal
+                contact solve for worlds of one diagonal-mass and one small dense articulation, which
+                projects the diagonal articulation's limits per DOF. The streams themselves do not change
+                results, but these paths are not bitwise identical to the default ones: the fused
+                factorization matches the separate kernels up to float32 rounding (one step of a free
+                body differs by about ``1e-7`` m, one step of a contact pile by up to ``1e-5`` m), and like
+                any rounding difference this grows in chaotic scenes. CPU devices ignore the option.
             double_buffer: Keep two sets of the grouped mass-matrix and Jacobian buffers and
                 clear the set a step used on a separate CUDA stream, which the step joins
                 before it returns. Results are unchanged; CPU devices and the sparse mass
@@ -3164,9 +3181,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 that row of its last member. The serial sweep solves the torsion rows after the
                 other rows; the colored sweep solves each in its last member's contact unit, after
                 the rows of the group's other members. Both use the same budget, and both solve
-                modes require ``contact_torsion_device=True`` and ``velocity_iterations=0``.
-                ``solve_mode="colored"`` rejects contact torsion with ``contact_compliance``, whose
-                contacts are hydroelastic.
+                modes require ``contact_torsion_device=True`` and ``velocity_iterations=0``. The colored
+                sweep here is the one of the ``"propagation"`` response; ``solve_mode="colored"`` with the
+                ``"immediate"`` response raises :class:`NotImplementedError` for contact torsion when a
+                world has more than one responding articulation. ``solve_mode="colored"`` rejects contact
+                torsion with ``contact_compliance``, whose contacts are hydroelastic.
                 When propagation rows overflow, a group keeps the contacts that received rows
                 and the step does not raise: it sets :attr:`constraint_overflow`, warns when
                 ``warn_constraint_overflow`` is set, and :meth:`check_constraint_capacity`
@@ -3183,8 +3202,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 (``None`` or ``0`` for ``friction_anchor_beta``; ``None`` warns), positive
                 ``iterations``, no warm start, no velocity-only iterations, no contact
                 regularization, no shared anchors and zero shape restitution. With
-                ``solve_mode="colored"`` the colored sweep solves the compliant rows, without
-                contact torsion; ``"propagation"`` with ``solve_mode="serial"`` rejects it. The contacts must carry the
+                ``solve_mode="colored"`` and the ``"propagation"`` response the colored sweep solves the
+                compliant rows, without contact torsion; with the ``"immediate"`` response it raises
+                :class:`NotImplementedError` when a world has more than one responding articulation; ``"propagation"`` with ``solve_mode="serial"`` rejects it. The contacts must carry the
                 hydroelastic material arrays. The rows are prepared on the device, so
                 :meth:`step` can be captured in a CUDA graph. Invalid input (for example a
                 compliant contact lost to a row capacity, even with ``warn_constraint_overflow``

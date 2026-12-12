@@ -40,7 +40,7 @@ from newton._src.solvers.steel.solver_steel import (
 )
 from newton.solvers import SolverBase, SolverSteel
 from newton.tests.steel._fixtures import COLORED_VARIANTS, select_colored_variant, set_torsion_radius
-from newton.tests.unittest_utils import add_function_test, get_test_devices, requires
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices, requires
 
 _DT = 1.0 / 480.0
 _RUN_TO_RUN = wp.DeterministicMode.RUN_TO_RUN
@@ -3045,8 +3045,44 @@ def test_parent_wrench_reads_only_the_contact_row_family(test, device):
         )
 
 
+def test_colored_immediate_rejects_the_angular_rows(test, device):
+    """Pin the documented solve-mode support of the angular rows: colored immediate raises when it colors."""
+    cfg = newton.ModelBuilder.ShapeConfig(
+        friction_mode=newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING, mu_torsional=0.01, mu_rolling=0.001
+    )
+
+    def build(boxes):
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        builder.add_ground_plane()
+        for i in range(boxes):
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.3 * i, 0.0, 0.1), wp.quat_identity()))
+            builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
+        return builder.finalize(device=device)
+
+    two = build(2)
+    for options in (
+        {"solve_mode": "serial", "articulated_contact_response": "immediate"},
+        {"solve_mode": "serial", "articulated_contact_response": "propagation"},
+        {"solve_mode": "colored", "articulated_contact_response": "propagation"},
+    ):
+        with test.subTest(**options):
+            test.assertTrue(SolverSteel(two, **options)._free_rigid_angular_rows)
+    with test.assertRaisesRegex(NotImplementedError, "Immediate coloring"):
+        SolverSteel(two, solve_mode="colored", articulated_contact_response="immediate")
+    # With one responding articulation per world the colored sweep is the serial one and keeps the rows.
+    test.assertTrue(SolverSteel(build(1), solve_mode="colored")._free_rigid_angular_rows)
+
+
 class TestFreeRigidAngularRowBuilder(unittest.TestCase):
     pass
+
+
+add_function_test(
+    TestFreeRigidAngularRowBuilder,
+    "test_colored_immediate_rejects_the_angular_rows",
+    test_colored_immediate_rejects_the_angular_rows,
+    devices=get_cuda_test_devices(),
+)
 
 
 add_function_test(
