@@ -499,6 +499,99 @@ def test_image_frame_is_the_collision_pose(test, device):
         test.assertGreater(float(sensor.counterpart_normal_force.numpy()[0, 0]), 1.0)
 
 
+def _moving_pad_torque(test, device, solver_name):
+    """Step a sliding, spinning pad once under a fixed sphere; compare the pad's solver torque with the solver's.
+
+    The pad is shape 0 of its contacts, so the sensor translates a torque about the pad's centre of mass, which
+    moves by about 1 mm in the step. The solver's torque about the image origin is computed from the contact
+    points and forces, at the pose where the solver applies them: after the step for SolverVBD and SolverXPBD,
+    at the collision pose for SolverMuJoCo.
+    """
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    cfg = _shape_config(1.0e10)
+    cfg.mu_torsional = 0.0
+    cfg.mu_rolling = 0.0
+    body = builder.add_body(xform=wp.transform((0.0, 0.0, -0.005), wp.quat_identity()))
+    pad = builder.add_shape_box(body, hx=0.015, hy=0.015, hz=0.005, cfg=cfg)
+    builder.body_mass[body] = 1.0
+    builder.body_inv_mass[body] = 1.0
+    builder.body_inertia[body] = wp.mat33(np.eye(3) * 1.0e-4)
+    builder.body_inv_inertia[body] = wp.mat33(np.eye(3) * 1.0e4)
+    sphere_xform = wp.transform((0.002, 0.0, RADIUS - 5.0e-4), wp.quat_identity())
+    sphere = builder.add_shape_sphere(-1, xform=sphere_xform, radius=RADIUS, cfg=cfg)
+    builder.color()
+    model = builder.finalize(device=device)
+    pipeline = _pipeline(model, output_pressure_faces=True)
+    contacts = pipeline.contacts()
+    if solver_name == "vbd":
+        solver = newton.solvers.SolverVBD(model, iterations=4)
+    elif solver_name == "xpbd":
+        solver = newton.solvers.SolverXPBD(model, iterations=4)
+    else:
+        solver = newton.solvers.SolverMuJoCo(model, use_mujoco_contacts=False, nconmax=256, njmax=1536)
+    sensor = SensorHydroelasticTactile(
+        model, pipeline, [pad], image_xform=PAD_TOP, resolution=(16, 16), extent=(0.016, 0.016)
+    )
+    observables = solver.observables(kinds=sensor.solver_observable_kinds, contacts=contacts)
+    state_0, state_1 = model.state(), model.state()
+    # 0.25 m/s along x; the spin about z makes the pad slip along y under the sphere, so friction has a y part.
+    qd = np.array([0.25, 0.0, 0.0, 0.0, 0.0, 100.0], np.float32)
+    state_0.body_qd.assign(qd[None])
+    state_0.joint_qd.assign(qd)
+    pipeline.collide(state_0, contacts)
+    q_collision = state_0.body_q.numpy()[0].copy()
+    solver.step(state_0, state_1, None, contacts, 0.004, observables=observables)
+    q_after = state_1.body_q.numpy()[0]
+    test.assertGreater(abs(q_after[0] - q_collision[0]), 5.0e-4)
+    sensor.update(state_1, contacts, observables=observables)
+
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertGreater(count, 0)
+    np.testing.assert_array_equal(contacts.rigid_contact_shape0.numpy()[:count], pad)
+    np.testing.assert_array_equal(contacts.rigid_contact_shape1.numpy()[:count], sphere)
+    force = observables.contact_f.numpy()[:count, :3]  # on the pad
+
+    def surface(q, point):
+        x = wp.transform(q[:3], q[3:])
+        return np.array([wp.transform_point(x, wp.vec3(*p)) for p in point])
+
+    pad_point = contacts.rigid_contact_point0.numpy()[:count] + contacts.rigid_contact_offset0.numpy()[:count]
+    if solver_name == "mujoco":
+        # MuJoCo applies the force at the midpoint of the two surface points at the collision pose; the sphere is
+        # static, so its points are in world frame.
+        sphere_point = contacts.rigid_contact_point1.numpy()[:count] + contacts.rigid_contact_offset1.numpy()[:count]
+        applied = 0.5 * (surface(q_collision, pad_point) + sphere_point)
+    else:
+        applied = surface(q_after, pad_point)
+    # At the collision pose the image frame is the world frame.
+    np.testing.assert_allclose(q_collision, [0.0, 0.0, -0.005, 0.0, 0.0, 0.0, 1.0], atol=1.0e-7)
+    expected = np.cross(applied, force).sum(axis=0)
+    np.testing.assert_allclose(sensor.counterpart_solver_force.numpy()[0, 0], force.sum(axis=0), rtol=1.0e-5)
+    torque = sensor.counterpart_solver_torque.numpy()[0, 0]
+    test.assertGreater(abs(expected[2]), 1.0e-4)
+    # SolverXPBD sums its torque over iterates that end at the pose after the step, so it matches only closely.
+    # The torque about the centre of mass at the collision pose is off by about a third here.
+    atol = (0.03 if solver_name == "xpbd" else 1.0e-3) * np.abs(expected).max()
+    np.testing.assert_allclose(torque, expected, rtol=0.02, atol=atol)
+
+    # SolverVBD and SolverXPBD need the state their step wrote.
+    if solver_name != "mujoco":
+        with test.assertRaisesRegex(ValueError, "state"):
+            sensor.update(None, contacts, observables=observables)
+
+
+def test_moving_body_torque_uses_the_solvers_reference(test, device):
+    """Translate SolverVBD's and SolverXPBD's contact torques about the centre of mass after the step."""
+    for solver_name in ("vbd", "xpbd"):
+        with test.subTest(solver=solver_name):
+            _moving_pad_torque(test, device, solver_name)
+
+
+def test_moving_body_torque_of_mujoco(test, device):
+    """Translate SolverMuJoCo's contact torques about the centre of mass at the collision pose."""
+    _moving_pad_torque(test, device, "mujoco")
+
+
 def test_scaled_images_need_a_share_of_the_solver_force(test, device):
     """Keep a counterpart's solver_pressure and shear at zero when its field carries too little of the solver force."""
     rows = cols = 4
@@ -614,15 +707,13 @@ for _fn in (
     test_worlds_are_separate,
     test_images_are_empty_without_penetrating_faces,
     test_image_frame_is_the_collision_pose,
+    test_moving_body_torque_uses_the_solvers_reference,
 ):
     add_function_test(TestSensorHydroelasticTactile, _fn.__name__, _fn, devices=devices)
-add_function_test(
-    TestSensorHydroelasticTactile,
-    "test_contact_torque_convention_of_a_second_solver",
-    test_contact_torque_convention_of_a_second_solver,
-    devices=devices,
-    requires=("mujoco", "mujoco_warp"),
-)
+for _fn in (test_contact_torque_convention_of_a_second_solver, test_moving_body_torque_of_mujoco):
+    add_function_test(
+        TestSensorHydroelasticTactile, _fn.__name__, _fn, devices=devices, requires=("mujoco", "mujoco_warp")
+    )
 for _fn in (
     test_pressure_face_buffer_size,
     test_torque_of_a_pressure_spot_narrower_than_a_pixel,

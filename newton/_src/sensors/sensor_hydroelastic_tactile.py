@@ -22,16 +22,30 @@ from .sensor_tactile import _hydroelastic_counterpart_table
 
 _SPLAT_GRID = wp.constant(16384)
 
+# The point about which a solver writes the torque part of ``contact_f`` for a dynamic shape 0.
+_TORQUE_ABOUT_COLLISION_COM = wp.constant(0)  # body 0's centre of mass at the step's input pose
+_TORQUE_ABOUT_STATE_COM = wp.constant(1)  # body 0's centre of mass at the pose after the step
+_TORQUE_IS_COUPLE = wp.constant(2)  # a pure couple, with the force at the contact point
 
-def _contact_torque_is_couple(observables: SolverBase.Observables) -> bool:
-    """Whether the solver behind ``observables`` reports ``contact_f`` torques as pure couples.
 
-    The documented convention is the torque about the centre of mass of shape 0's body; SolverSteel documents
-    a couple instead (docs/concepts/solver_observables.rst).
+def _contact_torque_reference(observables: SolverBase.Observables) -> int:
+    """The point about which the solver behind ``observables`` writes ``contact_f`` torques.
+
+    The documented convention is the torque about the centre of mass of shape 0's body
+    (docs/concepts/solver_observables.rst). SolverMuJoCo and SolverKamino take that centre at the step's input
+    pose; SolverVBD evaluates the wrench at its final iterate, and SolverXPBD accumulates it over iterates that
+    end at the pose after the step. SolverSteel writes a couple.
     """
     from ..solvers.steel.solver_steel import SolverSteel  # noqa: PLC0415
+    from ..solvers.vbd.solver_vbd import SolverVBD  # noqa: PLC0415
+    from ..solvers.xpbd.solver_xpbd import SolverXPBD  # noqa: PLC0415
 
-    return isinstance(observables._solver, SolverSteel)
+    solver = observables._solver
+    if isinstance(solver, SolverSteel):
+        return int(_TORQUE_IS_COUPLE)
+    if isinstance(solver, (SolverVBD, SolverXPBD)):
+        return int(_TORQUE_ABOUT_STATE_COM)
+    return int(_TORQUE_ABOUT_COLLISION_COM)
 
 
 @wp.func
@@ -140,9 +154,10 @@ def _solver_wrench_kernel(
     contact_offset0: wp.array[wp.vec3],
     contact_offset1: wp.array[wp.vec3],
     contact_f: wp.array[wp.spatial_vector],
-    torque_is_couple: int,
+    torque_reference: int,
     shape_world: wp.array[wp.transform],
     shape_transform: wp.array[wp.transform],
+    body_q: wp.array[wp.transform],
     body_com: wp.array[wp.vec3],
     shape_body: wp.array[wp.int32],
     shape_sensor: wp.array[wp.int32],
@@ -155,8 +170,9 @@ def _solver_wrench_kernel(
     """Sum the solver's contact wrench on each pad per counterpart, about the image origin, in the image frame.
 
     ``contact_f`` holds the force on shape 0's body and its torque about that body's centre of mass (the world
-    origin for a static shape 0), or, with ``torque_is_couple``, a pure couple whose force acts at the contact
-    point. Body poses are those of the collision pass, recovered from its shape poses ``shape_world``.
+    origin for a static shape 0), or a pure couple whose force acts at the contact point; ``torque_reference``
+    says which, and at which pose. The collision pose comes from the collision pass's shape poses
+    ``shape_world``, the pose after the step from ``body_q`` (read only for ``_TORQUE_ABOUT_STATE_COM``).
     """
     c = wp.tid()
     if c >= contact_count[0]:
@@ -173,13 +189,16 @@ def _solver_wrench_kernel(
     f0 = wp.spatial_top(contact_f[c])
     # moment of the wrench on body 0 about the world origin
     reference = wp.vec3(0.0)
-    if torque_is_couple != 0:
+    if torque_reference == _TORQUE_IS_COUPLE:
         reference = 0.5 * (
             contact_surface_point(x0, contact_point0[c], contact_offset0[c])
             + contact_surface_point(x1, contact_point1[c], contact_offset1[c])
         )
     elif body0 >= 0:
-        reference = wp.transform_point(x0, body_com[body0])
+        if torque_reference == _TORQUE_ABOUT_STATE_COM:
+            reference = wp.transform_point(body_q[body0], body_com[body0])
+        else:
+            reference = wp.transform_point(x0, body_com[body0])
     moment = wp.spatial_bottom(contact_f[c]) + wp.cross(reference, f0)
     for side in range(2):
         pad = shape0
@@ -384,18 +403,30 @@ class SensorHydroelasticTactile:
     Only solver contacts between the pad and a counterpart enter the solver
     outputs; contacts with other shapes, or with counterparts whose faces miss the
     image, do not move the image (they stay in the per-counterpart arrays).
-    Solvers differ in what the torque part of ``contact_f`` means.
-    :class:`~newton.solvers.SolverMuJoCo` and :class:`~newton.solvers.SolverKamino`,
-    and :class:`~newton.solvers.SolverVBD` by its documentation, write the torque of the
-    contact force about the centre of mass of shape 0's body (the world origin for a
-    static shape 0), the convention in :ref:`solver_observables`; the sensor takes the
-    moment about its image origin as ``tau + (com - origin) x f``.
-    :class:`~newton.solvers.SolverSteel` writes a pure couple instead (zero, or the
-    rolling and spin friction couple of free-body contacts) with the force acting at
-    the contact point; the sensor detects that solver and takes
-    ``tau + (p - origin) x f``, with ``p`` the midpoint of the two effective surface
-    points as in :class:`~newton.sensors.SensorContact`. Other solvers are read with
-    the documented convention.
+    Solvers differ in what the torque part of ``contact_f`` means, and the sensor
+    detects the solver behind the observables. Most write the torque of the contact
+    force about the centre of mass ``com`` of shape 0's body (the world origin for a
+    static shape 0), the convention in :ref:`solver_observables`, and the sensor takes
+    the moment about its image origin as ``tau + (com - origin) x f``. They differ in
+    the pose of that centre of mass, which moves during the step:
+
+    - :class:`~newton.solvers.SolverMuJoCo` and :class:`~newton.solvers.SolverKamino`
+      use the step's input pose, the pose of the collision pass. Other solvers are
+      read the same way.
+    - :class:`~newton.solvers.SolverVBD` evaluates the wrench at its final iterate, and
+      :class:`~newton.solvers.SolverXPBD` sums it over its iterates, which end there.
+      For these two, :meth:`update` reads ``com`` from the state the step wrote, so
+      ``state`` is then required.
+    - :class:`~newton.solvers.SolverSteel` writes a pure couple (zero, or the rolling
+      and spin friction couple of free-body contacts) with the force acting at the
+      contact point. The sensor takes ``tau + (p - origin) x f``, with ``p`` the
+      midpoint of the two effective surface points at the collision pose, as in
+      :class:`~newton.sensors.SensorContact`.
+
+    For SolverVBD and SolverXPBD on a moving body, the force then acts at the contact
+    point where the step left the body, and the image shows the collision pose. When
+    that point moves by ``d`` in the step, :attr:`counterpart_normal_torque` includes
+    about ``d x f``.
 
     :class:`~newton.sensors.SensorTactile` searches the pressure balance along each
     taxel's normal and reports the skin's normal deformation [m] without a contact
@@ -409,7 +440,8 @@ class SensorHydroelasticTactile:
     the poses at which the faces were written. Solvers such as
     :class:`~newton.solvers.SolverVBD` and :class:`~newton.solvers.SolverXPBD` change
     the body poses of their input state during a step, so reading the pads' poses
-    from a state after the step would shift the image.
+    from a state after the step would shift the image. The state passed to
+    :meth:`update` does not move the image; it serves only the torque reference above.
 
     Memory: the per-counterpart images take ``4 * S * C * H * W`` bytes, with ``C`` the
     largest number of counterparts of one sensor (every hydroelastic shape the
@@ -441,10 +473,10 @@ class SensorHydroelasticTactile:
             )
             observables = solver.observables(kinds=sensor.solver_observable_kinds, contacts=contacts)
 
-            # each step: collide, step, then read the sensor (at the collision poses)
+            # each step: collide, step, then read the sensor (images at the collision poses)
             pipeline.collide(state_0, contacts)
             solver.step(state_0, state_1, control, contacts, dt, observables=observables)
-            sensor.update(contacts=contacts, observables=observables)
+            sensor.update(state_1, contacts, observables=observables)
             state_0, state_1 = state_1, state_0
             pressure = sensor.pressure.numpy()  # (S, 32, 32) [Pa]
     """
@@ -622,8 +654,12 @@ class SensorHydroelasticTactile:
         Performs no host synchronization.
 
         Args:
-            state: Not read. The pad and body poses are those of the last collision
-                pass, kept with its faces, so any state (or None) gives the same images.
+            state: The state the solver step wrote. The images do not depend on it: the
+                pad and body poses are those of the last collision pass, kept with its
+                faces. It is read only to translate the contact torques of
+                :class:`~newton.solvers.SolverVBD` and :class:`~newton.solvers.SolverXPBD`,
+                which are about the body centres of mass after the step, and is then
+                required. Otherwise it is not read and may be None.
             contacts: The contacts of that pass, required with ``observables``.
             observables: Solver observables with
                 :attr:`~newton.solvers.SolverBase.Observables.contact_f` for ``contacts``.
@@ -633,10 +669,12 @@ class SensorHydroelasticTactile:
         Raises:
             ValueError: If ``observables`` belong to a different model, carry no
                 contact forces, or were produced with a different ``contacts``
-                instance, or if only one of ``contacts`` and ``observables`` is given.
+                instance, if only one of ``contacts`` and ``observables`` is given,
+                or if ``state`` is None while the solver's contact torques need it.
         """
         contact_f = None
-        torque_is_couple = 0
+        torque_reference = int(_TORQUE_ABOUT_COLLISION_COM)
+        body_q = None
         if observables is not None or contacts is not None:
             if observables is None or contacts is None:
                 raise ValueError("Pass both contacts and observables, or neither.")
@@ -653,7 +691,14 @@ class SensorHydroelasticTactile:
                     "Contact solver observables were produced with a different Contacts instance; "
                     "pass the Contacts used by the step that produced them."
                 )
-            torque_is_couple = int(_contact_torque_is_couple(observables))
+            torque_reference = _contact_torque_reference(observables)
+            if torque_reference == int(_TORQUE_ABOUT_STATE_COM) and self._model.body_count > 0:
+                if state is None:
+                    raise ValueError(
+                        f"{type(observables._solver).__name__} reports contact torques about the body centres of "
+                        "mass after the step; pass the state that step wrote to update()."
+                    )
+                body_q = state.body_q
         model = self._model
         faces = self._hydro.get_pressure_faces()
         S, C = self.counterparts.shape
@@ -710,9 +755,10 @@ class SensorHydroelasticTactile:
                     contacts.rigid_contact_offset0,
                     contacts.rigid_contact_offset1,
                     contact_f,
-                    torque_is_couple,
+                    torque_reference,
                     faces.shape_transform,
                     model.shape_transform,
+                    body_q,
                     model.body_com,
                     model.shape_body,
                     self._shape_sensor,
