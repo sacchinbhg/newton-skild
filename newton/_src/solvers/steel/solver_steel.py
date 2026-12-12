@@ -10932,6 +10932,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         dim=contacts.rigid_contact_max,
                         inputs=[
                             contacts.rigid_contact_count,
+                            self._friction_patches.view,
                             self._friction_patches.current,
                             state_in.body_q,
                             state_out.body_q,
