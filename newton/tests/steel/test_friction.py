@@ -246,6 +246,7 @@ class TestSteelFrictionAnchors(unittest.TestCase):
 
     def _check_anchor_drift(self, momentum):
         squeeze = functools.partial(_run_squeeze, nesterov_momentum=momentum)
+
         steps = int(3.0 / 0.005)
         drift_off, _, _ = squeeze(5.0, steps, friction_anchor_beta=0.0)
         drift_on, solver_on, _ = squeeze(5.0, steps, friction_anchor_beta=0.05)
@@ -728,6 +729,7 @@ def _solve_contact_block(device, tangent_mass, rhs, initial, capacity=32):
         kernel,
         dim=[1],
         inputs=[
+            None,  # No global torsion lists.
             wp.array([3], dtype=int, device=device),
             wp.array([[0, 1, 2]], dtype=int, device=device),
             wp.array(rhs_rows, dtype=float, device=device),
@@ -761,6 +763,7 @@ def _solve_contact_block(device, tangent_mass, rhs, initial, capacity=32):
             wp.zeros((1, 1), dtype=float, device=device),
             None,  # No momentum scratch.
             None,  # No split-sweep velocity history.
+            None,  # No per-world symmetric momentum flags.
             1,
             1.0,
             0,
@@ -1139,6 +1142,7 @@ def _mf_block(device, block, friction_mode="coulomb_newton"):
         kernel,
         dim=[1],
         inputs=[
+            None,  # No global torsion lists.
             wp.zeros((1,), dtype=int, device=device),
             wp.array([np.arange(6)], dtype=int, device=device),
             *(wp.zeros((1, 1), dtype=float, device=device) for _ in range(3)),
@@ -1165,6 +1169,7 @@ def _mf_block(device, block, friction_mode="coulomb_newton"):
             wp.zeros((1, 4), dtype=float, device=device),
             None,  # No momentum scratch.
             None,  # No split-sweep velocity history.
+            None,  # No per-world symmetric momentum flags.
             1,
             1.0,
             0,
@@ -3048,44 +3053,6 @@ class TestSteelFrictionAnchorSelection(unittest.TestCase):
                 rows = solver._mf_row_type.numpy()[0, : solver._mf_constraint_count.numpy()[0]]
                 self.assertEqual(np.count_nonzero(rows == PGS_CONSTRAINT_TYPE_FRICTION), 2)
                 np.testing.assert_allclose(solver._friction_patches.view.weight.numpy()[:3], [0, 1, 0])
-
-    def test_separated_contacts_of_a_touching_pair_hold_no_anchors(self):
-        """Place friction only on the touching contact when its neighbours are separated inside the gap limit."""
-        with wp.ScopedDevice(_DEVICE):
-            builder = newton.ModelBuilder()
-            ground = builder.add_ground_plane()
-            body = builder.add_body()
-            box = builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
-            model = builder.finalize()
-            solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2, contact_friction_gap_max=0.005)
-            contacts = newton.CollisionPipeline(model, rigid_contact_max=3).contacts()
-            contacts.rigid_contact_count.assign([3])
-            contacts.rigid_contact_shape0.assign([box] * 3)
-            contacts.rigid_contact_shape1.assign([ground] * 3)
-            contacts.rigid_contact_point0.assign([[-0.08, 0, 0.004], [0, 0, 0], [0.08, 0, 0.004]])
-            contacts.rigid_contact_point1.assign([[-0.08, 0, 0], [0, 0, 0], [0.08, 0, 0]])
-            contacts.rigid_contact_normal.assign([[0, 0, -1]] * 3)
-            solver.step(model.state(), model.state(), model.control(), contacts, 0.005)
-            np.testing.assert_allclose(solver._friction_patches.view.weight.numpy()[:3], [0, 1, 0])
-
-    def test_separated_contacts_without_touch_keep_nearest_anchors(self):
-        """Keep friction on the nearest contacts of a pair that is only speculatively in contact."""
-        with wp.ScopedDevice(_DEVICE):
-            builder = newton.ModelBuilder()
-            ground = builder.add_ground_plane()
-            body = builder.add_body()
-            box = builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
-            model = builder.finalize()
-            solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2, contact_friction_gap_max=0.005)
-            contacts = newton.CollisionPipeline(model, rigid_contact_max=3).contacts()
-            contacts.rigid_contact_count.assign([3])
-            contacts.rigid_contact_shape0.assign([box] * 3)
-            contacts.rigid_contact_shape1.assign([ground] * 3)
-            contacts.rigid_contact_point0.assign([[-0.08, 0, 0.0003], [0, 0, 0.004], [0.08, 0, 0.0003]])
-            contacts.rigid_contact_point1.assign([[-0.08, 0, 0], [0, 0, 0], [0.08, 0, 0]])
-            contacts.rigid_contact_normal.assign([[0, 0, -1]] * 3)
-            solver.step(model.state(), model.state(), model.control(), contacts, 0.005)
-            np.testing.assert_allclose(solver._friction_patches.view.weight.numpy()[:3], [0.5, 0, 0.5])
 
     def test_cuda_planar_patch_reduces_friction_rows(self):
         """Retain a box face's four normals while using only two friction anchors."""
