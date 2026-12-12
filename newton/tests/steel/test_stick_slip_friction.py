@@ -500,6 +500,45 @@ def test_slip_speed_counts_only_bodies_that_can_move(test, device):
         test.assertEqual(solver._stick_slip_mobile.numpy()[:2].tolist(), [1, 1])
 
 
+def _fixed_chain_mobility(device, closure):
+    """Return the slip mobility of a free root with two links fixed in a chain behind it (root -> mid -> leaf).
+
+    With ``closure`` a disabled fixed joint outside the articulation joins the leaf back to the root.
+    """
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    inertia = wp.mat33(np.eye(3, dtype=np.float32))
+    root = builder.add_link(mass=1.0, inertia=inertia)
+    mid = builder.add_link(mass=1.0, inertia=inertia)
+    leaf = builder.add_link(mass=1.0, inertia=inertia)
+    joints = [
+        builder.add_joint_free(parent=-1, child=root),
+        builder.add_joint_fixed(parent=root, child=mid),
+        builder.add_joint_fixed(parent=mid, child=leaf),
+    ]
+    builder.add_articulation(joints)
+    if closure:
+        builder.add_joint_fixed(parent=leaf, child=root, enabled=False)
+    builder.add_shape_box(leaf, hx=HALF, hy=HALF, hz=HALF, cfg=_config(MU_KINETIC, MU_STATIC))
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, stick_slip_friction=True)
+    first = solver._stick_slip_mobile.numpy().tolist()
+    # The same walk runs when the kinematic flags are refreshed.
+    solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+    refreshed = solver._stick_slip_mobile.numpy().tolist()
+    return first, refreshed
+
+
+def test_a_joint_outside_the_tree_does_not_change_slip_mobility(test, device):
+    """Only tree joints decide which bodies friction can move. A disabled closure from the leaf back to the root
+    makes a cycle of joints; the constructor must finish, with the mobility of the open tree."""
+    open_tree, open_refresh = _fixed_chain_mobility(device, closure=False)
+    closed, closed_refresh = _fixed_chain_mobility(device, closure=True)
+    test.assertEqual(open_tree, [1, 1, 1])
+    test.assertEqual(closed, open_tree)
+    test.assertEqual(open_refresh, open_tree)
+    test.assertEqual(closed_refresh, open_tree)
+
+
 def _stale_static_rows(device, rows):
     """Return the contact row count of a body on ``rows`` rows of three sphere pads after ``mu`` is raised to 0.8.
 
@@ -718,6 +757,7 @@ for _fn in (
     test_frictionless_pair_stays_frictionless,
     test_welded_platform_mass_does_not_change_sliding_friction,
     test_slip_speed_counts_only_bodies_that_can_move,
+    test_a_joint_outside_the_tree_does_not_change_slip_mobility,
     test_stale_static_coefficients_below_mu_share_a_patch,
     test_static_share_survives_an_underflowed_kinetic_share,
     test_static_coefficients_are_stored_only_with_the_option,

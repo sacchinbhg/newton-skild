@@ -5158,7 +5158,9 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         A body is mobile if a joint with degrees of freedom lies between it and its nearest kinematic ancestor or the
         world. A kinematic body, a body fixed to a kinematic parent or to the world, and a body outside every joint
-        tree are not. Refreshed with the kinematic flags.
+        tree are not. Only the joints of an articulation tree count: a joint outside the trees (a loop closure, also
+        a disabled one) does not change which bodies can move, and may close a cycle. Refreshed with the kinematic
+        flags.
         """
         model = self.model
         mobile = np.zeros(max(model.body_count, 1), dtype=np.int32)
@@ -5167,8 +5169,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             joint_parent = model.joint_parent.numpy()
             joint_child = model.joint_child.numpy()
             joint_qd_start = model.joint_qd_start.numpy()
+            # Tree joints only (as _build_body_maps): the parents of a tree end at a root, so the walk ends.
+            tree = joint_child >= 0
+            if model.joint_articulation is not None:
+                tree &= model.joint_articulation.numpy() >= 0
             joint_of = np.full(model.body_count, -1, dtype=np.int64)
-            joint_of[joint_child] = np.arange(model.joint_count)
+            joint_of[joint_child[tree]] = np.nonzero(tree)[0]
             for body in range(model.body_count):
                 current = body
                 while current >= 0 and not kinematic[current]:
