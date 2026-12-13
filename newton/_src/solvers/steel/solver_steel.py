@@ -2348,6 +2348,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     use_parallel_streams = _ConstructionOption()
     double_buffer = _ConstructionOption()
     friction_anchor_beta = _ConstructionOption()
+    friction_patch_limit_surface = _ConstructionOption()
     reuse_kinematics = _ConstructionOption()
     contact_regularization = _ConstructionOption()
     velocity_iterations = _ConstructionOption()
@@ -2643,6 +2644,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         use_parallel_streams: bool = False,
         double_buffer: bool = False,
         friction_anchor_beta: float | None = None,
+        friction_patch_limit_surface: Literal["anchors", "ellipsoid"] = "anchors",
         contact_regularization: float = 0.0,
         velocity_iterations: int = 0,
         velocity_drive_mode: Literal["freeze", "active"] = "freeze",
@@ -2978,6 +2980,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                 by body pair and geometry, independently of collision contact matching. A
                 one-anchor region has no torsional friction of its own. Call :meth:`reset`
                 after teleporting a body to discard its history.
+            friction_patch_limit_surface: Bound on a two-anchor region's friction. ``"anchors"`` bounds
+                each anchor by its own disk of its share of the region's Coulomb budget, so a flat face holds a
+                twist of ``mu N d``, ``d`` half the anchor span: 1.5 (disk) to 1.98 (10:1 bar) times the
+                uniform-pressure value. ``"ellipsoid"`` (experimental) bounds the region's force ``F`` at its
+                center of pressure and its moment ``tau`` about the normal together,
+                ``|F|^2 + (tau / r)^2 <= (mu N)^2``, with ``r`` the mean distance of a uniformly pressed rectangle
+                spanning the contacts, and solves the two anchors' rows together. The ellipsoid is within 7 % of
+                the exact surface of a uniformly pressed face, so static twist holds drop to about the
+                uniform-pressure value and sliding with spin follows maximum dissipation. It runs on the CPU solve
+                path with ``friction_mode="fixed_normal"`` and the serial immediate sweep.
             contact_regularization: Dimensionless regularization ``g`` of penetrating
                 contact rows (``friction_mode="fixed_normal"`` only).
                 Each iteration moves a row's impulse toward the rigid solution
@@ -3634,6 +3646,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._bilateral_preelimination_include_mimics = bool(bilateral_preelimination_include_mimics)
         self._friction_anchor_beta = _finite_non_negative("friction_anchor_beta", friction_anchor_beta)
         self._friction_anchors_enabled = self._friction_anchor_beta > 0.0
+        if friction_patch_limit_surface not in ("anchors", "ellipsoid"):
+            raise ValueError(
+                f"friction_patch_limit_surface must be 'anchors' or 'ellipsoid', got {friction_patch_limit_surface!r}"
+            )
+        self._friction_patch_ellipsoid = friction_patch_limit_surface == "ellipsoid" and self._friction_anchors_enabled
         self._contact_regularization = _finite_non_negative("contact_regularization", contact_regularization)
         if self._contact_regularization > _MAX_CONTACT_REGULARIZATION:
             raise ValueError(
@@ -9200,6 +9217,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             max_contacts,
             self._friction_anchors_enabled,
             wp.zeros(max_contacts if self._friction_anchors_enabled else 1, dtype=wp.vec2, device=device),
+            ellipsoid=self._friction_patch_ellipsoid,
         )
         if self._contact_warmstart:
             # Previous step's first row of each (sorted) contact per row family, and its normal.
@@ -9673,6 +9691,28 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._articulated_rolling
         ):
             self._immediate_block = ImmediateBlock(self)
+        if self._friction_patch_ellipsoid:
+            self._check_patch_ellipsoid_routes()
+
+    def _check_patch_ellipsoid_routes(self) -> None:
+        """Reject the sweeps that do not solve a patch's two anchors together (``friction_patch_limit_surface``)."""
+        unsupported = {
+            "CUDA devices": self.model.device.is_cuda,
+            "friction_mode other than 'fixed_normal'": self._friction_mode != "fixed_normal",
+            "articulated_contact_response='propagation'": bool(self._propagation_active),
+            "solve_mode='colored'": self._immediate_colors is not None,
+            "the contact unit sweep": self._contact_unit_sweep is not None,
+            "the sparse mass matrix": bool(self._sparse_mass_matrix_active),
+            "the sparse diagonal contact solve": bool(self._sparse_diagonal_contact_solve),
+            "the sparse direct loop-closure solve": bool(self._closure_ds_active),
+            "the paired factor solve": self._paired_factor_solve_kernel is not None,
+            "pinch blocks": self._immediate_block is not None,
+            "the latency-fused loop": bool(self._latency_fused),
+            "row_schedule='phased'": self._row_schedule == "phased",
+        }
+        names = [name for name, used in unsupported.items() if used]
+        if names:
+            raise NotImplementedError("friction_patch_limit_surface='ellipsoid' does not support " + ", ".join(names))
 
     def _propagation_branch(self, condition: wp.array, on_true, on_false) -> None:
         """Branch the propagation solve on a device flag: a conditional graph node under Warp's capture, a host read

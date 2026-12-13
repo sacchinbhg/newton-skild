@@ -549,3 +549,87 @@ def coupled_contact_cuda(friction_mode: str) -> str:
     if friction_mode == "bisection":
         return _COUPLED_CONTACT_HEAD + _COUPLED_CONTACT_BISECTION
     raise ValueError(f"friction_mode {friction_mode!r} has no coupled contact solve")
+
+
+# Limit-surface friction of a two-anchor patch (``friction_patch_limit_surface="ellipsoid"``).
+#
+# The anchors' four tangent rows x = (f1, f2), with budget shares s1 + s2 = 1, are written as z = (F, g):
+# f1 = s1 F - g, f2 = s2 F + g. F is the patch's friction force at its center of pressure and g its couple:
+# the moment about the center is |D| g_perp (D the anchor span). For one body pair the rows of g along the span
+# have no velocity, so only y = (F, kappa g_perp) remains, kappa = |D| / r, and the bound
+# |F|^2 + (tau / r)^2 <= (mu N)^2 is the ball |y| <= mu N. The direction of g_perp is the operator's own: the
+# top eigenvector of the 2x2 block of g, which has rank one.
+
+
+@wp.func
+def _ellipsoid_reduce(A: wp.mat44, r: wp.vec4, x: wp.vec4, s1: float, s2: float, kappa: float):
+    """Return the 3x3 operator, gradient, old impulse and twist direction of the reduced patch problem."""
+    M = wp.mat44(s1, 0.0, -1.0, 0.0, 0.0, s1, 0.0, -1.0, s2, 0.0, 1.0, 0.0, 0.0, s2, 0.0, 1.0)
+    Az = wp.transpose(M) * A * M
+    rz = wp.transpose(M) * r
+    ga = Az[2, 2]
+    gc = Az[2, 3]
+    gd = Az[3, 3]
+    largest = 0.5 * (ga + gd + wp.sqrt((ga - gd) * (ga - gd) + 4.0 * gc * gc))
+    e = wp.vec2(gc, largest - ga)
+    if ga >= gd:
+        e = wp.vec2(largest - gd, gc)
+    if wp.length(e) > 0.0:
+        e = wp.normalize(e)
+    else:
+        e = wp.vec2(1.0, 0.0)
+    q = 1.0 / kappa
+    Q = wp.matrix(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, q * e[0], 0.0, 0.0, q * e[1], shape=(4, 3), dtype=float)
+    Ay = wp.transpose(Q) * Az * Q
+    ry = wp.transpose(Q) * rz
+    g = wp.vec2(s1 * x[2] - s2 * x[0], s1 * x[3] - s2 * x[1])
+    y_old = wp.vec3(x[0] + x[2], x[1] + x[3], kappa * wp.dot(e, g))
+    return Ay, ry, y_old, e
+
+
+@wp.func
+def patch_ellipsoid_solve(
+    A: wp.mat44, r: wp.vec4, x: wp.vec4, s1: float, s2: float, kappa: float, bound: float, omega: float
+) -> wp.vec4:
+    """Minimize a two-anchor patch's quadratic on the ellipsoid ``|F|^2 + (tau / r)^2 <= bound^2``.
+
+    ``A`` is the anchors' 4x4 operator, ``r`` their residuals and ``x`` their impulses (anchor 1's tangent pair,
+    then anchor 2's). Sticking uses the 3x3 inverse; sliding solves ``(A_y + nu I) y = c`` with ``|y| = bound``
+    by Newton on ``1 / |y|``, which is concave in ``nu``, from ``nu = 0``. Relaxation as the pair solve.
+    """
+    if bound <= 0.0 or kappa <= 0.0:
+        return wp.vec4(0.0)
+    Ay, ry, y_old, e = _ellipsoid_reduce(A, r, x, s1, s2, kappa)
+    scale = wp.max(wp.max(Ay[0, 0], Ay[1, 1]), wp.max(Ay[2, 2], 1.0e-20))
+    Ay = Ay / scale
+    # A footprint without a twist response (a single body point) keeps a regular operator.
+    Ay[2, 2] = wp.max(Ay[2, 2], 1.0e-6)
+    c = Ay * y_old - ry / scale
+    y = wp.inverse(Ay) * c
+    norm = wp.length(y)
+    if norm > bound:
+        nu = float(0.0)
+        for _ in range(16):
+            inv = wp.inverse(Ay + nu * wp.identity(3, dtype=float))
+            y = inv * c
+            norm = wp.length(y)
+            if wp.abs(norm - bound) <= 1.0e-6 * bound:
+                break
+            slope = wp.dot(y, inv * y)
+            if slope <= 0.0:
+                break
+            nu = wp.max(nu + (norm / bound - 1.0) * norm * norm / slope, 0.0)
+    y = y_old + omega * (y - y_old)
+    norm = wp.length(y)
+    if norm > bound:
+        y = y * (bound / norm)
+    g = (y[2] / kappa) * e
+    return wp.vec4(s1 * y[0] - g[0], s1 * y[1] - g[1], s2 * y[0] + g[0], s2 * y[1] + g[1])
+
+
+@wp.func
+def patch_ellipsoid_measure(x: wp.vec4, s1: float, s2: float, kappa: float) -> float:
+    """Return ``sqrt(|F|^2 + kappa^2 |g|^2)`` of two anchors' impulses ``x`` (an upper bound of the ellipsoid use)."""
+    F = wp.vec2(x[0] + x[2], x[1] + x[3])
+    g = wp.vec2(s1 * x[2] - s2 * x[0], s1 * x[3] - s2 * x[1])
+    return wp.sqrt(wp.length_sq(F) + kappa * kappa * wp.length_sq(g))

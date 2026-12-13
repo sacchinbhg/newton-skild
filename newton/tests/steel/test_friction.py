@@ -14,7 +14,7 @@ import warp as wp
 
 import newton
 from newton._src.solvers.steel._testing import kernel_overrides
-from newton._src.solvers.steel.friction import FRICTION_PAIR_CUDA, coupled_contact_cuda
+from newton._src.solvers.steel.friction import FRICTION_PAIR_CUDA, coupled_contact_cuda, patch_ellipsoid_solve
 from newton._src.solvers.steel.friction_patches import (
     _pose_motion,
     finish_patch_impulses,
@@ -3420,6 +3420,288 @@ for _fn in (
     test_end_loaded_anchor_shares_follow_the_center_of_pressure,
 ):
     add_function_test(TestSteelFrictionAnchorLoadSplit, _fn.__name__, _fn, devices=get_test_devices())
+
+
+def _uniform_footprint(shape, count=40):
+    """Return sample points (in units of the footprint's half length L) and equal weights of a uniformly pressed face.
+
+    ``"square"`` is 2L x 2L, ``"bar"`` 2L x 0.2L and ``"disc"`` has radius L.
+    """
+    grid = (np.arange(count) + 0.5) / count * 2.0 - 1.0
+    x, y = np.meshgrid(grid, grid, indexing="ij")
+    if shape == "bar":
+        y = 0.1 * y
+    points = np.stack([x.ravel(), y.ravel()], axis=1)
+    if shape == "disc":
+        points = points[np.linalg.norm(points, axis=1) <= 1.0]
+    return points, np.full(len(points), 1.0 / len(points))
+
+
+def _exact_limit_extent(points, weights, direction):
+    """Largest s with s * direction = (f_x, f_y, tau) / (mu N, mu N, mu N L) inside the exact limit surface.
+
+    The admissible friction wrenches of a face with pressure weights ``weights`` have the support function
+    ``h(g, gamma) = sum_i w_i |g + gamma J r_i|`` (Coulomb's law at every point, maximum dissipation), so the extent
+    along ``direction`` is the minimum of ``h(u) / (u . direction)`` over unit ``u`` (a pattern search on the sphere).
+    """
+
+    def ratio(polar, azimuth):
+        u = np.array([np.sin(polar) * np.cos(azimuth), np.sin(polar) * np.sin(azimuth), np.cos(polar)])
+        along = float(u @ direction)
+        if along <= 1.0e-9:
+            return np.inf
+        slip = np.stack([u[0] - u[2] * points[:, 1], u[1] + u[2] * points[:, 0]], axis=1)
+        return float(weights @ np.linalg.norm(slip, axis=1)) / along
+
+    best, best_polar, best_azimuth = np.inf, 0.0, 0.0
+    for polar in np.linspace(0.0, np.pi, 31):
+        for azimuth in np.linspace(-np.pi, np.pi, 61):
+            value = ratio(polar, azimuth)
+            if value < best:
+                best, best_polar, best_azimuth = value, polar, azimuth
+    step = 0.1
+    while step > 1.0e-5:
+        moved = False
+        for d_polar, d_azimuth in ((step, 0.0), (-step, 0.0), (0.0, step), (0.0, -step)):
+            value = ratio(best_polar + d_polar, best_azimuth + d_azimuth)
+            if value < best:
+                best, best_polar, best_azimuth, moved = value, best_polar + d_polar, best_azimuth + d_azimuth, True
+        if not moved:
+            step *= 0.5
+    return best
+
+
+def test_exact_limit_extent_matches_closed_forms(test, device):
+    """The reference helper reproduces the closed forms: pure slide mu N, pure twist of a square and a disc."""
+    square = _uniform_footprint("square", 80)
+    disc = _uniform_footprint("disc", 80)
+    test.assertAlmostEqual(_exact_limit_extent(*square, np.array([1.0, 0.0, 0.0])), 1.0, delta=1.0e-3)
+    # (sqrt(2) + ln(1 + sqrt(2))) / 3 for a square of half side L, 2 / 3 for a disc of radius L.
+    test.assertAlmostEqual(
+        _exact_limit_extent(*square, np.array([0.0, 0.0, 1.0])),
+        (np.sqrt(2.0) + np.log(1.0 + np.sqrt(2.0))) / 3.0,
+        delta=2.0e-3,
+    )
+    test.assertAlmostEqual(_exact_limit_extent(*disc, np.array([0.0, 0.0, 1.0])), 2.0 / 3.0, delta=3.0e-3)
+
+
+def _flat_body(device, shape, limit_surface):
+    """A body resting on one flat face on the ground (mu 0.5); returns its model, a stepper, its states, L and h."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, mu_torsional=0.0, mu_rolling=0.0, density=1000.0)
+    builder.add_ground_plane(cfg=cfg)
+    half_length, half_height = {"square": (0.05, 0.05), "disc": (0.05, 0.02), "bar": (0.1, 0.01)}[shape]
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, half_height), wp.quat_identity()))
+    if shape == "disc":
+        builder.add_shape_cylinder(body, radius=half_length, half_height=half_height, cfg=cfg)
+    else:
+        half_width = half_length if shape == "square" else 0.1 * half_length
+        builder.add_shape_box(body, hx=half_length, hy=half_width, hz=half_height, cfg=cfg)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, friction_patch_limit_surface=limit_surface)
+    solver._default_angular_damping.fill_(0.0)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    states = [model.state(), model.state()]
+    control = model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+
+    def step(dt, wrench=None):
+        pipeline.collide(states[0], contacts)
+        states[0].clear_forces()
+        if wrench is not None:
+            states[0].body_f.assign(np.array([wrench], dtype=np.float32))
+        solver.step(states[0], states[1], control, contacts, dt)
+        states.reverse()
+
+    return model, step, states, half_length, half_height
+
+
+def _yaw(q):
+    return 2.0 * math.atan2(float(q[5]), float(q[6]))
+
+
+def _slip_under_wrench(device, shape, limit_surface, direction, factor):
+    """Footprint slip [m] in 0.5 s under a constant wrench ``factor`` times the exact limit along ``direction``.
+
+    The force acts in the contact plane (a moment cancels its lever about the center of mass), so the pressure stays
+    uniform.
+    """
+    model, step, states, half_length, half_height = _flat_body(device, shape, limit_surface)
+    extent = _exact_limit_extent(*_uniform_footprint(shape), direction)
+    budget = 0.5 * float(model.body_mass.numpy()[0]) * 9.81
+    force = factor * extent * budget * direction[:2]
+    torque = factor * extent * budget * half_length * direction[2]
+    for _ in range(36):
+        step(1.0 / 120.0)
+    start = states[0].body_q.numpy()[0].copy()
+    wrench = [force[0], force[1], 0.0, half_height * force[1], -half_height * force[0], torque]
+    for _ in range(60):
+        step(1.0 / 120.0, wrench)
+    q = states[0].body_q.numpy()[0]
+    return float(np.linalg.norm(q[:2] - start[:2])) + half_length * abs(_yaw(q) - _yaw(start))
+
+
+# (shape, direction (f_x, f_y, tau) normalized by (mu N, mu N, mu N L)): pure twist and slide with twist at 45 deg of
+# the twist limit, along x (a bar's long axis) and along y.
+_LIMIT_SURFACE_CASES = (
+    ("square", (0.0, 0.0, 1.0)),
+    ("square", (1.0, 0.0, 0.7652)),
+    ("disc", (0.0, 0.0, 1.0)),
+    ("disc", (0.0, 1.0, 0.6667)),
+    ("bar", (0.0, 0.0, 1.0)),
+    ("bar", (1.0, 0.0, 0.5061)),
+    ("bar", (0.0, 1.0, 0.5061)),
+)
+
+
+def test_ellipsoid_holds_and_slips_at_the_exact_limit_surface(test, device):
+    """Under ``"ellipsoid"`` a flat face holds 0.85 and slips at 1.25 of the exact uniform-pressure limit, for pure twist
+    and slide with twist of a square, a disk and a bar. The two-anchor default holds a square's pure twist at 1.25."""
+    for shape, ray in _LIMIT_SURFACE_CASES:
+        direction = np.array(ray) / np.linalg.norm(ray)
+        with test.subTest(shape=shape, direction=ray):
+            test.assertLess(_slip_under_wrench(device, shape, "ellipsoid", direction, 0.85), 1.0e-3)
+            test.assertGreater(_slip_under_wrench(device, shape, "ellipsoid", direction, 1.25), 1.0e-2)
+    test.assertLess(_slip_under_wrench(device, "square", "anchors", np.array([0.0, 0.0, 1.0]), 1.25), 1.0e-3)
+
+
+def test_ellipsoid_sliding_spinning_box_stops_both_motions_together(test, device):
+    """A box launched with v = 0.5 m/s and w a = 0.5 m/s stops sliding and spinning together after turning ~40 deg.
+
+    With independent anchor disks the twist stops first and the box turns only ~21 deg (uniform pressure: 43 deg;
+    49 deg with the pressure's forward shift while it slides).
+    """
+    hz = 240
+    _model, step, states, half_length, _ = _flat_body(device, "square", "ellipsoid")
+    for _ in range(72):
+        step(1.0 / hz)
+    yaw0 = _yaw(states[0].body_q.numpy()[0])
+    qd = np.array([[0.5, 0.0, 0.0, 0.0, 0.0, 0.5 / half_length]], dtype=np.float32)
+    states[0].body_qd.assign(qd)
+    states[0].joint_qd.assign(qd[0])
+    stop_v = stop_w = None
+    for k in range(hz):
+        step(1.0 / hz)
+        velocity = states[0].body_qd.numpy()[0]
+        if stop_v is None and np.linalg.norm(velocity[:2]) < 2.0e-3:
+            stop_v = k
+        if stop_w is None and abs(velocity[5]) * half_length < 2.0e-3:
+            stop_w = k
+    test.assertIsNotNone(stop_v)
+    test.assertIsNotNone(stop_w)
+    test.assertLessEqual(abs(stop_v - stop_w), 1)
+    test.assertGreater(math.degrees(abs(_yaw(states[0].body_q.numpy()[0]) - yaw0)), 33.0)
+
+
+def test_patch_ellipsoid_solve_matches_a_reference(test, device):
+    """The joint anchor solve equals a float64 trust-region solve of the patch's force and twist rows."""
+
+    @wp.kernel
+    def solve(
+        A: wp.array[wp.mat44], r: wp.array[wp.vec4], x: wp.array[wp.vec4], p: wp.array[wp.vec4], out: wp.array[wp.vec4]
+    ):
+        i = wp.tid()
+        out[i] = patch_ellipsoid_solve(A[i], r[i], x[i], p[i][0], p[i][1], p[i][2], p[i][3], 1.0)
+
+    rng = np.random.default_rng(3)
+    cases = []
+    for _ in range(64):
+        inverse_mass = np.diag([1.0 / rng.uniform(0.1, 2.0)] * 2 + [1.0 / rng.uniform(1.0e-4, 1.0e-2)])
+        half = rng.uniform(0.005, 0.1)
+        angle = rng.uniform(0.0, np.pi)
+        axis = np.array([np.cos(angle), np.sin(angle)])
+        share = rng.uniform(0.0, 1.0)
+        com = rng.normal(0.0, 0.02, 2)
+        first = -2.0 * half * share * axis
+        rows = []
+        for point in (first, first + 2.0 * half * axis):
+            lever = point - com
+            for t in ((1.0, 0.0), (0.0, 1.0)):
+                rows.append([t[0], t[1], lever[0] * t[1] - lever[1] * t[0]])
+        J = np.array(rows)
+        A = J @ inverse_mass @ J.T
+        radius = rng.uniform(0.3, 1.0) * half
+        kappa = 2.0 * half / radius
+        x = rng.normal(0.0, 0.3, 4)
+        r = J @ rng.normal(0.0, 1.0, 3)
+        bound = rng.uniform(0.1, 2.0)
+        # Reference in y = (F, tau / radius): slide rows at the center, twist row radius * omega.
+        perp = np.array([-axis[1], axis[0]])
+        T = np.vstack(
+            [
+                np.hstack([(1.0 - share) * np.eye(2), share * np.eye(2)]),
+                radius / (2.0 * half) * np.hstack([-perp, perp]),
+            ]
+        )
+        Ay, ry = T @ A @ T.T, T @ r
+        couple = (1.0 - share) * x[2:] - share * x[:2]
+        y_old = np.array([x[0] + x[2], x[1] + x[3], kappa * perp @ couple])
+        c = Ay @ y_old - ry
+        y = np.linalg.solve(Ay, c)
+        if np.linalg.norm(y) > bound:
+            lo, hi = 0.0, np.linalg.norm(c) / bound
+            for _ in range(200):
+                nu = 0.5 * (lo + hi)
+                y = np.linalg.solve(Ay + nu * np.eye(3), c)
+                lo, hi = (nu, hi) if np.linalg.norm(y) > bound else (lo, nu)
+        g = (y[2] / kappa) * perp
+        expected = np.concatenate([(1.0 - share) * y[:2] - g, share * y[:2] + g])
+        cases.append((A, r, x, [1.0 - share, share, kappa, bound], expected))
+
+    def array(values, dtype):
+        return wp.array(np.array(values, dtype=np.float32), dtype=dtype, device=device)
+
+    out = wp.zeros(len(cases), dtype=wp.vec4, device=device)
+    columns = list(zip(*cases, strict=True))
+    wp.launch(
+        solve,
+        len(cases),
+        [
+            array(columns[0], wp.mat44),
+            array(columns[1], wp.vec4),
+            array(columns[2], wp.vec4),
+            array(columns[3], wp.vec4),
+        ],
+        [out],
+        device=device,
+    )
+    expected = np.array(columns[4])
+    bounds = np.array(columns[3])[:, 3:4]
+    np.testing.assert_array_less(np.abs(out.numpy() - expected) / bounds, 1.0e-4)
+
+
+class TestSteelFrictionPatchEllipsoid(unittest.TestCase):
+    pass
+
+
+for _fn in (
+    test_exact_limit_extent_matches_closed_forms,
+    test_ellipsoid_holds_and_slips_at_the_exact_limit_surface,
+    test_ellipsoid_sliding_spinning_box_stops_both_motions_together,
+    test_patch_ellipsoid_solve_matches_a_reference,
+):
+    # The option runs on the CPU solve path here; the CUDA kernels follow separately.
+    add_function_test(TestSteelFrictionPatchEllipsoid, _fn.__name__, _fn, devices=["cpu"])
+
+
+def test_ellipsoid_rejects_cuda(test, device):
+    """The CUDA sweeps do not solve a patch's two anchors together yet, so the option raises there."""
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    model = builder.finalize(device=device)
+    with test.assertRaises(NotImplementedError):
+        SolverSteel(model, friction_patch_limit_surface="ellipsoid")
+
+
+add_function_test(
+    TestSteelFrictionPatchEllipsoid,
+    "test_ellipsoid_rejects_cuda",
+    test_ellipsoid_rejects_cuda,
+    devices=get_cuda_test_devices(),
+)
 
 
 def _check_notified_friction_edit(test, device, replace, capture):
