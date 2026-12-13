@@ -382,7 +382,7 @@ class SensorHydroelasticTactile:
     static shape 0), the convention in :ref:`solver_observables`; the sensor takes the
     moment about its image origin as ``tau + (com - origin) x f``.
     :class:`~newton.solvers.SolverSteel` writes a pure couple instead (zero, or the
-    rolling and spin friction couple of free-body contacts) with the force acting at
+    rolling, spin or contact-torsion friction couple) with the force acting at
     the contact point; the sensor detects that solver and takes
     ``tau + (p - origin) x f``, with ``p`` the midpoint of the two effective surface
     points as in :class:`~newton.sensors.SensorContact`. Other solvers are read with

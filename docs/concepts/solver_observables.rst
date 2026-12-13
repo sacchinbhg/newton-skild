@@ -172,8 +172,10 @@ inertia, without joint armature, so a dynamic joint's projected wrench is its ge
 joint acceleration instead.
 
 :class:`~newton.solvers.SolverSteel` reports the linear part of each rigid contact force.
-The torque part is the couple of the rolling and spin friction rows of a free-body contact
-and zero for every other contact. Contacts whose rows were dropped for capacity
+The torque part is a pure couple: the couple of the rolling and spin friction rows of a free-body
+contact, and on the lead contact of a contact-torsion group of articulated contacts
+(``steel:min_torsional_patch_radius``) the couple of the group's spin row, about that contact's
+normal. It is zero for every other contact. Contacts whose rows were dropped for capacity
 report zero. Contacts of sleeping islands whose rows are skipped report the force from the
 previous solver step on the same contacts buffer, when every step requests ``CONTACT_F``
 and each collision pass matches to the preceding step's recorded contact set; otherwise they

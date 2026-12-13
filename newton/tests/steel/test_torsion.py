@@ -472,12 +472,14 @@ def test_capture_is_explicitly_rejected(test, device):
             solver.step(initial, output, model.control(), contacts, 0.0025)
 
 
-def _hydroelastic_pinch(radius, torque, *, device, steps=120, dt=1.0 / 600.0):
+def _hydroelastic_pinch(radius, torque, *, device, steps=120, dt=1.0 / 600.0, observe=False):
     """Squeeze a 11.5 g bar between two hydroelastic sphere pads and twist it about the grasp axis.
 
     Each pad touches the bar on a patch about 1 mm wide, so the contacts' tangent rows hold twist only through
     lever arms of the patch size. Returns the bar's turn [deg] after ``steps`` and its mean spin rate [rad/s] over
-    the torque-free steps before the torque starts at a third of the run.
+    the torque-free steps before the torque starts at a third of the run. With ``observe``, also returns the
+    twist [N m] about the grasp axis that the contacts' ``CONTACT_F`` rows put on the bar, averaged over the last
+    sixth of the run.
     """
     with wp.ScopedDevice(device):
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -529,21 +531,56 @@ def _hydroelastic_pinch(radius, torque, *, device, steps=120, dt=1.0 / 600.0):
             model, reduce_contacts=True, broad_phase="explicit", sdf_hydroelastic_config=HydroelasticSDF.Config()
         )
         contacts = pipeline.contacts()
+        observables = (
+            solver.observables(kinds={SolverBase.ObservableKind.CONTACT_F}, contacts=contacts) if observe else None
+        )
+        bar_shape = int(np.nonzero(model.shape_body.numpy() == bar)[0][0])
         s0, s1 = model.state(), model.state()
         newton.eval_fk(model, model.joint_q, model.joint_qd, s0)
         control = model.control()
         wrench = np.zeros((model.body_count, 6), np.float32)
         spins = []
+        twists = []
         for step in range(steps):
             wrench[bar, 4] = torque if step >= steps // 3 else 0.0
             s0.body_f.assign(wrench)
             pipeline.collide(s0, contacts)
-            solver.step(s0, s1, control, contacts, dt)
+            solver.step(s0, s1, control, contacts, dt, observables=observables)
+            if observe and step >= steps - steps // 6:
+                twists.append(_contact_twist_on_body(contacts, observables, s0, bar, bar_shape)[1])
             s0, s1 = s1, s0
             spins.append(abs(float(s0.body_qd.numpy()[bar, 4])))
         q = s0.body_q.numpy()[bar]
         axis = np.array(wp.quat_rotate(wp.quat(*q[3:]), wp.vec3(1.0, 0.0, 0.0)))
-        return float(np.degrees(np.arctan2(-axis[2], axis[0]))), float(np.mean(spins[steps // 6 : steps // 3]))
+        turn = float(np.degrees(np.arctan2(-axis[2], axis[0])))
+        spin = float(np.mean(spins[steps // 6 : steps // 3]))
+        if observe:
+            return turn, spin, float(np.mean(twists))
+        return turn, spin
+
+
+def _contact_twist_on_body(contacts, observables, state, body, shape):
+    """Return the moment [N m] about ``body``'s centre of mass of the ``CONTACT_F`` rows of contacts on ``shape``.
+
+    Steel reports each row's force on shape 0's body, acting at the contact point, and its torque as a pure couple.
+    """
+    n = int(contacts.rigid_contact_count.numpy()[0])
+    f = observables.contact_f.numpy()[:n]
+    shape0 = contacts.rigid_contact_shape0.numpy()[:n]
+    shape1 = contacts.rigid_contact_shape1.numpy()[:n]
+    q = state.body_q.numpy()[body]
+    rotation = wp.quat(*q[3:])
+    moment = np.zeros(3)
+    for c in range(n):
+        if shape0[c] == shape:
+            sign, point = 1.0, contacts.rigid_contact_point0.numpy()[c]
+        elif shape1[c] == shape:
+            sign, point = -1.0, contacts.rigid_contact_point1.numpy()[c]
+        else:
+            continue
+        lever = np.array(wp.quat_rotate(rotation, wp.vec3(*point)))
+        moment += sign * (np.cross(lever, f[c, :3]) + f[c, 3:])
+    return moment
 
 
 def test_hydroelastic_pinch_holds_twist(test, device):
@@ -558,6 +595,17 @@ def test_hydroelastic_pinch_holds_twist(test, device):
     turn, spin = _hydroelastic_pinch(0.0, 0.003, device=device)
     test.assertGreater(spin, 0.01)
     test.assertGreater(abs(turn), 5.0)
+
+
+def test_hydroelastic_pinch_reports_twist_in_contact_f(test, device):
+    """Report the spin rows' couple in ``CONTACT_F``, so the contact rows balance the twist that holds the bar.
+
+    Without the couple the rows' moments add up to the part of the twist that the tangent rows carry.
+    """
+    torque = 0.003
+    turn, _spin, twist = _hydroelastic_pinch(1.0e-4, torque, device=device, observe=True)
+    test.assertLess(abs(turn), 0.5)
+    test.assertAlmostEqual(twist / -torque, 1.0, delta=0.05)
 
 
 def test_constructor_accepts_torsion_with_patches(test, device):
@@ -666,6 +714,7 @@ for _fn in (
     test_invalid_input_and_unsupported_modes,
     test_capture_is_explicitly_rejected,
     test_hydroelastic_pinch_holds_twist,
+    test_hydroelastic_pinch_reports_twist_in_contact_f,
 ):
     add_function_test(TestContactTorsion, _fn.__name__, _fn, devices=get_cuda_test_devices())
 
@@ -2570,8 +2619,13 @@ def test_internal_timestep_export_uses_final_linear_impulse(test, device):
                 force = observables.contact_f.numpy()[0]
                 expected = max(float(solver._impulses.numpy()[0, row]), 0.0) / dt
                 test.assertAlmostEqual(abs(float(np.dot(force[:3], normal))), expected, delta=1e-4)
-                # Torque slots are deliberately placeholders, not solved spin wrench.
-                np.testing.assert_array_equal(force[3:], 0.0)
+                # The torque slot holds the spin row's couple about the contact normal.
+                count = int(solver._constraint_count.numpy()[0])
+                spin = np.nonzero(solver._row_type.numpy()[0, :count] == PGS_CONSTRAINT_TYPE_TORSION)[0]
+                test.assertEqual(len(spin), 1)
+                couple = float(solver._impulses.numpy()[0, spin[0]]) / dt * -normal
+                test.assertGreater(float(np.linalg.norm(couple)), 0.0)
+                np.testing.assert_allclose(force[3:], couple, rtol=1e-5, atol=1e-6)
                 np.testing.assert_allclose(output.body_qd.numpy(), result["body_qd"], atol=2e-5)
 
 
