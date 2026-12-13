@@ -14,7 +14,12 @@ import warp as wp
 
 import newton
 from newton._src.solvers.steel._testing import kernel_overrides
-from newton._src.solvers.steel.friction import FRICTION_PAIR_CUDA, coupled_contact_cuda, patch_ellipsoid_solve
+from newton._src.solvers.steel.friction import (
+    FRICTION_PAIR_CUDA,
+    PATCH_ELLIPSOID_CUDA,
+    coupled_contact_cuda,
+    patch_ellipsoid_solve,
+)
 from newton._src.solvers.steel.friction_patches import (
     _pose_motion,
     finish_patch_impulses,
@@ -3681,27 +3686,110 @@ for _fn in (
     test_ellipsoid_sliding_spinning_box_stops_both_motions_together,
     test_patch_ellipsoid_solve_matches_a_reference,
 ):
-    # The option runs on the CPU solve path here; the CUDA kernels follow separately.
-    add_function_test(TestSteelFrictionPatchEllipsoid, _fn.__name__, _fn, devices=["cpu"])
+    add_function_test(TestSteelFrictionPatchEllipsoid, _fn.__name__, _fn, devices=get_test_devices())
 
 
-def test_ellipsoid_rejects_cuda(test, device):
-    """The CUDA sweeps do not solve a patch's two anchors together yet, so the option raises there."""
-    builder = newton.ModelBuilder()
-    builder.add_ground_plane()
-    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
-    builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
-    model = builder.finalize(device=device)
-    with test.assertRaises(NotImplementedError):
-        SolverSteel(model, friction_patch_limit_surface="ellipsoid")
+def test_native_patch_ellipsoid_solve_matches_warp(test, device):
+    """The CUDA snippet of the joint anchor solve equals the Warp function on random rigid-body patches."""
+    snippet = (
+        "#if defined(__CUDA_ARCH__)\n"
+        + PATCH_ELLIPSOID_CUDA
+        + """
+    const int b = i * 16;
+    const float a[10] = {A.data[b + 0], A.data[b + 1], A.data[b + 2], A.data[b + 3], A.data[b + 5], A.data[b + 6],
+                         A.data[b + 7], A.data[b + 10], A.data[b + 11], A.data[b + 15]};
+    float r[4], x[4], o[4];
+    for (int k = 0; k < 4; ++k) { r[k] = R.data[i * 4 + k]; x[k] = X.data[i * 4 + k]; }
+    patch_ellipsoid_solve(a, r, x, P.data[i * 4], P.data[i * 4 + 1], P.data[i * 4 + 2], P.data[i * 4 + 3], 1.0f, o);
+    for (int k = 0; k < 4; ++k) out.data[i * 4 + k] = o[k];
+#endif
+"""
+    )
+
+    @wp.func_native(snippet)
+    def native(
+        i: int, A: wp.array[float], R: wp.array[float], X: wp.array[float], P: wp.array[float], out: wp.array[float]
+    ): ...
+
+    @wp.kernel
+    def run_native(
+        A: wp.array[float], R: wp.array[float], X: wp.array[float], P: wp.array[float], out: wp.array[float]
+    ):
+        native(wp.tid(), A, R, X, P, out)
+
+    @wp.kernel
+    def run_warp(
+        A: wp.array[wp.mat44], r: wp.array[wp.vec4], x: wp.array[wp.vec4], p: wp.array[wp.vec4], out: wp.array[wp.vec4]
+    ):
+        i = wp.tid()
+        out[i] = patch_ellipsoid_solve(A[i], r[i], x[i], p[i][0], p[i][1], p[i][2], p[i][3], 1.0)
+
+    rng = np.random.default_rng(5)
+    count = 256
+    A, r, x, p = [], [], [], []
+    for _ in range(count):
+        inverse_mass = np.diag([1.0 / rng.uniform(0.1, 2.0)] * 2 + [1.0 / rng.uniform(1.0e-4, 1.0e-2)])
+        half = rng.uniform(0.005, 0.1)
+        angle = rng.uniform(0.0, np.pi)
+        axis = np.array([np.cos(angle), np.sin(angle)])
+        share = rng.uniform(0.0, 1.0)
+        com = rng.normal(0.0, 0.02, 2)
+        first = -2.0 * half * share * axis
+        rows = []
+        for point in (first, first + 2.0 * half * axis):
+            lever = point - com
+            for t in ((1.0, 0.0), (0.0, 1.0)):
+                rows.append([t[0], t[1], lever[0] * t[1] - lever[1] * t[0]])
+        J = np.array(rows)
+        A.append(J @ inverse_mass @ J.T)
+        r.append(J @ rng.normal(0.0, 1.0, 3))
+        x.append(rng.normal(0.0, 0.3, 4))
+        p.append([1.0 - share, share, 2.0 / rng.uniform(0.3, 1.0), rng.uniform(0.1, 2.0)])
+
+    def flat(values):
+        return wp.array(np.array(values, dtype=np.float32).ravel(), dtype=float, device=device)
+
+    def typed(values, dtype):
+        return wp.array(np.array(values, dtype=np.float32), dtype=dtype, device=device)
+
+    out_native = wp.zeros(4 * count, dtype=float, device=device)
+    wp.launch(run_native, count, [flat(A), flat(r), flat(x), flat(p)], [out_native], device=device)
+    out_warp = wp.zeros(count, dtype=wp.vec4, device=device)
+    wp.launch(
+        run_warp,
+        count,
+        [typed(A, wp.mat44), typed(r, wp.vec4), typed(x, wp.vec4), typed(p, wp.vec4)],
+        [out_warp],
+        device=device,
+    )
+    bounds = np.array(p)[:, 3:4]
+    error = np.abs(out_native.numpy().reshape(count, 4) - out_warp.numpy()) / bounds
+    np.testing.assert_array_less(error, 1.0e-4)
 
 
-add_function_test(
-    TestSteelFrictionPatchEllipsoid,
-    "test_ellipsoid_rejects_cuda",
-    test_ellipsoid_rejects_cuda,
-    devices=get_cuda_test_devices(),
-)
+def test_patch_ellipsoid_sweep_compiles_in_every_shape(test, device):
+    """The matrix-free sweep with the patch ellipsoid builds with shared or streamed row metadata, the pair cache,
+    Nesterov momentum, streamed free-body impulses and the local-solve skip."""
+    for shared, cache, momentum, stream in itertools.product((True, False), repeat=4):
+        with test.subTest(shared=shared, cache=cache, momentum=momentum, stream=stream):
+            kernel = _get_pgs_solve_mf_gs_kernel(
+                96,
+                128,
+                12,
+                device.arch,
+                has_dense_velocity_limit_rows=False,
+                shared_metadata=shared,
+                pair_cache=cache,
+                nesterov_momentum=momentum,
+                stream_mf_lambda=stream,
+                skip_local_internal_worlds=stream,
+                patch_ellipsoid=True,
+            )
+            kernel.module.load(device)
+
+
+for _fn in (test_native_patch_ellipsoid_solve_matches_warp, test_patch_ellipsoid_sweep_compiles_in_every_shape):
+    add_function_test(TestSteelFrictionPatchEllipsoid, _fn.__name__, _fn, devices=get_cuda_test_devices())
 
 
 def _check_notified_friction_edit(test, device, replace, capture):

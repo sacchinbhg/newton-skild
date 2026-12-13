@@ -633,3 +633,82 @@ def patch_ellipsoid_measure(x: wp.vec4, s1: float, s2: float, kappa: float) -> f
     F = wp.vec2(x[0] + x[2], x[1] + x[3])
     g = wp.vec2(s1 * x[2] - s2 * x[0], s1 * x[3] - s2 * x[1])
     return wp.sqrt(wp.length_sq(F) + kappa * kappa * wp.length_sq(g))
+
+
+# Native kernels use the same solve as ``patch_ellipsoid_solve``, written out on the 2x2 blocks of the anchors'
+# operator: A = [A11 A12; A12^T A22] in packed upper-triangle order (a00 a01 a02 a03 a11 a12 a13 a22 a23 a33).
+PATCH_ELLIPSOID_CUDA = """
+    const auto patch_ellipsoid_solve = [](const float* a, const float* r, const float* x,
+        float s1, float s2, float kappa, float bound, float omega, float* out) {
+        out[0] = out[1] = out[2] = out[3] = 0.0f;
+        if (bound <= 0.0f || kappa <= 0.0f) return;
+        // Blocks of the operator in z = (F, g): f1 = s1 F - g, f2 = s2 F + g.
+        const float p00 = a[0], p01 = a[1], p11 = a[4];             // A11
+        const float c00 = a[2], c01 = a[3], c10 = a[5], c11 = a[6];  // A12
+        const float q00 = a[7], q01 = a[8], q11 = a[9];             // A22
+        const float ff00 = s1 * s1 * p00 + 2.0f * s1 * s2 * c00 + s2 * s2 * q00;
+        const float ff01 = s1 * s1 * p01 + s1 * s2 * (c01 + c10) + s2 * s2 * q01;
+        const float ff11 = s1 * s1 * p11 + 2.0f * s1 * s2 * c11 + s2 * s2 * q11;
+        const float b00 = -s1 * p00 + s1 * c00 - s2 * c00 + s2 * q00;
+        const float b01 = -s1 * p01 + s1 * c01 - s2 * c10 + s2 * q01;
+        const float b10 = -s1 * p01 + s1 * c10 - s2 * c01 + s2 * q01;
+        const float b11 = -s1 * p11 + s1 * c11 - s2 * c11 + s2 * q11;
+        const float ga = p00 - 2.0f * c00 + q00, gc = p01 - c01 - c10 + q01, gd = p11 - 2.0f * c11 + q11;
+        // The couple's only active direction: the top eigenvector of its rank-one block.
+        const float largest = 0.5f * (ga + gd + sqrtf((ga - gd) * (ga - gd) + 4.0f * gc * gc));
+        float ex = gc, ey = largest - ga;
+        if (ga >= gd) { ex = largest - gd; ey = gc; }
+        const float en = sqrtf(ex * ex + ey * ey);
+        if (en > 0.0f) { ex /= en; ey /= en; } else { ex = 1.0f; ey = 0.0f; }
+        const float q = 1.0f / kappa;
+        // y = (F, u), u = kappa e.g: the ball |y| <= bound.
+        float A00 = ff00, A01 = ff01, A11 = ff11;
+        float A02 = q * (b00 * ex + b01 * ey), A12 = q * (b10 * ex + b11 * ey);
+        float A22 = q * q * (ga * ex * ex + 2.0f * gc * ex * ey + gd * ey * ey);
+        const float rF0 = s1 * r[0] + s2 * r[2], rF1 = s1 * r[1] + s2 * r[3];
+        const float ru = q * (ex * (r[2] - r[0]) + ey * (r[3] - r[1]));
+        const float y0o = x[0] + x[2], y1o = x[1] + x[3];
+        const float y2o = kappa * (ex * (s1 * x[2] - s2 * x[0]) + ey * (s1 * x[3] - s2 * x[1]));
+        const float scale = fmaxf(fmaxf(A00, A11), fmaxf(A22, 1.0e-20f));
+        const float inv_scale = 1.0f / scale;
+        A00 *= inv_scale; A01 *= inv_scale; A11 *= inv_scale; A02 *= inv_scale; A12 *= inv_scale; A22 *= inv_scale;
+        A22 = fmaxf(A22, 1.0e-6f);
+        const float h0 = A00 * y0o + A01 * y1o + A02 * y2o - rF0 * inv_scale;
+        const float h1 = A01 * y0o + A11 * y1o + A12 * y2o - rF1 * inv_scale;
+        const float h2 = A02 * y0o + A12 * y1o + A22 * y2o - ru * inv_scale;
+        float y0, y1, y2, nu = 0.0f, norm = 0.0f;
+        for (int iteration = 0; iteration < 17; ++iteration) {
+            // (A + nu I)^-1 h by the adjugate of the symmetric 3x3.
+            const float d0 = A00 + nu, d1 = A11 + nu, d2 = A22 + nu;
+            const float k00 = d1 * d2 - A12 * A12, k01 = A02 * A12 - A01 * d2, k02 = A01 * A12 - A02 * d1;
+            const float k11 = d0 * d2 - A02 * A02, k12 = A01 * A02 - d0 * A12, k22 = d0 * d1 - A01 * A01;
+            const float det = d0 * k00 + A01 * k01 + A02 * k02;
+            const float inv = det != 0.0f ? 1.0f / det : 0.0f;
+            y0 = (k00 * h0 + k01 * h1 + k02 * h2) * inv;
+            y1 = (k01 * h0 + k11 * h1 + k12 * h2) * inv;
+            y2 = (k02 * h0 + k12 * h1 + k22 * h2) * inv;
+            norm = sqrtf(y0 * y0 + y1 * y1 + y2 * y2);
+            if ((iteration == 0 && norm <= bound) || fabsf(norm - bound) <= 1.0e-6f * bound || iteration == 16) break;
+            // Newton on 1 / |y(nu)|, concave in nu: y^T (A + nu I)^-1 y with the same adjugate.
+            const float w0 = (k00 * y0 + k01 * y1 + k02 * y2) * inv;
+            const float w1 = (k01 * y0 + k11 * y1 + k12 * y2) * inv;
+            const float w2 = (k02 * y0 + k12 * y1 + k22 * y2) * inv;
+            const float slope = y0 * w0 + y1 * w1 + y2 * w2;
+            if (slope <= 0.0f) break;
+            nu = fmaxf(nu + (norm / bound - 1.0f) * norm * norm / slope, 0.0f);
+        }
+        y0 = y0o + omega * (y0 - y0o);
+        y1 = y1o + omega * (y1 - y1o);
+        y2 = y2o + omega * (y2 - y2o);
+        norm = sqrtf(y0 * y0 + y1 * y1 + y2 * y2);
+        if (norm > bound) {
+            const float shrink = bound / norm;
+            y0 *= shrink; y1 *= shrink; y2 *= shrink;
+        }
+        const float g0 = y2 * q * ex, g1 = y2 * q * ey;
+        out[0] = s1 * y0 - g0;
+        out[1] = s1 * y1 - g1;
+        out[2] = s2 * y0 + g0;
+        out[3] = s2 * y1 + g1;
+    };
+"""
