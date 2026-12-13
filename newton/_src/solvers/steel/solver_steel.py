@@ -153,6 +153,7 @@ from .kernels import (
     accumulate_row_watermarks,
     accumulate_sparse_diagonal_response_diag,
     accumulate_torsion_wrenches_from_impulses,
+    advance_propagation_connect_counter,
     advance_world_contact_counters,
     allocate_connect_slots,
     allocate_joint_velocity_limit_slots,
@@ -185,6 +186,7 @@ from .kernels import (
     clear_local_solve_diag,
     clear_propagation_rows,
     collect_propagation_connect_units,
+    collect_propagation_connect_units_ordered,
     collect_propagation_units,
     collect_propagation_units_ordered,
     collect_same_articulation_propagation_rows,
@@ -291,6 +293,7 @@ from .kernels import (
     refresh_propagation_tree_body_qd_for_size,
     remove_free_root_transport_from_qdd,
     reserve_propagation_connect_rows,
+    reserve_propagation_connect_rows_ordered,
     reserve_world_row_slots,
     reserve_world_row_slots_serial,
     reset_row_warmstart,
@@ -6627,6 +6630,28 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._connect_slot = wp.full((n,), -1, dtype=wp.int32, device=device)
         self._connect_rows_np = np.asarray(rows_l, dtype=np.int32)
         self._connect_rows = wp.array(self._connect_rows_np, dtype=wp.int32, device=device)
+        # Per-world closure order for run-to-run row reservation on the propagation route: each closure's row offset
+        # after its world's earlier closures, each world's closure list and its total rows.
+        connect_world_np = articulation_world[art_np].astype(np.int64)
+        world_count = max(int(self._world_count), 1)
+        self._connect_ordered_ready = bool(np.all((connect_world_np >= 0) & (connect_world_np < world_count)))
+        connect_world_np = np.clip(connect_world_np, 0, world_count - 1)
+        members = np.argsort(connect_world_np, kind="stable").astype(np.int32)
+        starts = np.searchsorted(connect_world_np[members], np.arange(world_count + 1)).astype(np.int32)
+        row_offset = np.zeros(n, dtype=np.int32)
+        for w in range(world_count):
+            ks = members[starts[w] : starts[w + 1]]
+            row_offset[ks] = np.cumsum(self._connect_rows_np[ks]) - self._connect_rows_np[ks]
+        self._connect_row_offset = wp.array(row_offset, dtype=wp.int32, device=device)
+        self._world_connects = wp.array(members, dtype=wp.int32, device=device)
+        self._world_connect_start = wp.array(starts, dtype=wp.int32, device=device)
+        self._world_connect_rows = wp.array(
+            np.bincount(connect_world_np, weights=self._connect_rows_np, minlength=world_count)[:world_count].astype(
+                np.int32
+            ),
+            dtype=wp.int32,
+            device=device,
+        )
         # Three point rows, then the two hinge rows of a REVOLUTE closure or the three rotation rows of a FIXED one.
         self._connect_row_inv_norm = wp.zeros((n, 6), dtype=float, device=device)
         # World direction of each row, written by the row builder, for the force report.
@@ -16521,7 +16546,31 @@ class SolverSteel(SolverBase, CouplingInterface):
     ):
         """Fill the propagation rows of the allocated contacts and count them per world."""
         model = self.model
-        if self._connect_count:
+        ordered_connects = self._ordered_rows and self._connect_count and self._connect_ordered_ready
+        if ordered_connects:
+            # Closure rows at fixed offsets in closure order: the atomic counter below hands them out in thread order.
+            wp.launch(
+                reserve_propagation_connect_rows_ordered,
+                dim=self._connect_count,
+                inputs=[
+                    self._connect_world,
+                    self._connect_rows,
+                    self._connect_row_offset,
+                    self._max_contacts_alloc,
+                    self._propagation_max_constraints,
+                    self._propagation_slot_counter,
+                ],
+                outputs=[self._contact_slot],
+                device=model.device,
+            )
+            wp.launch(
+                advance_propagation_connect_counter,
+                dim=self._world_count,
+                inputs=[self._world_connect_rows],
+                outputs=[self._propagation_slot_counter],
+                device=model.device,
+            )
+        elif self._connect_count:
             wp.launch(
                 reserve_propagation_connect_rows,
                 dim=self._connect_count,
@@ -16578,7 +16627,34 @@ class SolverSteel(SolverBase, CouplingInterface):
                     ],
                     device=model.device,
                 )
-            if self._connect_count:
+            if ordered_connects:
+                wp.launch(
+                    collect_propagation_connect_units_ordered,
+                    dim=self._world_count,
+                    inputs=[
+                        self._world_connect_start,
+                        self._world_connects,
+                        self._connect_body_p,
+                        self._connect_body_c,
+                        self._connect_rows,
+                        self._connect_parent_prescribed,
+                        self._body_to_articulation,
+                        self._articulation_response_dof_count,
+                        self._body_prescribed,
+                        self._max_contacts_alloc,
+                        self._propagation_unit_max,
+                        self._contact_slot,
+                    ],
+                    outputs=[
+                        self._color_world_unit_cursor,
+                        self._color_unit_contact,
+                        self._color_unit_body_a,
+                        self._color_unit_body_b,
+                        self._color_unit_len,
+                    ],
+                    device=model.device,
+                )
+            elif self._connect_count:
                 wp.launch(
                     collect_propagation_connect_units,
                     dim=self._connect_count,

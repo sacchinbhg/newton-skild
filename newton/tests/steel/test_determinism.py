@@ -828,6 +828,87 @@ def test_loop_closure_rows_follow_element_order(test, device):
             np.testing.assert_array_equal(connect_slot, connect_slot[0] + 3 * np.arange(closure_count))
 
 
+def _add_free_four_bar(builder, y, tilt):
+    """Add a four-bar on a free base box (one BALL loop closure), tilted about x so it lands on a corner."""
+    rot = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), tilt)
+    base = builder.add_link(xform=wp.transform(wp.vec3(0.2, y, 0.35), rot))
+    builder.add_shape_box(base, hx=0.25, hy=0.03, hz=0.02)
+    joints = [builder.add_joint_free(base)]
+    links = {}
+    for name, x, z, hx, hz in (
+        ("crank", 0.0, 0.25, 0.02, 0.1),
+        ("coupler", 0.2, 0.15, 0.2, 0.02),
+        ("rocker", 0.4, 0.25, 0.02, 0.1),
+    ):
+        links[name] = builder.add_link(xform=wp.transform(wp.vec3(x, y, z), rot))
+        builder.add_shape_box(links[name], hx=hx, hy=0.02, hz=hz)
+    axis = wp.vec3(0.0, 1.0, 0.0)
+    for parent, child, at_parent, at_child in (
+        (base, links["crank"], (-0.2, 0.0, 0.0), (0.0, 0.0, 0.1)),
+        (links["crank"], links["coupler"], (0.0, 0.0, -0.1), (-0.2, 0.0, 0.0)),
+        (base, links["rocker"], (0.2, 0.0, 0.0), (0.0, 0.0, 0.1)),
+    ):
+        joints.append(
+            builder.add_joint_revolute(
+                parent=parent,
+                child=child,
+                axis=axis,
+                parent_xform=wp.transform(wp.vec3(*at_parent), wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(*at_child), wp.quat_identity()),
+            )
+        )
+    builder.add_articulation(joints)
+    builder.add_joint_ball(
+        parent=links["coupler"],
+        child=links["rocker"],
+        parent_xform=wp.transform(wp.vec3(0.2, 0.0, 0.0), wp.quat_identity()),
+        child_xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity()),
+    )
+
+
+def test_propagation_loop_closure_rows_follow_closure_order(test, device):
+    """Give the propagation route's loop-closure rows their slots in closure order, so mixed batches repeat.
+
+    256 worlds hold one to three free four-bars each; the closure rows of a world used to take their slots from an
+    atomic counter in thread order, which changed the sweep order (momentum keeps it) between runs.
+    """
+    world_count = 256
+    root = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    root.add_ground_plane()
+    for w in range(world_count):
+        world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        for i in range(1 + (7 * w) % 3):
+            _add_free_four_bar(world, 0.4 * i, 0.1 + 0.07 * ((w + 3 * i) % 5))
+        root.add_world(world)
+    model = root.finalize(device=device)
+
+    def rollout():
+        pipeline = newton.CollisionPipeline(model, deterministic=RUN_TO_RUN)
+        contacts = pipeline.contacts()
+        solver = SolverSteel(model, articulated_contact_response="propagation", deterministic=RUN_TO_RUN)
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+        slots = None
+        for step in range(3):
+            pipeline.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, 1.0 / 60.0)
+            state_0, state_1 = state_1, state_0
+            if step == 0:
+                slots = solver._contact_slot.numpy()[solver._max_contacts_alloc :].copy()
+        return solver, slots, state_0.body_q.numpy()
+
+    solver, slots, body_q = rollout()
+    test.assertTrue(np.isfinite(body_q).all())
+    # Within each world the closures follow one another in closure order, three rows each.
+    connect_world = solver._connect_world.numpy()
+    for world in np.unique(connect_world):
+        world_slots = slots[connect_world == world]
+        np.testing.assert_array_equal(world_slots, world_slots[0] + 3 * np.arange(len(world_slots)))
+    _, slots_again, body_q_again = rollout()
+    np.testing.assert_array_equal(slots_again, slots)
+    np.testing.assert_array_equal(body_q_again, body_q)
+
+
 @contextlib.contextmanager
 def _warp_lowering_off():
     saved = wp.config.deterministic
@@ -963,6 +1044,7 @@ class TestSteelPropagationDeterminism(unittest.TestCase):
 for _fn in (
     test_deterministic_propagation_runs_are_bitwise_identical,
     test_deterministic_propagation_launches_replay_identically,
+    test_propagation_loop_closure_rows_follow_closure_order,
 ):
     add_function_test(TestSteelPropagationDeterminism, _fn.__name__, _fn, devices=cuda_devices)
 
