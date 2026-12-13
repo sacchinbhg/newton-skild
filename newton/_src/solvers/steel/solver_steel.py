@@ -3145,7 +3145,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 an effective footprint, not derived from the geometry: for uniform pressure on
                 a disk of radius ``R`` it is ``2 * R / 3``. Rows are rebuilt every step and
                 carry no spin history; free-body contacts get none. Supported geometry is
-                sphere, box, capsule, cylinder, cone, ellipsoid, plane and convex mesh.
+                sphere, box, capsule, cylinder, cone, ellipsoid, plane and convex mesh, and any
+                hydroelastic shape (a mesh pad, for example), whose other contacts get no torsion.
                 A warm-started solve starts each torsion row cold (only contact and friction rows
                 carry history). Hydroelastic contacts (positive contact stiffness) measure their
                 footprint instead: with point friction the hydroelastic contacts of one shape

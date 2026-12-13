@@ -472,14 +472,14 @@ def test_capture_is_explicitly_rejected(test, device):
             solver.step(initial, output, model.control(), contacts, 0.0025)
 
 
-def _hydroelastic_pinch(radius, torque, *, device, steps=120, dt=1.0 / 600.0, observe=False):
+def _hydroelastic_pinch(radius, torque, *, device, steps=120, dt=1.0 / 600.0, observe=False, mesh_bar=False):
     """Squeeze a 11.5 g bar between two hydroelastic sphere pads and twist it about the grasp axis.
 
     Each pad touches the bar on a patch about 1 mm wide, so the contacts' tangent rows hold twist only through
     lever arms of the patch size. Returns the bar's turn [deg] after ``steps`` and its mean spin rate [rad/s] over
     the torque-free steps before the torque starts at a third of the run. With ``observe``, also returns the
     twist [N m] about the grasp axis that the contacts' ``CONTACT_F`` rows put on the bar, averaged over the last
-    sixth of the run.
+    sixth of the run. With ``mesh_bar``, the bar is a hydroelastic triangle mesh with an SDF instead of a box.
     """
     with wp.ScopedDevice(device):
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -508,14 +508,24 @@ def _hydroelastic_pinch(radius, torque, *, device, steps=120, dt=1.0 / 600.0, ob
         bar_cfg.density = 0.0115 / (0.14 * 0.01 * 0.01)
         if radius > 0.0:
             bar_cfg.friction_mode = newton.ShapeFrictionMode.SLIDING_TORSIONAL
-        b.add_shape_box(
-            bar,
-            hx=0.07,
-            hy=0.005,
-            hz=0.005,
-            cfg=bar_cfg,
-            custom_attributes={"steel:min_torsional_patch_radius": radius},
-        )
+        if mesh_bar:
+            mesh = newton.Mesh.create_box(0.07, 0.005, 0.005, duplicate_vertices=False, compute_inertia=True)
+            mesh.build_sdf(max_resolution=64, narrow_band_range=(-0.01, 0.01), margin=cfg.gap)
+            mesh_cfg = bar_cfg.copy()
+            mesh_cfg.sdf_max_resolution = None
+            mesh_cfg.sdf_narrow_band_range = (-0.1, 0.1)
+            b.add_shape_mesh(
+                bar, mesh=mesh, cfg=mesh_cfg, custom_attributes={"steel:min_torsional_patch_radius": radius}
+            )
+        else:
+            b.add_shape_box(
+                bar,
+                hx=0.07,
+                hy=0.005,
+                hz=0.005,
+                cfg=bar_cfg,
+                custom_attributes={"steel:min_torsional_patch_radius": radius},
+            )
         model = b.finalize()
         solver = SolverSteel(
             model,
@@ -595,6 +605,13 @@ def test_hydroelastic_pinch_holds_twist(test, device):
     turn, spin = _hydroelastic_pinch(0.0, 0.003, device=device)
     test.assertGreater(spin, 0.01)
     test.assertGreater(abs(turn), 5.0)
+
+
+def test_hydroelastic_mesh_pinch_holds_twist(test, device):
+    """Accept a torsion radius on a hydroelastic mesh, whose hydroelastic contacts measure their patch."""
+    turn, spin = _hydroelastic_pinch(1.0e-4, 0.003, device=device, mesh_bar=True)
+    test.assertLess(spin, 0.01)
+    test.assertLess(abs(turn), 0.5)
 
 
 def test_hydroelastic_pinch_reports_twist_in_contact_f(test, device):
@@ -714,6 +731,7 @@ for _fn in (
     test_invalid_input_and_unsupported_modes,
     test_capture_is_explicitly_rejected,
     test_hydroelastic_pinch_holds_twist,
+    test_hydroelastic_mesh_pinch_holds_twist,
     test_hydroelastic_pinch_reports_twist_in_contact_f,
 ):
     add_function_test(TestContactTorsion, _fn.__name__, _fn, devices=get_cuda_test_devices())
@@ -1004,6 +1022,30 @@ def test_selected_unsupported_shape_fails_at_construction(test, device):
         SolverSteel(model)
 
 
+def test_hydroelastic_mesh_is_accepted_at_construction(test, device):
+    """Accept a torsion radius on a mesh only when the mesh is hydroelastic.
+
+    Its contacts with hydroelastic shapes take torsion rows; its contacts with other shapes do not, and construction
+    warns about those.
+    """
+    _, _solver, model, *_ = fixture(0.0, device=device, center_only=True)
+    types = model.shape_type.numpy()
+    types[0] = int(GeoType.MESH)
+    model.shape_type.assign(types)
+    set_torsion_radius(model, 0.01, (0,))
+    flags = model.shape_flags.numpy()
+    flags[0] |= int(newton.ShapeFlags.HYDROELASTIC)
+    model.shape_flags.assign(flags)
+    with test.assertWarnsRegex(newton.NewtonWarning, "torsional friction to articulated contacts only"):
+        solver = SolverSteel(model)
+    test.assertTrue(solver._contact_torsion_enabled)
+    model.shape_flags.assign(flags | int(newton.ShapeFlags.HYDROELASTIC))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", newton.NewtonWarning)
+        solver = SolverSteel(model)
+    test.assertTrue(solver._contact_torsion_enabled)
+
+
 def test_hydro_contact_input_takes_a_measured_radius(test, device):
     """Group hydroelastic witnesses by shape pair and measure the radius, on the host and on the device.
 
@@ -1142,6 +1184,7 @@ for _fn in (
     test_torsion_keeps_free_body_velocity_limits,
     test_contact_row_loss_fails_without_diagnostics,
     test_selected_unsupported_shape_fails_at_construction,
+    test_hydroelastic_mesh_is_accepted_at_construction,
     test_hydro_contact_input_takes_a_measured_radius,
     test_contact_input_overflow_is_rejected,
     test_patch_spanning_shape_pairs_takes_the_largest_radius,

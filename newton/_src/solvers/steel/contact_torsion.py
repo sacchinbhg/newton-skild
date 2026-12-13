@@ -35,7 +35,7 @@ import numpy as np
 import warp as wp
 
 from ...exceptions import NewtonWarning
-from ...geometry import GeoType
+from ...geometry import GeoType, ShapeFlags
 from ...sim.enums import FRICTION_TORSIONAL_BIT
 from .kernels import (
     _CONTACT_END_GAP_SLOP,
@@ -72,6 +72,15 @@ _SUPPORTED_TYPES = (
 )
 
 
+def _torsion_geometry(shape_type, shape_flags):
+    """Return which shapes can hold contact torsion.
+
+    A supported type has a closed-form contact plane. Any hydroelastic shape also qualifies: its hydroelastic
+    contacts measure their footprint, and its other contacts get no torsion row.
+    """
+    return np.isin(shape_type, _SUPPORTED_TYPES) | ((shape_flags & int(ShapeFlags.HYDROELASTIC)) != 0)
+
+
 def configure_contact_torsion(solver):
     """Enable contact torsion when any shape has a positive torsion radius, and validate the radii.
 
@@ -85,17 +94,20 @@ def configure_contact_torsion(solver):
         raise ValueError("steel:min_torsional_patch_radius must be finite and non-negative [m]")
     # Shapes with a positive radius, and those of them with an unsupported type.
     positive = [np.flatnonzero(radii > 0.0)]
-    unsupported = [positive[0][~np.isin(model.shape_type.numpy()[positive[0]], _SUPPORTED_TYPES)]]
+    capable = _torsion_geometry(model.shape_type.numpy(), model.shape_flags.numpy())
+    unsupported = [positive[0][~capable[positive[0]]]]
     variant_radius = model._variant_shape_custom.get("steel:min_torsional_patch_radius")
     if radius_array is not None and variant_radius is not None:
         variant_radii = variant_radius[0].numpy()
-        variant_types = model._variant_shape_geometry["shape_type"].numpy()
+        variant_capable = _torsion_geometry(
+            model._variant_shape_geometry["shape_type"].numpy(), model._variant_shape_geometry["shape_flags"].numpy()
+        )
         for row_starts, offsets, options in model._variant_set_options():
             option_radii = variant_radii[options]
             if not np.all(np.isfinite(option_radii)) or np.any(option_radii < 0.0):
                 raise ValueError("steel:min_torsional_patch_radius must be finite and non-negative [m]")
             option_positive = option_radii > 0.0
-            option_unsupported = option_positive & ~np.isin(variant_types[options], _SUPPORTED_TYPES)
+            option_unsupported = option_positive & ~variant_capable[options]
             positive.append((row_starts[:, None] + np.unique(offsets[option_positive])).ravel())
             unsupported.append((row_starts[:, None] + np.unique(offsets[option_unsupported])).ravel())
     positive = np.concatenate(positive)
@@ -111,7 +123,10 @@ def configure_contact_torsion(solver):
     if enabled:
         unsupported = np.unique(np.concatenate(unsupported)).tolist()
         if unsupported:
-            raise ValueError(f"Contact torsion does not support the geometry of shapes {unsupported}")
+            raise ValueError(
+                f"Contact torsion does not support the geometry of shapes {unsupported}; a mesh, SDF or "
+                "heightfield shape needs ShapeFlags.HYDROELASTIC"
+            )
     solver._contact_torsion_enabled = enabled
     solver._torsion_stats = {}
     if enabled:
