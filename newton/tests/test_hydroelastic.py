@@ -3853,10 +3853,11 @@ def test_hydroelastic_traversal_buffers_have_headroom(test, device):
     test.assertEqual(reducer.contact_nbin_entry.shape[0], 0)
 
 
-def _build_bare_hydroelastic_sdf(device, deterministic, total_num_active_tiles=2048):
+def _build_bare_hydroelastic_sdf(device, deterministic, total_num_active_tiles=2048, config=None):
     """Build a HydroelasticSDF from sizes alone; one iso voxel slot per 256 active tiles."""
     return HydroelasticSDF(
         num_shape_pairs=1,
+        config=config,
         total_num_tiles=8 * total_num_active_tiles,
         total_num_active_tiles=total_num_active_tiles,
         shape_material_kh=wp.zeros(2, dtype=wp.float32, device=device),
@@ -3898,15 +3899,54 @@ def test_buffer_overflow_warning(test, device):
         hydro._warn_buffer_overflow()
     test.assertEqual(int(hydro._stage_count_peak.numpy().max()), 0, "The poll must reset the peaks")
 
-    # This buffer's face estimate reaches the deterministic contact-id limit, which no multiplier can raise.
+    # This buffer's face estimate reaches the default deterministic cap, which no multiplier can raise.
     test.assertEqual(hydro.max_num_face_contacts, (1 << 20) - 1)
     set_peaks(faces=hydro.max_num_face_contacts + 1)
-    with test.assertWarnsRegex(newton.NewtonWarning, r"face contacts: .*deterministic limit.*NOT_GUARANTEED"):
+    with test.assertWarnsRegex(
+        newton.NewtonWarning, r"face contacts: .*deterministic_face_contacts; raise it.*NOT_GUARANTEED"
+    ):
         hydro._warn_buffer_overflow()
+
+    # At the largest cap the warning names the hard limit. The limit is lowered so this small buffer reaches it.
+    with unittest.mock.patch("newton._src.geometry.sdf_hydroelastic.MAX_DETERMINISTIC_CONTACTS", (1 << 20) - 1):
+        hydro = _build_bare_hydroelastic_sdf(device, deterministic=True)
+        set_peaks(faces=hydro.max_num_face_contacts + 1)
+        with test.assertWarnsRegex(
+            newton.NewtonWarning, r"face contacts: .*is the deterministic limit.*NOT_GUARANTEED"
+        ):
+            hydro._warn_buffer_overflow()
 
     set_peaks(pair_voxels=3)
     with test.assertWarnsRegex(newton.NewtonWarning, r"one shape pair: 3 over the deterministic limit"):
         hydro._warn_buffer_overflow()
+
+
+def test_deterministic_face_contacts_default_keeps_20_bit_packing(test, device):
+    """Cap the deterministic face buffer at 2**20 - 1 by default, so the packing keeps its 20-bit contact IDs."""
+    hydro = _build_bare_hydroelastic_sdf(device, deterministic=True)
+    test.assertEqual(hydro.max_num_face_contacts, (1 << 20) - 1)
+    test.assertEqual(hydro.contact_reduction.reducer.deterministic_packing, 20)
+
+    raised = HydroelasticSDF.Config(deterministic_face_contacts=(1 << 22) - 1)
+    hydro = _build_bare_hydroelastic_sdf(device, deterministic=True, config=raised)
+    # The estimate of this buffer is 2**20 faces, below the raised cap.
+    test.assertEqual(hydro.max_num_face_contacts, 1 << 20)
+    test.assertEqual(hydro.contact_reduction.reducer.deterministic_packing, 21)
+
+    # The cap is ignored outside deterministic mode.
+    fast = _build_bare_hydroelastic_sdf(device, deterministic=False)
+    small = HydroelasticSDF.Config(deterministic_face_contacts=64)
+    fast_small = _build_bare_hydroelastic_sdf(device, deterministic=False, config=small)
+    test.assertEqual(fast_small.max_num_face_contacts, fast.max_num_face_contacts)
+
+
+def test_deterministic_face_contacts_validation(test, device):
+    """Reject deterministic face-contact caps outside [64, 16,777,215] or of a non-integer type."""
+    for value in (63, (1 << 24), True, 1.0e6):
+        with test.subTest(value=value):
+            with test.assertRaisesRegex(ValueError, "deterministic_face_contacts"):
+                HydroelasticSDF.Config(deterministic_face_contacts=value)
+    HydroelasticSDF.Config(deterministic_face_contacts=(1 << 24) - 1)
 
 
 def _box_stack_worlds(device, world_count, resolution):
@@ -3970,6 +4010,48 @@ def test_deterministic_many_worlds_keep_all_iso_voxels(test, device):
         np.testing.assert_array_equal(actual, expected)
 
 
+def test_deterministic_face_buffer_above_20_bits(test, device):
+    """Keep every face contact in deterministic mode when the worlds together need more than 2**20 - 1.
+
+    With the default cap the face buffer holds 1,048,575 contacts and later worlds
+    lose theirs; a raised :attr:`HydroelasticSDF.Config.deterministic_face_contacts`
+    widens the contact IDs and keeps them all, with identical contacts in every world.
+    """
+    world_count = 64
+    model, state = _box_stack_worlds(device, world_count, resolution=128)
+    shape_world = model.shape_world.numpy()
+
+    def pipeline_for(config):
+        pipeline = newton.CollisionPipeline(
+            model,
+            broad_phase="explicit",
+            rigid_contact_max=200 * world_count,
+            sdf_hydroelastic_config=config,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        )
+        return pipeline, pipeline.contacts()
+
+    pipeline, contacts = pipeline_for(HydroelasticSDF.Config())
+    pipeline.collide(state, contacts)
+    hydro = pipeline.hydroelastic_sdf
+    test.assertEqual(int(hydro.contact_reduction.contact_count.numpy()[0]), (1 << 20) - 1)
+    test.assertGreater(int(hydro.contact_reduction.reducer.buffer_overflows.numpy()[0]), 0)
+
+    pipeline, contacts = pipeline_for(HydroelasticSDF.Config(deterministic_face_contacts=(1 << 24) - 1))
+    hydro = pipeline.hydroelastic_sdf
+    snapshots = []
+    for _ in range(2):
+        pipeline.collide(state, contacts)
+        test.assertGreater(int(hydro.contact_reduction.contact_count.numpy()[0]), (1 << 20) - 1)
+        test.assertEqual(int(hydro.contact_reduction.reducer.buffer_overflows.numpy()[0]), 0)
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        per_world = np.bincount(shape_world[contacts.rigid_contact_shape0.numpy()[:count]], minlength=world_count)
+        test.assertGreater(per_world[0], 0)
+        np.testing.assert_array_equal(per_world, np.full(world_count, per_world[0]))
+        snapshots.append(contacts.rigid_contact_point0.numpy()[:count].copy())
+    np.testing.assert_array_equal(snapshots[1], snapshots[0])
+
+
 def test_buffer_overflow_warns_and_keeps_contacts_finite(test, device):
     """Report a traversal overflow as a NewtonWarning and still export finite contacts."""
     model, state = _box_stack_worlds(device, 1, resolution=64)
@@ -4015,6 +4097,25 @@ def test_face_buffer_overflow_warns(test, device):
     test.assertEqual(int(hydro.contact_reduction.contact_count.numpy()[0]), hydro.max_num_face_contacts)
 
 
+add_function_test(
+    TestHydroelastic,
+    "test_deterministic_face_contacts_default_keeps_20_bit_packing",
+    test_deterministic_face_contacts_default_keeps_20_bit_packing,
+    devices=scan_devices,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_deterministic_face_contacts_validation",
+    test_deterministic_face_contacts_validation,
+    devices=scan_devices,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_deterministic_face_buffer_above_20_bits",
+    test_deterministic_face_buffer_above_20_bits,
+    devices=cuda_devices,
+    check_output=False,
+)
 add_function_test(
     TestHydroelastic,
     "test_deterministic_iso_voxel_buffer_uses_estimate",

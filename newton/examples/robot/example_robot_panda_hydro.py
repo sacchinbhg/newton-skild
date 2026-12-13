@@ -628,8 +628,9 @@ class Example:
             help=(
                 "Make contact generation and ordering reproducible across runs on the same GPU. "
                 "Enabled by default to keep the pick-and-place sequence stable; costs a few percent of step time. "
-                "Holds at most 1,048,575 hydroelastic face contacts, about 32 worlds of the pen scene; "
-                "use --no-deterministic for more worlds."
+                "Holds at most 1,048,575 hydroelastic face contacts by default, about 32 worlds of the pen "
+                "scene; for more worlds raise HydroelasticSDF.Config.deterministic_face_contacts "
+                "or use --no-deterministic."
             ),
         )
         parser.add_argument(

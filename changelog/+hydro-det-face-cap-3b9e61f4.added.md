@@ -1,0 +1,1 @@
+Add `HydroelasticSDF.Config.deterministic_face_contacts` to raise the face-contact buffer of deterministic hydroelastic contact above 1,048,575 contacts, up to 16,777,215, for scenes with many worlds.

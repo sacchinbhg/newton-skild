@@ -48,6 +48,7 @@ from .contact_data import ContactData
 from .contact_reduction import get_slot
 from .contact_reduction_global import (
     CONTACT_ID_BITS,
+    MAX_DETERMINISTIC_CONTACTS,
     GlobalContactReducerData,
     decode_oct,
     encode_oct,
@@ -451,10 +452,11 @@ class HydroelasticSDF:
         multipliers. Lower values reduce memory usage and may cause overflows in
         dense scenes. Overflows are bounds-safe and emit warnings; increase this
         value when warnings appear. In deterministic mode, one shape pair can
-        hold at most 419,430 iso voxels and the face-contact buffer at most
-        1,048,575 contacts; buffer fractions and multipliers cannot raise these
-        limits. If one overflows, reduce the SDF resolution or the number of
-        worlds, or disable deterministic mode.
+        hold at most 419,430 iso voxels, and the face-contact buffer holds at
+        most :attr:`deterministic_face_contacts` contacts; buffer fractions and
+        multipliers cannot raise these limits. If one overflows, reduce the SDF
+        resolution or the number of worlds, raise
+        :attr:`deterministic_face_contacts`, or disable deterministic mode.
         """
         buffer_mult_broad: int = 1
         """Multiplier for the preallocated broadphase buffer that stores overlapping
@@ -578,12 +580,36 @@ class HydroelasticSDF:
 
         .. experimental::
         """
+        deterministic_face_contacts: int = (1 << 20) - 1
+        """Largest face-contact buffer in deterministic mode. Range: [64, 16,777,215].
+
+        The buffer is the smaller of this value and the estimate from
+        :attr:`buffer_mult_contact`. The deterministic reduction packs each face's
+        buffer index into a contact-ID field of a 64-bit sort value. The default,
+        1,048,575, fits the 20-bit field, which keeps a 22-bit reduction score.
+        A larger value widens the field by one bit per doubling, up to 24 bits,
+        and the score gives up at least those bits. Ties in the coarser score
+        are still broken by the face fingerprint, so the result stays
+        deterministic, but contacts can differ from a run with a narrower field.
+        Raise this value when the overflow warning names it, for example for
+        many worlds. Ignored outside deterministic mode.
+        """
 
         def __post_init__(self):
             # NaN fails both bounds (NaN comparisons return False) and lands here too.
             if not (0.0 <= float(self.mc_edge_clamp_min) <= 0.5):
                 raise ValueError(
                     f"HydroelasticSDF.Config.mc_edge_clamp_min must be in [0.0, 0.5], got {self.mc_edge_clamp_min}"
+                )
+            faces = self.deterministic_face_contacts
+            if (
+                isinstance(faces, bool)
+                or not isinstance(faces, int | np.integer)
+                or not 64 <= faces <= MAX_DETERMINISTIC_CONTACTS
+            ):
+                raise ValueError(
+                    "HydroelasticSDF.Config.deterministic_face_contacts must be an integer in "
+                    f"[64, {MAX_DETERMINISTIC_CONTACTS}], got {faces!r}"
                 )
             if not float(self.contact_reduction_hashtable_size_factor) > 0.0:
                 raise ValueError(
@@ -758,11 +784,11 @@ class HydroelasticSDF:
             self.max_num_face_contacts = max(int(face_contact_budget), 64)
             self._face_contacts_at_deterministic_limit = False
             if deterministic:
-                max_det_contacts = (1 << int(CONTACT_ID_BITS)) - 1
-                # Keep the conservative estimate within the 20-bit contact IDs of the
-                # default deterministic packing, which a larger buffer would widen;
-                # runtime overflow reporting still catches a scene that genuinely
-                # reaches this limit.
+                # The face index is packed into the contact-ID field of the deterministic
+                # reduction; above 2**20 - 1 the field widens and the score loses bits, so
+                # the conservative estimate is capped by an explicit setting. Runtime
+                # overflow reporting catches a scene that reaches the cap.
+                max_det_contacts = int(config.deterministic_face_contacts)
                 self._face_contacts_at_deterministic_limit = self.max_num_face_contacts >= max_det_contacts
                 self.max_num_face_contacts = min(self.max_num_face_contacts, max_det_contacts)
             self.grid_size = min(self.config.grid_size, self.max_num_face_contacts)
@@ -1197,10 +1223,18 @@ class HydroelasticSDF:
             if peak <= capacity:
                 continue
             if name == "face contacts" and self._face_contacts_at_deterministic_limit:
-                remedy = (
-                    f"{capacity:,} is the deterministic limit; use fewer worlds or contacts, "
-                    "or deterministic=wp.DeterministicMode.NOT_GUARANTEED"
-                )
+                if capacity < MAX_DETERMINISTIC_CONTACTS:
+                    remedy = (
+                        f"{capacity:,} is HydroelasticSDF.Config.deterministic_face_contacts; raise it "
+                        f"(at most {MAX_DETERMINISTIC_CONTACTS:,}; above {(1 << int(CONTACT_ID_BITS)) - 1:,} the "
+                        "reduction score keeps fewer bits), use fewer worlds or contacts, "
+                        "or deterministic=wp.DeterministicMode.NOT_GUARANTEED"
+                    )
+                else:
+                    remedy = (
+                        f"{capacity:,} is the deterministic limit; use fewer worlds or contacts, "
+                        "or deterministic=wp.DeterministicMode.NOT_GUARANTEED"
+                    )
             else:
                 remedy = f"increase HydroelasticSDF.Config.{option}"
             details.append(f"{name}: {int(peak):,} needed, {capacity:,} allocated ({remedy})")
@@ -2667,8 +2701,9 @@ def verify_collision_step(
     if num_faces > max_face_contact_count:
         if face_contact_limit_fixed:
             wp.printf(
-                "  [hydroelastic] face contact overflow: %d > %d, the deterministic limit. "
-                "Use fewer worlds or contacts, or disable deterministic mode.\n",
+                "  [hydroelastic] face contact overflow: %d > %d, the deterministic cap. "
+                "Raise HydroelasticSDF.Config.deterministic_face_contacts, use fewer worlds or contacts, "
+                "or disable deterministic mode.\n",
                 num_faces,
                 max_face_contact_count,
             )
