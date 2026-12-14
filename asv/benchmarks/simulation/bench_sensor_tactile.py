@@ -16,6 +16,8 @@ Scene changes against the example, the same for every solver:
 - The pads do not collide with the robot's own shapes. The example computes no collision.
 - The robot's convex colliders on the fingertip elastomer bodies do not collide, so a fingertip touches
   only through its hydroelastic pad.
+- The robot's other colliders (phalanges, palm, arm) do not collide with the peg, so only the pads hold it.
+  A rigid collider next to a compliant pad keeps the pad from engaging and needs many more solver iterations.
 - The robot's bodies do not feel gravity. SolverMuJoCo cancels it with the asset's ``mjc:gravcomp``,
   SolverSteel with ``Model.body_disable_gravity``.
 - SolverSteel runs without joint friction loss, which it does not support with ``contact_compliance``.
@@ -170,6 +172,12 @@ class TactileHoldScene:
             for s, body in enumerate(w.shape_body):
                 if 0 <= body < robot_bodies and s != p:
                     pairs.append((min(p, s), max(p, s)))
+        # Only the pads touch the peg. A rigid collider next to a compliant pad takes the load first and
+        # slows the solve; the thumb's distal-phalanx collider stands about 0.4 mm proud of its pad.
+        (peg_shape,) = [i for i, label in enumerate(w.shape_label) if label == "peg_shape"]
+        for s, body in enumerate(w.shape_body):
+            if 0 <= body < robot_bodies and s not in pad_ids:
+                pairs.append((min(peg_shape, s), max(peg_shape, s)))
 
         b = newton.ModelBuilder()
         register(b)

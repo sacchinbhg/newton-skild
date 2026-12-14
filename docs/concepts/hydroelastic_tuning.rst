@@ -102,6 +102,31 @@ Increasing ``mu`` raises the available tangential force. The tangential
 response below that limit depends on the solver and its friction settings.
 See :doc:`Solver Tuning <simulation_tuning_solvers>`.
 
+Soft Pads Next to Rigid Colliders
+---------------------------------
+
+A robot hand often keeps its rigid link colliders when soft hydroelastic pads
+are added to its fingertips. If a rigid collider stands proud of a pad, or a
+link without a pad touches the object, rigid and compliant contacts hold the
+object together. Two things follow with iterative solvers such as
+:class:`~solvers.SolverSteel`:
+
+* The rigid contact takes the load first. A collider 0.4 mm proud of a pad
+  can keep the pad from engaging, so the pad carries no load and a tactile
+  sensor on it reads nothing.
+* The solve converges slowly. Rigid contacts have no compliance, so the
+  iterations must balance them against the pads' springs through the shared
+  object. In a measured five-finger grasp, the object's velocity settled to
+  within 1 mm/s after about 50-90 iterations with both contact kinds, and
+  after 5-8 iterations with the pads alone.
+
+If only the pads should hold the object, filter the hand's other colliders
+against it with :meth:`~ModelBuilder.add_shape_collision_filter_pair`.
+Filtering only the links that carry a pad is not enough when other links
+still touch the object. Where the grasp needs the rigid colliders, for
+example a power grasp against the palm, keep them and raise the solver's
+iterations instead.
+
 Inspecting Contacts
 -------------------
 

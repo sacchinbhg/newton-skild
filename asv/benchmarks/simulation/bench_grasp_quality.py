@@ -41,7 +41,7 @@ Hands:
   peg's pose: ``peg`` (the mesh), ``box`` (a box of the peg's size), ``cylinder`` (radius 26.4 mm, the peg's
   half width, along the peg's long axis). The grasp axis runs from the middle and ring pads to the thumb pad.
   The robot's own colliders (phalanges, palm) touch the object too; ``--object-contacts pads`` leaves only
-  the pads. In this grasp the thumb's distal phalanx collider stands about 0.4 mm proud of the thumb
+  the pads, and ``--object-contacts pad_links`` filters only the colliders of the links that carry a pad. In this grasp the thumb's distal phalanx collider stands about 0.4 mm proud of the thumb
   pad's surface and takes most of the thumb's load.
 - ``panda``: two Panda fingers with the dome pads, drives and contact settings of
   ``example_robot_panda_hydro``, on a palm with a lift joint; no arm. Objects: ``peg``, ``box`` (the peg's
@@ -432,11 +432,14 @@ class GraspRun:
             for s, shape_body in enumerate(w.shape_body):
                 if 0 <= shape_body < robot_bodies and s != p:
                     pairs.append((min(p, s), max(p, s)))
-        if object_contacts == "pads":
-            # Only the pads touch the object: the robot's other colliders (phalanges, palm) do not.
+        if object_contacts != "all":
             (obj_shape,) = [i for i, label in enumerate(w.shape_label) if label == "object_shape"]
+            filtered = set(range(robot_bodies))
+            if object_contacts == "pad_links":
+                # Only the links that carry a pad lose their rigid colliders against the object.
+                filtered = {w.joint_parent[j] for j in range(len(w.joint_child)) if w.joint_child[j] in elastomer}
             for s, shape_body in enumerate(w.shape_body):
-                if 0 <= shape_body < robot_bodies and s not in pad_ids:
+                if shape_body in filtered and s not in pad_ids:
                     pairs.append((min(obj_shape, s), max(obj_shape, s)))
         self.q0 = np.array(w.joint_q, np.float64)
         self.q0[: len(q0)] = q0[: len(self.q0)]
@@ -990,9 +993,10 @@ def main():
     parser.add_argument("--rigid-gap", type=float, default=0.005)
     parser.add_argument(
         "--object-contacts",
-        choices=["all", "pads"],
+        choices=["all", "pad_links", "pads"],
         default="all",
-        help="Sharpa: 'pads' keeps the robot's other colliders (phalanges, palm) from touching the object",
+        help="Sharpa: 'pads' keeps the robot's other colliders (phalanges, palm) from touching the object; "
+        "'pad_links' only the colliders of the links that carry a pad",
     )
     parser.add_argument("--eager", action="store_true", help="Launch every step eagerly instead of CUDA graphs")
     parser.add_argument("--tag", default="", help="Label of a variant in the table")
