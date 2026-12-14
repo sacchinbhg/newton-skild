@@ -28,6 +28,7 @@ from .friction_patches import (
     FrictionPatches,
     articulated_rolling_coefficient,
     free_rigid_angular_friction_coefficients,
+    pair_contact_gap_limit,
     warmstart_dt_scale,
 )
 
@@ -7715,6 +7716,7 @@ def _allocate_world_contact_slot(
     shape_torsion_radius: wp.array[float],
     torsion_spares: int,
     recovery_phi: wp.array[float],
+    shape_gap_gate: wp.array[float],
     # outputs
     contact_world: wp.array[int],
     contact_slot: wp.array[int],
@@ -7808,7 +7810,7 @@ def _allocate_world_contact_slot(
     phi = wp.dot(normal, point_a_world - point_b_world)
     a_non_free = art_a >= 0 and is_free_rigid[art_a] == 0
     b_non_free = art_b >= 0 and is_free_rigid[art_b] == 0
-    if phi > contact_gap_limit:
+    if phi > pair_contact_gap_limit(contact_gap_limit, shape_gap_gate, shape_a, shape_b):
         contact_slot[c] = -1
         contact_path[c] = -1
         return
@@ -8002,6 +8004,7 @@ def allocate_world_contact_slots(
     shape_torsion_radius: wp.array[float],
     torsion_spares: int,
     recovery_phi: wp.array[float],
+    shape_gap_gate: wp.array[float],
     # outputs
     contact_world: wp.array[int],
     contact_slot: wp.array[int],
@@ -8079,6 +8082,7 @@ def allocate_world_contact_slots(
             shape_torsion_radius,
             torsion_spares,
             recovery_phi,
+            shape_gap_gate,
             contact_world,
             contact_slot,
             contact_art_a,

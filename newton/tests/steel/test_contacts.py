@@ -144,6 +144,7 @@ def _launch_contact_allocator(
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
             None,
+            None,
         ],
         outputs=[
             outputs["world"],
@@ -174,11 +175,15 @@ def _launch_articulation_pair_contact_allocator(
     *,
     gap: float,
     gate: float | None = None,
+    shape_gates: tuple[float, float] | None = None,
     cross_articulation: bool = False,
     enable_friction: bool = False,
     friction_gap: float = float("inf"),
 ):
-    """Allocate one contact between two non-free articulated links; return ``(slot, path, slots_needed)``."""
+    """Allocate one contact between two non-free articulated links; return ``(slot, path, slots_needed)``.
+
+    ``shape_gates`` are the two shapes' ``steel:contact_gap_gate`` values [m].
+    """
     body_to_articulation = [0, 1] if cross_articulation else [0, 0]
     articulation_count = 2 if cross_articulation else 1
     contact_slot = wp.full((1,), -9, dtype=wp.int32, device=device)
@@ -225,6 +230,7 @@ def _launch_articulation_pair_contact_allocator(
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
             None,
+            None if shape_gates is None else wp.array(shape_gates, dtype=wp.float32, device=device),
         ],
         outputs=[
             wp.full((1,), -9, dtype=wp.int32, device=device),
@@ -810,6 +816,105 @@ def test_gap_gate_prevents_all_route_allocations(test, device):
             test.assertEqual(dropped["mf_count"], 0)
 
 
+def test_shape_gap_gate_gates_a_pair_when_both_shapes_set_it(test, device):
+    """Gate a pair at the larger of its shapes' gates, bounded by the solver's gate."""
+    inf = float("inf")
+    cases = (
+        # (gap, solver gate, shape gates, kept)
+        (0.004, None, (inf, inf), True),
+        (0.004, None, (0.0, inf), True),
+        (0.004, None, (inf, 0.0), True),
+        (0.004, None, (0.0, 0.003), False),
+        (0.003, None, (0.0, 0.003), True),
+        (0.0, None, (0.0, 0.0), True),
+        (-0.001, None, (0.0, 0.0), True),
+        (0.004, 0.002, (inf, inf), False),
+        (0.004, 0.002, (0.005, 0.005), False),
+        (0.0015, 0.002, (0.001, 0.001), False),
+    )
+    for gap, gate, shape_gates, kept in cases:
+        with test.subTest(gap=gap, gate=gate, shape_gates=shape_gates):
+            result = _launch_articulation_pair_contact_allocator(device, gap=gap, gate=gate, shape_gates=shape_gates)
+            test.assertEqual(result, (0, PATH_DENSE, 1) if kept else (-1, -1, 0))
+
+
+def _hovering_box_scene(device, gated_shapes=()):
+    """An articulated box 2 mm above the ground and 2 mm from a static wall, with ``gated_shapes`` gated at 0.
+
+    Return the model and the box's, ground's and wall's shape indices.
+    """
+    builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+    SolverSteel.register_custom_attributes(builder)
+    body = builder.add_link(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 0.052), wp.quat_identity()), mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01)
+    )
+    # A massless fixed child routes the box's contacts to the dense rows, which also run on the CPU.
+    child = builder.add_link(mass=0.0, inertia=wp.mat33(0.0))
+    builder.add_articulation([builder.add_joint_free(body), builder.add_joint_fixed(body, child)])
+    box = builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
+    ground = builder.add_ground_plane()
+    wall = builder.add_shape_box(
+        -1, xform=wp.transform(wp.vec3(0.102, 0.0, 0.2), wp.quat_identity()), hx=0.05, hy=0.1, hz=0.2
+    )
+    shapes = {"box": box, "ground": ground, "wall": wall}
+    model = builder.finalize(device=device)
+    gate = model.steel.contact_gap_gate.numpy()
+    for name in gated_shapes:
+        gate[shapes[name]] = 0.0
+    model.steel.contact_gap_gate.assign(gate)
+    return model, shapes
+
+
+def _routed_partners(model, solver, shapes):
+    """Step once and return, per partner of the box, whether any of its contacts got rows."""
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_0, state_1 = model.state(), model.state()
+    pipeline.collide(state_0, contacts)
+    solver.step(state_0, state_1, model.control(), contacts, 1.0 / 240.0)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    pairs = np.stack((contacts.rigid_contact_shape0.numpy()[:count], contacts.rigid_contact_shape1.numpy()[:count]), 1)
+    path = solver._contact_path.numpy()[:count]
+    routed = {}
+    for name in ("ground", "wall"):
+        mine = np.any(pairs == shapes[name], axis=1)
+        if mine.any():
+            routed[name] = bool(np.any(path[mine] >= 0))
+    return routed
+
+
+def test_shape_gap_gate_drops_speculative_rows_of_chosen_pairs(test, device):
+    """Drop the rows of a speculative pair whose two shapes set a gate, and keep the box's other pair."""
+    for gated, expected in (
+        ((), {"ground": True, "wall": True}),
+        (("box",), {"ground": True, "wall": True}),
+        (("box", "ground"), {"ground": False, "wall": True}),
+        (("box", "ground", "wall"), {"ground": False, "wall": False}),
+    ):
+        with test.subTest(gated=gated):
+            model, shapes = _hovering_box_scene(device, gated)
+            test.assertEqual(_routed_partners(model, SolverSteel(model), shapes), expected)
+
+
+def test_shape_gap_gate_rejects_nan_and_negative_values(test, device):
+    """Reject a NaN or negative per-shape gate at construction and on a shape notification."""
+    for value in (float("nan"), -0.001):
+        with test.subTest(value=value):
+            model, shapes = _hovering_box_scene(device)
+            gate = model.steel.contact_gap_gate.numpy()
+            gate[shapes["box"]] = value
+            model.steel.contact_gap_gate.assign(gate)
+            with test.assertRaisesRegex(ValueError, "steel:contact_gap_gate"):
+                SolverSteel(model)
+            gate[shapes["box"]] = float("inf")
+            model.steel.contact_gap_gate.assign(gate)
+            solver = SolverSteel(model)
+            gate[shapes["box"]] = value
+            model.steel.contact_gap_gate.assign(gate)
+            with test.assertRaisesRegex(ValueError, "steel:contact_gap_gate"):
+                solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+
+
 def test_gap_gate_keeps_contacts_at_threshold(test, device):
     """Keep a contact whose gap equals the positive gate exactly."""
     for route in (PATH_DENSE, PATH_MATRIX_FREE):
@@ -1032,6 +1137,12 @@ for _fn in (
     test_disabled_restitution_ignores_threshold_edits,
 ):
     add_function_test(TestSteelContactControls, _fn.__name__, _fn, devices=devices)
+for _fn in (
+    test_shape_gap_gate_gates_a_pair_when_both_shapes_set_it,
+    test_shape_gap_gate_drops_speculative_rows_of_chosen_pairs,
+    test_shape_gap_gate_rejects_nan_and_negative_values,
+):
+    add_function_test(TestSteelContactControls, _fn.__name__, _fn, devices=get_test_devices())
 # The test captures the device warning it expects.
 add_function_test(
     TestSteelContactControls,

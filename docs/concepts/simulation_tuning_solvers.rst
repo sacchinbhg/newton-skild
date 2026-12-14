@@ -315,7 +315,10 @@ repository examples spend tuning effort, not a shared solver API.
        impulses. A grasped object carried farther than the matching threshold per
        step can lose its contact matches; ``contact_matching_body_frame=True`` on
        the pipeline also matches contacts in their bodies' frames. ``contact_gap_gate`` and ``contact_speculative_scale`` bound
-       the work and the closing allowance of speculative contacts.
+       the work and the closing allowance of speculative contacts. The
+       per-shape ``steel:contact_gap_gate`` gates only the pairs whose two
+       shapes set it, for example a hand's soft pads and the grasped object,
+       so the object's speculative contacts with a table keep their rows.
        Steel enables ``nesterov_momentum`` by default on CUDA. CPU uses
        plain Gauss-Seidel sweeps. At a fixed iteration count the two defaults
        can produce different trajectories. Set ``nesterov_momentum=False`` on

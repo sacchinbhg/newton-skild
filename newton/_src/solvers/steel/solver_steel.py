@@ -364,6 +364,7 @@ _MATERIAL_COMBINE_MODES = {
     "max": int(MATERIAL_COMBINE_MAX),
 }
 _ATTRIBUTE_NAMESPACE = "steel"
+_GAP_GATE_ERROR = "steel:contact_gap_gate must be non-negative [m] (inf keeps every contact)"
 _JOINT_FRICTION_LOAD_COEFFICIENT_USD = "newton:steel:jointFrictionLoadCoefficient"
 _LEGACY_JOINT_FRICTION_LOAD_COEFFICIENT_USD = "newton:steel:joint_friction_load_coefficient"
 # Per-world preset of the first rejected row slot: no reservation was rejected.
@@ -1065,11 +1066,13 @@ def _check_shape_notify_status(
     angular_bits: int,
     has_adhesion: int,
     adhesion: wp.array[wp.float32],
+    has_gap_gate: int,
+    gap_gate: wp.array[wp.float32],
     no_invalid_shape: int,
-    # output: [mu_inv, ang_tors_inv, ang_roll_inv, bad_mode, has_ang_mode, adh_flags]
+    # output: [mu_inv, ang_tors_inv, ang_roll_inv, bad_mode, has_ang_mode, adh_flags, bad_gap_gate]
     status: wp.array[wp.int32],
 ):
-    """Aggregate eager shape-notification validation checks into one 6-int status buffer."""
+    """Aggregate eager shape-notification validation checks into one 7-int status buffer."""
     i = wp.tid()
     if i == 0:
         if check_shape_props != 0:
@@ -1095,6 +1098,10 @@ def _check_shape_notify_status(
             wp.atomic_or(status, 5, 1)
         elif a > 0.0:
             wp.atomic_or(status, 5, 2)
+    if check_shape_props != 0 and has_gap_gate != 0:
+        g = gap_gate[i]
+        if wp.isnan(g) or g < 0.0:
+            status[6] = 1
 
 
 @wp.kernel(enable_backward=False)
@@ -1109,6 +1116,15 @@ def _check_adhesion_array_status(
         wp.atomic_or(status, 5, 1)
     elif a > 0.0:
         wp.atomic_or(status, 5, 2)
+
+
+@wp.kernel(enable_backward=False)
+def _check_gap_gate_array_status(gate: wp.array[wp.float32], status: wp.array[wp.int32]):
+    """Flag compact variant or model ``steel:contact_gap_gate`` entries that are NaN or negative."""
+    i = wp.tid()
+    g = gate[i]
+    if wp.isnan(g) or g < 0.0:
+        status[6] = 1
 
 
 @wp.kernel
@@ -2426,6 +2442,16 @@ class SolverSteel(SolverBase, CouplingInterface):
           ``physxCollision:torsionalPatchRadius``; this solver does not. Set it before
           constructing the solver, which enables torsion only when a radius is positive.
 
+        One per-shape attribute gates the rows of chosen shape pairs, see ``contact_gap_gate``:
+
+        - ``steel:contact_gap_gate`` [m] (default ``inf``, no gate). A contact whose gap exceeds the larger
+          of its two shapes' values gets no rows, so a pair is gated only when both of its shapes set a
+          value. For example, a gate of 0 on a hand's soft pads and on the grasped object removes their
+          speculative rows, while the object's contacts with a table keep theirs. The solver option
+          ``contact_gap_gate`` still bounds every pair. The solver reads the values every step.
+          Construction and :meth:`notify_model_changed` with ``SHAPE_PROPERTIES`` raise
+          :class:`ValueError` for a NaN or negative value.
+
         One experimental per-shape attribute makes contacts adhesive:
 
         - ``steel:adhesion`` [N] (default 0) is the pull of each contact point of the shape, MuJoCo's geom
@@ -2558,6 +2584,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                 dtype=wp.float32,
                 default=0.0,
                 usd_attribute_name="physxCollision:minTorsionalPatchRadius",
+            )
+        )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="contact_gap_gate",
+                notify_flags=ModelFlags.SHAPE_PROPERTIES,
+                namespace=_ATTRIBUTE_NAMESPACE,
+                frequency=Model.AttributeFrequency.SHAPE,
+                assignment=Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=float("inf"),
             )
         )
         builder.add_custom_attribute(
@@ -3086,7 +3123,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 distance get no rows; ``0`` keeps touching contacts only. ``None`` (the default)
                 keeps every contact. :attr:`~newton.ModelBuilder.ShapeConfig.gap` decides which
                 contacts the pipeline reports (also to sensors and other solvers); this gate only
-                decides which of them this solver solves. Finite and non-negative.
+                decides which of them this solver solves. Finite and non-negative. The per-shape
+                ``steel:contact_gap_gate`` (see :meth:`register_custom_attributes`) gates chosen
+                shape pairs only.
             contact_friction_scale: Non-negative factor applied to every shape's friction
                 coefficient (:attr:`~newton.Model.shape_material_mu`) in the solver's copy of
                 the materials, refreshed at construction and by :meth:`notify_model_changed`
@@ -4603,11 +4642,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Articulated contacts (cable links) take the rolling coefficient of their friction modes only, never the
         # free-body override (articulated_rolling_friction); their spin is contact torsion's.
         self._articulated_mu_rolling = wp.zeros(max(model.shape_count, 1), dtype=wp.float32, device=model.device)
-        self._shape_notify_status = wp.zeros(6, dtype=wp.int32, device=model.device)
+        self._shape_notify_status = wp.zeros(7, dtype=wp.int32, device=model.device)
         self._notify_dummy_i32 = wp.zeros(1, dtype=wp.int32, device=model.device)
         self._notify_dummy_f32 = wp.zeros(1, dtype=wp.float32, device=model.device)
         self._refresh_shape_materials()
         self._validate_shape_friction()
+        self._validate_contact_shape_gap_gate()
 
         self._contact_torsion_device = bool(contact_torsion_device)
         self._device_torsion = None
@@ -4751,6 +4791,11 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _contact_gap_limit(self) -> float:
         """Largest gap [m] of a contact with rows, as the kernels read it."""
         return float("inf") if self._contact_gap_gate is None else self._contact_gap_gate
+
+    @property
+    def _contact_shape_gap_gate(self) -> wp.array | None:
+        """The model's per-shape ``steel:contact_gap_gate`` [m], or ``None`` when it is not registered."""
+        return self._namespaced_attribute("contact_gap_gate")
 
     @property
     def _friction_every_contact(self) -> bool:
@@ -5273,13 +5318,41 @@ class SolverSteel(SolverBase, CouplingInterface):
                 # A body-variant selection or material edit can change which pairs get rolling or torsional friction.
                 self._warn_unsupported_friction_modes(self.model)
 
+    def _validate_contact_shape_gap_gate(self) -> None:
+        """Raise :class:`ValueError` at construction when a shape's ``steel:contact_gap_gate`` is NaN or negative."""
+        gate = self._contact_shape_gap_gate
+        if gate is None:
+            return
+        model = self.model
+        if gate.shape != (model.shape_count,):
+            raise ValueError(f"steel:contact_gap_gate has shape {gate.shape}, expected ({model.shape_count},)")
+        arrays = [gate]
+        variant = model._variant_shape_custom.get("steel:contact_gap_gate")
+        if variant is not None:
+            arrays.append(variant[0])
+        self._shape_notify_status.zero_()
+        for array in arrays:
+            if array.shape[0] > 0:
+                wp.launch(
+                    _check_gap_gate_array_status,
+                    dim=array.shape[0],
+                    inputs=[array],
+                    outputs=[self._shape_notify_status],
+                    device=model.device,
+                )
+        if self._shape_notify_status.numpy()[6] != 0:
+            raise ValueError(_GAP_GATE_ERROR)
+
     def _validate_eager_shape_notify(self, flags: int) -> bool:
-        """Validate shape friction, modes, and adhesion on device with one 6-int host readback."""
+        """Validate shape friction, modes, adhesion and contact gap gates on device with one 7-int host readback."""
         model = self.model
         check_shape_props = bool(flags & ModelFlags.SHAPE_PROPERTIES)
         adhesion = getattr(getattr(model, "steel", None), "adhesion", None) if check_shape_props else None
         if adhesion is not None and adhesion.shape != (model.shape_count,):
             raise ValueError(f"steel:adhesion has shape {adhesion.shape}, expected ({model.shape_count},)")
+        gap_gate = self._contact_shape_gap_gate if check_shape_props else None
+        if gap_gate is not None and gap_gate.shape != (model.shape_count,):
+            raise ValueError(f"steel:contact_gap_gate has shape {gap_gate.shape}, expected ({model.shape_count},)")
         modes = model.shape_material_friction_mode
         has_modes = modes is not None and model.shape_count > 0
         check_angular_modes = check_shape_props and self._free_rigid_angular_rows and has_modes
@@ -5300,6 +5373,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 _ANGULAR_FRICTION_BITS,
                 int(adhesion is not None),
                 adhesion if adhesion is not None else self._notify_dummy_f32,
+                int(gap_gate is not None),
+                gap_gate if gap_gate is not None else self._notify_dummy_f32,
                 _NO_INVALID_SHAPE,
             ],
             outputs=[self._shape_notify_status],
@@ -5310,6 +5385,17 @@ class SolverSteel(SolverBase, CouplingInterface):
             if variant is not None and variant[0].shape[0] > 0:
                 wp.launch(
                     _check_adhesion_array_status,
+                    dim=variant[0].shape[0],
+                    inputs=[variant[0]],
+                    outputs=[self._shape_notify_status],
+                    device=model.device,
+                )
+
+        if gap_gate is not None:
+            variant = model._variant_shape_custom.get("steel:contact_gap_gate")
+            if variant is not None and variant[0].shape[0] > 0:
+                wp.launch(
+                    _check_gap_gate_array_status,
                     dim=variant[0].shape[0],
                     inputs=[variant[0]],
                     outputs=[self._shape_notify_status],
@@ -5333,6 +5419,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             adh_flags = int(st[5])
             if adh_flags & 1:
                 raise ValueError("steel:adhesion must be finite and non-negative [N]")
+            if int(st[6]) != 0:
+                raise ValueError(_GAP_GATE_ERROR)
             if not self._adhesion_enabled and (adh_flags & 2):
                 warnings.warn(
                     "steel:adhesion is ignored by a solver built without adhesive shapes; reconstruct the solver",
@@ -14679,6 +14767,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     if self._free_rigid_angular_rows
                     else None,
                     recovery_phi=recovery_phi,
+                    shape_gap_gate=self._contact_shape_gap_gate,
                     dt=dt,
                 )
 
@@ -14723,6 +14812,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._contact_torsion_shape_radius if self._propagation_torsion_rows else self._no_torsion_radius,
                     int(self._propagation_torsion_rows),
                     recovery_phi,
+                    self._contact_shape_gap_gate,
                 ],
                 outputs=[
                     self._contact_world,

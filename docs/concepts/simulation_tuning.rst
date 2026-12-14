@@ -155,7 +155,8 @@ Choose a solver that uses these contacts:
   See :doc:`/solvers/mujoco` for response and capacity requirements.
 * **Steel** supports separated contacts by default. ``contact_speculative_scale``
   controls how much of the gap may close per step; ``contact_gap_gate`` can
-  discard farther contacts. See :class:`~newton.solvers.SolverSteel`.
+  discard farther contacts, and the per-shape ``steel:contact_gap_gate`` does
+  so for chosen shape pairs only. See :class:`~newton.solvers.SolverSteel`.
 * **Kamino LOX** keeps separated contacts; other Kamino modes cull those that
   cannot close their gap within the step. See :doc:`/solvers/kamino` and
   ``config.dynamics.cull_unreachable_contacts``.

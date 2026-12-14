@@ -156,6 +156,20 @@ def articulated_rolling_coefficient(shape_a: int, shape_b: int, articulated_mu_r
     return rolling
 
 
+@wp.func
+def pair_contact_gap_limit(contact_gap_limit: float, shape_gap_gate: wp.array[float], shape_a: int, shape_b: int):
+    """Return the largest gap [m] of a shape pair's contacts with rows.
+
+    The pair's gate is the larger of its two shapes' ``steel:contact_gap_gate`` (``shape_gap_gate``), so a pair
+    is gated only when both shapes set a value. It is unbounded when a side has no shape or the attribute is absent
+    (a null array). ``contact_gap_limit`` bounds every pair.
+    """
+    limit = contact_gap_limit
+    if shape_gap_gate and shape_a >= 0 and shape_b >= 0:
+        limit = wp.min(limit, wp.max(shape_gap_gate[shape_a], shape_gap_gate[shape_b]))
+    return limit
+
+
 @wp.kernel(enable_backward=False)
 def _prepare(
     count: wp.array[int],
@@ -180,6 +194,7 @@ def _prepare(
     free_rigid_route_body: wp.array[wp.int32],
     angular_friction_mode: wp.array[wp.int32],
     recovery_phi: wp.array[float],
+    shape_gap_gate: wp.array[float],
     key_shift: int,
     clean_from: wp.array[int],
     frame: _PatchFrame,
@@ -223,13 +238,14 @@ def _prepare(
     pa = _world_point(q, a, point0[c]) - margin0[c] * n
     pb = _world_point(q, b, point1[c]) + margin1[c] * n
     gap = wp.dot(n, pa - pb)
+    pair_gap_limit = pair_contact_gap_limit(contact_gap_limit, shape_gap_gate, sa, sb)
     support_gap_limit = float(0.0)
     if sa >= 0:
         support_gap_limit += shape_gap[sa]
     if sb >= 0:
         support_gap_limit += shape_gap[sb]
-    support_gap_limit = wp.min(support_gap_limit, contact_gap_limit)
-    eligible = gap <= contact_gap_limit and gap <= friction_gap_limit
+    support_gap_limit = wp.min(support_gap_limit, pair_gap_limit)
+    eligible = gap <= pair_gap_limit and gap <= friction_gap_limit
     # Friction-only filters suppress rows without ending contact support;
     # filtered regions must still be able to carry their anchor history.
     frame.support_gap_limit[c] = wp.max(support_gap_limit, 0.0)
@@ -1646,6 +1662,7 @@ class _FrictionPatchState:
         frozen_bodies=None,
         angular_mu=None,
         recovery_phi=None,
+        shape_gap_gate=None,
         dt=0.0,
     ):
         """Build this step's friction patches.
@@ -1653,7 +1670,8 @@ class _FrictionPatchState:
         ``angular_mu`` is ``(torsional, rolling, route, modes)`` with free-rigid angular rows: the per-shape
         coefficients [m], a per-body flag of the bodies whose contacts take the free-rigid route and the
         per-shape friction modes that enable the rows. Such
-        contacts then share a patch only if their pair coefficients match.
+        contacts then share a patch only if their pair coefficients match. ``shape_gap_gate`` is the
+        per-shape ``steel:contact_gap_gate`` [m] or ``None``; see :func:`pair_contact_gap_limit`.
         """
         wp.launch(
             _prepare,
@@ -1681,6 +1699,7 @@ class _FrictionPatchState:
                 angular_mu[2] if angular_mu is not None else self._no_route_bodies,
                 angular_mu[3] if angular_mu is not None else model.shape_material_friction_mode,
                 recovery_phi,
+                shape_gap_gate,
                 self._key_shift,
                 self._clean_from,
                 self.current,
