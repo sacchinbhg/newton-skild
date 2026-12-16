@@ -601,9 +601,9 @@ def patch_ellipsoid_solve(
         return wp.vec4(0.0)
     Ay, ry, y_old, e = _ellipsoid_reduce(A, r, x, s1, s2, kappa)
     scale = wp.max(wp.max(Ay[0, 0], Ay[1, 1]), wp.max(Ay[2, 2], 1.0e-20))
-    Ay = Ay / scale
-    # A footprint without a twist response (a single body point) keeps a regular operator.
-    Ay[2, 2] = wp.max(Ay[2, 2], 1.0e-6)
+    # A direction without a response (a footprint without twist, a joint that blocks a tangent) adds 1e-6 of the
+    # largest diagonal to every diagonal entry: it keeps the impulse there and leaves the others nearly unchanged.
+    Ay = Ay / scale + 1.0e-6 * wp.identity(3, dtype=float)
     c = Ay * y_old - ry / scale
     y = wp.inverse(Ay) * c
     norm = wp.length(y)
@@ -672,7 +672,7 @@ PATCH_ELLIPSOID_CUDA = """
         const float scale = fmaxf(fmaxf(A00, A11), fmaxf(A22, 1.0e-20f));
         const float inv_scale = 1.0f / scale;
         A00 *= inv_scale; A01 *= inv_scale; A11 *= inv_scale; A02 *= inv_scale; A12 *= inv_scale; A22 *= inv_scale;
-        A22 = fmaxf(A22, 1.0e-6f);
+        A00 += 1.0e-6f; A11 += 1.0e-6f; A22 += 1.0e-6f;
         const float h0 = A00 * y0o + A01 * y1o + A02 * y2o - rF0 * inv_scale;
         const float h1 = A01 * y0o + A11 * y1o + A12 * y2o - rF1 * inv_scale;
         const float h2 = A02 * y0o + A12 * y1o + A22 * y2o - ru * inv_scale;

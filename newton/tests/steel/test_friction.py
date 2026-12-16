@@ -7,6 +7,7 @@ import functools
 import itertools
 import math
 import unittest
+import unittest.mock
 import warnings
 
 import numpy as np
@@ -3762,6 +3763,108 @@ def test_ellipsoid_sliding_spinning_box_stops_both_motions_together(test, device
     test.assertGreater(math.degrees(abs(_yaw(states[0].body_q.numpy()[0]) - yaw0)), 33.0)
 
 
+def _jointed_box(device, axes):
+    """A 0.16 x 0.08 x 0.1 m box on a D6 joint with the linear ``axes`` free, resting on the ground (mu 0.5)."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, mu_torsional=0.0, mu_rolling=0.0, density=1000.0)
+    builder.add_ground_plane(cfg=cfg)
+    xform = wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity())
+    body = builder.add_link(xform=xform)
+    builder.add_shape_box(body, hx=0.08, hy=0.04, hz=0.05, cfg=cfg)
+    joint = builder.add_joint_d6(
+        parent=-1,
+        child=body,
+        parent_xform=xform,
+        linear_axes=[newton.ModelBuilder.JointDofConfig(axis=axis) for axis in axes],
+    )
+    builder.add_articulation([joint])
+    return builder.finalize(device=device)
+
+
+def _jointed_box_travel(device, limit_surface, axes, steps=90):
+    """Travel [m] of :func:`_jointed_box` pushed along x at half its Coulomb limit for ``steps`` steps at 120 Hz."""
+    model = _jointed_box(device, axes)
+    solver = SolverSteel(model, friction_patch_limit_surface=limit_surface)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    states = [model.state(), model.state()]
+    control = model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+    push = 0.25 * float(model.body_mass.numpy()[0]) * 9.81
+    start = states[0].body_q.numpy()[0, :3].copy()
+    for _ in range(steps):
+        pipeline.collide(states[0], contacts)
+        states[0].clear_forces()
+        states[0].body_f.assign(np.array([[push, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+        solver.step(states[0], states[1], control, contacts, 1.0 / 120.0)
+        states.reverse()
+    return float(np.linalg.norm(states[0].body_q.numpy()[0, :2] - start[:2]))
+
+
+def test_ellipsoid_holds_a_box_jointed_without_a_tangent(test, device):
+    """A box whose joint frees x and z but not y holds under half its Coulomb limit as with ``"anchors"``: the patch
+    operator has no response along y or in twist, and the ellipsoid still bounds the friction along x."""
+    X, Y, Z = newton.Axis.X, newton.Axis.Y, newton.Axis.Z
+    for limit_surface in ("anchors", "ellipsoid"):
+        for axes in ((X, Z), (X, Y, Z)):
+            with test.subTest(limit_surface=limit_surface, axes=axes):
+                test.assertLess(_jointed_box_travel(device, limit_surface, axes), 1.0e-3)
+
+
+def test_ellipsoid_without_anchors_warns(test, device):
+    """``"ellipsoid"`` with ``friction_anchor_beta=0`` is point friction: the solver says the option has no effect."""
+    model = _jointed_box(device, (newton.Axis.X, newton.Axis.Z))
+    with test.assertWarnsRegex(newton.NewtonWarning, "no effect"):
+        solver = SolverSteel(model, friction_patch_limit_surface="ellipsoid", friction_anchor_beta=0.0)
+    test.assertFalse(solver._friction_patch_ellipsoid)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", newton.NewtonWarning)
+        SolverSteel(model, friction_patch_limit_surface="ellipsoid")
+        SolverSteel(model, friction_patch_limit_surface="anchors", friction_anchor_beta=0.0)
+
+
+def test_patch_ellipsoid_sweep_keeps_one_world_per_warp(test, device):
+    """The packed general sweep has no patch ellipsoid: "auto" keeps one world per warp where it would pack, an
+    explicit ``general_sweep_worlds_per_warp`` raises and names the option, and the default limit surface packs."""
+    from newton._src.solvers.steel import solver_steel  # noqa: PLC0415
+
+    model = _jointed_box(device, (newton.Axis.X, newton.Axis.Z))
+    with unittest.mock.patch.object(solver_steel, "_auto_mfgs_worlds_per_warp", return_value=2):
+        test.assertEqual(SolverSteel(model)._mfgs_worlds_per_warp, 2)
+        test.assertEqual(SolverSteel(model, friction_patch_limit_surface="ellipsoid")._mfgs_worlds_per_warp, 1)
+    with kernel_overrides({"general_sweep_worlds_per_warp": 2}):
+        test.assertEqual(SolverSteel(model)._mfgs_worlds_per_warp, 2)
+        with test.assertRaisesRegex(ValueError, "ellipsoid"):
+            SolverSteel(model, friction_patch_limit_surface="ellipsoid")
+
+
+def test_patch_ellipsoid_solve_bounds_friction_with_a_null_direction(test, device):
+    """Two anchors of a body that moves only along x (no y, no twist): the sweep holds or slides along x at the bound,
+    and an impulse left along y, where the body cannot move, never grows and gives way to the friction along x."""
+
+    @wp.kernel
+    def sweep(A: wp.mat44, r0: wp.vec4, x0: wp.vec4, out: wp.array[wp.vec4]):
+        x = x0
+        for k in range(out.shape[0]):
+            x = patch_ellipsoid_solve(A, r0 + A * (x - x0), x, 0.5, 0.5, 3.0, 1.0, 1.0)
+            out[k] = x
+
+    # Rows (t_x, t_y) of each anchor; unit mass along x, no motion along y or in twist.
+    J = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 1.0]])
+    A = J @ np.diag([1.0, 0.0]) @ J.T
+    for push, stale in ((0.5, 0.0), (0.5, 0.5), (2.0, 0.5)):
+        with test.subTest(push=push, stale=stale):
+            x0 = np.array([0.0, stale, 0.0, stale])
+            r0 = J @ (np.array([-push, 0.0]) + np.diag([1.0, 0.0]) @ J.T @ x0)
+            out = wp.zeros(500, dtype=wp.vec4, device=device)
+            wp.launch(sweep, 1, [wp.mat44(*A.ravel()), wp.vec4(*r0), wp.vec4(*x0)], [out], device=device)
+            x = out.numpy().astype(float)
+            force = np.stack([x[:, 0] + x[:, 2], x[:, 1] + x[:, 3]], axis=1)
+            np.testing.assert_array_less(np.linalg.norm(force, axis=1), 1.0 + 1.0e-5)
+            np.testing.assert_array_less(np.abs(force[:, 1]), 2.0 * stale + 1.0e-5)
+            test.assertAlmostEqual(force[-1, 0], min(push, 1.0), delta=1.0e-5)
+
+
 def test_patch_ellipsoid_solve_matches_a_reference(test, device):
     """The joint anchor solve equals a float64 trust-region solve of the patch's force and twist rows."""
 
@@ -3847,6 +3950,9 @@ for _fn in (
     test_exact_limit_extent_matches_closed_forms,
     test_ellipsoid_holds_and_slips_at_the_exact_limit_surface,
     test_ellipsoid_sliding_spinning_box_stops_both_motions_together,
+    test_ellipsoid_holds_a_box_jointed_without_a_tangent,
+    test_ellipsoid_without_anchors_warns,
+    test_patch_ellipsoid_solve_bounds_friction_with_a_null_direction,
     test_patch_ellipsoid_solve_matches_a_reference,
 ):
     add_function_test(TestSteelFrictionPatchEllipsoid, _fn.__name__, _fn, devices=get_test_devices())
@@ -3951,7 +4057,11 @@ def test_patch_ellipsoid_sweep_compiles_in_every_shape(test, device):
             kernel.module.load(device)
 
 
-for _fn in (test_native_patch_ellipsoid_solve_matches_warp, test_patch_ellipsoid_sweep_compiles_in_every_shape):
+for _fn in (
+    test_native_patch_ellipsoid_solve_matches_warp,
+    test_patch_ellipsoid_sweep_compiles_in_every_shape,
+    test_patch_ellipsoid_sweep_keeps_one_world_per_warp,
+):
     add_function_test(TestSteelFrictionPatchEllipsoid, _fn.__name__, _fn, devices=get_cuda_test_devices())
 
 

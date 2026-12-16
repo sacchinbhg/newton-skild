@@ -3799,6 +3799,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 f"friction_patch_limit_surface must be 'anchors' or 'ellipsoid', got {friction_patch_limit_surface!r}"
             )
         self._friction_patch_ellipsoid = friction_patch_limit_surface == "ellipsoid" and self._friction_anchors_enabled
+        if friction_patch_limit_surface == "ellipsoid" and not self._friction_anchors_enabled:
+            warnings.warn(
+                'friction_patch_limit_surface="ellipsoid" bounds friction patches; with friction_anchor_beta=0 '
+                "the solver uses point friction and the option has no effect.",
+                NewtonWarning,
+                stacklevel=2,
+            )
         self._friction_history_compact = bool(friction_history_compact)
         self._friction_locations_max = None if friction_locations_max is None else int(friction_locations_max)
         if self._friction_locations_max is not None and not self._friction_history_compact:
