@@ -687,6 +687,46 @@ def test_propagation_route_uses_the_bodies_inverse_masses(test, device):
     np.testing.assert_allclose(model_speed, 0.9 - MU_STATIC * GRAVITY * 16 * DT, rtol=0.03)
 
 
+def test_packed_rods_use_the_bodies_inverse_masses(test, device):
+    """The packed rod solve keeps its rows out of the world buffers, so ``w`` is the segments' inverse mass.
+
+    Five open rods on the ground (the packed batch of ``test_rod``) slide at 0.6 m/s. Reading the placeholder world
+    buffers instead gave values from 0 to about 6800 1/kg.
+    """
+    builder = newton.ModelBuilder()
+    for i in range(5):
+        rod = newton.Rod.create_straight(
+            start=(0.0, i * 0.25, 0.018), direction=(1.0, 0.0, 0.0), length=0.4, segment_count=4, radius=0.02
+        )
+        builder.add_rod(rod=rod, bend_stiffness=2)
+    builder.add_ground_plane(cfg=_config(MU_KINETIC, MU_STATIC))
+    model = builder.finalize(device=device)
+    model.shape_material_mu.fill_(MU_KINETIC)
+    model.shape_material_mu_static.fill_(MU_STATIC)
+    pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
+    solver = SolverSteel(model, articulation_constraint_max=192, stick_slip_friction=True)
+    test.assertIsNotNone(solver._packed_rod_size)
+    test.assertEqual(solver._stick_slip_rows(0).mode, 0)
+    solver._stick_slip_inverse_mass = wp.zeros(solver._friction_patches.capacity, dtype=float, device=device)
+    state, next_state, control, contacts = model.state(), model.state(), model.control(), pipeline.contacts()
+    for step in range(40):
+        if step == 20:
+            joint_qd = state.joint_qd.numpy()
+            roots = np.flatnonzero(model.joint_type.numpy() == int(newton.JointType.FREE))
+            joint_qd[model.joint_qd_start.numpy()[roots]] = 0.6
+            state.joint_qd.assign(joint_qd)
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+            solver._stick_slip_inverse_mass.zero_()
+        pipeline.collide(state, contacts)
+        solver.step(state, next_state, control, contacts, DT)
+        state, next_state = next_state, state
+    values = solver._stick_slip_inverse_mass.numpy()
+    values = values[values != 0.0]
+    test.assertGreater(len(values), 0)
+    np.testing.assert_allclose(values, model.body_inv_mass.numpy()[0], rtol=1.0e-4)
+    test.assertTrue(np.isfinite(state.body_q.numpy()).all())
+
+
 def _speed_on_held_platform_with_w(device, platform_mass, contact_response):
     """Return the box speed after 16 steps on a held platform link and the slip inverse masses the solver used."""
     used = []
@@ -1625,7 +1665,11 @@ for _fn in (
 ):
     add_function_test(TestSteelStickSlipFriction, _fn.__name__, _fn, devices=get_test_devices())
 
-for _fn in (test_coupled_arm_response_enters_the_slip_inverse_mass, test_captured_step_with_stick_slip_friction):
+for _fn in (
+    test_coupled_arm_response_enters_the_slip_inverse_mass,
+    test_captured_step_with_stick_slip_friction,
+    test_packed_rods_use_the_bodies_inverse_masses,
+):
     add_function_test(TestSteelStickSlipFriction, _fn.__name__, _fn, devices=get_cuda_test_devices())
 
 add_function_test(

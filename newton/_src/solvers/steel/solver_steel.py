@@ -3358,7 +3358,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 of the movable bodies' inverse masses on the propagation route
                 (``articulated_contact_response="propagation"``) and wherever the sparse mass
                 matrix (selected automatically for suitable models on CUDA), the sparse-diagonal
-                contact solve or the sparse direct closure solve is active. An anchor whose rows
+                contact solve, the sparse direct closure solve or the packed solve of a batch of
+                open rods (selected automatically on CUDA) is active. An anchor whose rows
                 give no positive response along the slip uses the same sum. A body enters that
                 sum only if a joint with degrees of freedom lies between it and its nearest
                 kinematic ancestor or the world (also after
@@ -15073,9 +15074,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Whether ``_J_world`` and ``_Y_world`` hold this step's dense contact rows when the friction patches finish.
 
         The sparse mass matrix stores factor-coordinate responses instead, the sparse-diagonal contact solve keeps its
-        rows out of the world buffers, and the sparse direct closure solve forms no response ``H^-1 J^T``.
+        rows out of the world buffers, the sparse direct closure solve forms no response ``H^-1 J^T``, and the packed
+        rod solve keeps its rows in its own size-group buffers (the world buffers are placeholders).
         """
-        return not (self._sparse_mass_matrix_active or self._sparse_diagonal_contact_solve or self._closure_ds_active)
+        return not (
+            self._sparse_mass_matrix_active
+            or self._sparse_diagonal_contact_solve
+            or self._closure_ds_active
+            or self._packed_rod_size is not None
+        )
 
     def _patch_row_arrays(self):
         """Yield ``(route, row_parent, row_mu, impulses)`` of each row family that can hold contact rows."""
