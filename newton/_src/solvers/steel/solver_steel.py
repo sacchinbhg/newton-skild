@@ -3102,7 +3102,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 live friction locations (the carried fields only, in key order) instead of
                 mirroring the whole contact frame. While no record is dropped the carried history,
                 and so the solve, is unchanged; the history costs less memory and the per-step store
-                touches only the live records. Not supported with ``enable_sleeping``.
+                touches only the live records. Not supported with ``enable_sleeping`` or ``stick_slip_friction``.
             friction_locations_max: Size of that table in records (total over all worlds). ``None``
                 keeps one record per contact slot, so no live friction location is ever dropped; a
                 smaller budget shrinks the table, and records past it are dropped and counted (see
@@ -3365,7 +3365,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 Requires friction patches: with point friction
                 (``friction_anchor_beta=0``, which every ``friction_mode`` other than
                 ``"fixed_normal"`` and ``contact_compliance`` require) construction warns
-                and friction uses ``mu`` alone. Construction and an eager
+                and friction uses ``mu`` alone. Not supported with ``friction_history_compact``
+                (construction raises :class:`NotImplementedError`). Construction and an eager
                 ``SHAPE_PROPERTIES`` notification raise :class:`ValueError` for a scaled
                 static coefficient that is not finite in float32. The code path is fixed at
                 construction, so a captured step and a captured notification replay edits
@@ -3852,6 +3853,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise NotImplementedError(
                 "friction_history_compact does not support enable_sleeping with friction anchors yet"
             )
+        if self._friction_history_compact and self._stick_slip_active:
+            # The compact table keeps only held anchors and renumbers them, so the slip flags of released
+            # anchors, kept per contact slot, would not be found by the next step's new anchors.
+            raise NotImplementedError("stick_slip_friction does not support friction_history_compact yet")
         self._contact_regularization = _finite_non_negative("contact_regularization", contact_regularization)
         if self._contact_regularization > _MAX_CONTACT_REGULARIZATION:
             raise ValueError(
