@@ -179,7 +179,14 @@ class _SpeculativeStiffness(enum.Enum):
     pressure yet (a face that only grazes, by nanometres) takes the same face-area
     stiffness instead of zero, which a compliant solver would treat as a rigid contact
     holding the body at first touch. Before any contact of the pair penetrates, the
-    speculative contacts keep the fixed area, which stops a fast approach. Under a
+    speculative contacts keep the fixed area, which stops a fast approach. This
+    first-touch guard ends as soon as one face of the pair penetrates, even by
+    nanometres; in that frame the grazing faces and the speculative ring each take only
+    one reduced face's area, so the pair can be much softer than the field (a 10 mm cube
+    grazing a ``kh`` = 3e8 N/m^3 pad by 5 nm gets rows that sum to about 700 N/m, against
+    15,000 N/m for the series stiffness times the face area), and a body that arrives
+    fast can sink far past the field depth (a 20 g cube dropped 5 cm onto a ``kh`` =
+    1e8 N/m^3 pad sinks about 3 mm, and settles at 0.045 mm). Under a
     compliant law the body then settles where the pressure integral balances the load.
     Known limits: when the field's depth is far below the SDF voxel and the field is
     stiff for the body's mass and the time step (for example a 0.5 kg cube on a
