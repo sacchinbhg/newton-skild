@@ -323,6 +323,16 @@ def test_point_friction_warns_and_uses_mu(test, device):
     np.testing.assert_allclose((speeds[-1] - speeds[19]) / (220 * DT), RAMP_ACCELERATION, rtol=0.03)
 
 
+def test_compact_friction_history_is_refused(test, device):
+    """The compact friction history drops the released anchors whose slip the next step's anchors look up."""
+    model = _flat_model(device)
+    with test.assertRaisesRegex(NotImplementedError, "stick_slip_friction does not support friction_history_compact"):
+        SolverSteel(model, stick_slip_friction=True, friction_history_compact=True)
+    # Each option alone is accepted.
+    SolverSteel(model, friction_history_compact=True)
+    SolverSteel(model, stick_slip_friction=True)
+
+
 def _pad_breakaway(device, center_mu, rows=1):
     """Return the break-away pull over the weight of a body on ``rows`` rows of three adjacent pads.
 
@@ -1590,6 +1600,7 @@ for _fn in (
     test_reset_starts_anchors_sticking,
     test_non_finite_static_coefficient_is_rejected,
     test_point_friction_warns_and_uses_mu,
+    test_compact_friction_history_is_refused,
     test_pinch_between_articulated_pads_holds_up_to_the_static_bound,
     test_patch_keeps_the_static_coefficient_of_the_loaded_pad,
     test_kinematic_platform_mass_does_not_change_sliding_friction,
