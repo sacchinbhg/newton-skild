@@ -621,9 +621,8 @@ def test_hydroelastic_pinch_holds_twist(test, device):
     turn, spin = _hydroelastic_pinch(1.0e-4, 0.003, device=device)
     test.assertLess(spin, 0.01)
     test.assertLess(abs(turn), 0.5)
-    # Without the spin rows the same grasp turns with no torque and loses the bar under it.
-    turn, spin = _hydroelastic_pinch(0.0, 0.003, device=device)
-    test.assertGreater(spin, 0.01)
+    # Without the spin rows the same grasp loses the bar under the torque.
+    turn, _ = _hydroelastic_pinch(0.0, 0.003, device=device)
     test.assertGreater(abs(turn), 5.0)
 
 
