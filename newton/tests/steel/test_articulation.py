@@ -168,6 +168,22 @@ def test_open_closure_at_a_singular_pose_closes(test, device, overrides=None, de
             test.assertLess(_loop_anchor_gap(model, state_0), 1.0e-3)
 
 
+def test_far_open_hinge_closure_closes(test, device):
+    """Close a REVOLUTE loop authored 1.9 m open, whose point and hinge rows saturate by different amounts."""
+    model = _tree(device, 7, loop=True, loop_hinge=True, loop_anchor=(0.1656, 0.0, -0.0928))
+    for preelimination in (False, True):
+        with test.subTest(enable_bilateral_preelimination=preelimination):
+            solver = SolverSteel(model, enable_bilateral_preelimination=preelimination, baumgarte=0.2)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            control = model.control()
+            for _ in range(240):
+                solver.step(state_0, state_1, control, None, 1.0 / 60.0)
+                state_0, state_1 = state_1, state_0
+            test.assertTrue(np.isfinite(state_0.body_q.numpy()).all())
+            test.assertLess(_loop_anchor_gap(model, state_0, newton.JointType.REVOLUTE), 1.0e-3)
+
+
 def test_nan_world_anchor_reaches_the_state(test, device, overrides=None, dense=None):
     """Carry a NaN in a world-parent closure anchor into the state, where finiteness checks see it.
 
@@ -1433,6 +1449,7 @@ for _name in (
 
 for _name in (
     "test_open_closure_at_a_singular_pose_closes",
+    "test_far_open_hinge_closure_closes",
     "test_nan_world_anchor_reaches_the_state",
     "test_nan_closure_jacobian_leaves_the_row_inert",
     "test_nan_error_along_an_inert_row_stays_out_of_the_live_rows",
@@ -3965,7 +3982,8 @@ def _build_non_root_free(device, layout, kind="free"):
     """One articulation whose last joint is a FREE (or ``kind``) joint other than its first; return the model and its body.
 
     ``layout`` places that joint after a FIXED root (``"after_fixed_root"``), as a second free root after a
-    spinning one (``"second_free_root"``), or below a revolute link of a spinning free root (``"below_moving_link"``).
+    spinning one (``"second_free_root"``), or below a revolute link of a spinning free root (``"below_moving_link"``),
+    whose second revolute link branches the tree. Every layout is branched, so ``parallel_tree`` gets a tree plan.
     The other bodies move, the joint's body sits 1.5 m from the articulation origin with an off-origin COM, and its
     world twist is ``(V_non_root_free, OMEGA_non_root_free)``.
     """
@@ -3991,6 +4009,12 @@ def _build_non_root_free(device, layout, kind="free"):
                 root, parent, axis=newton.Axis.Z, parent_xform=wp.transform((0.0, 0.5, 0.0), tilt)
             )
         )
+        branch = link(1.5, -0.5)
+        joints.append(
+            builder.add_joint_revolute(
+                root, branch, axis=newton.Axis.X, parent_xform=wp.transform((0.0, -0.5, 0.0), wp.quat_identity())
+            )
+        )
         anchor = wp.transform((-1.5, -0.5, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.4))
     body = link(0.0, 0.0)
     joints.append(getattr(builder, f"add_joint_{kind}")(parent=parent, child=body, parent_xform=anchor))
@@ -4003,7 +4027,7 @@ def _build_non_root_free(device, layout, kind="free"):
     if layout != "after_fixed_root":
         joint_qd[0:6] = (0.3, 0.1, -0.2, -1.0, 2.5, 0.7)
     if layout == "below_moving_link":
-        joint_qd[6] = 1.5
+        joint_qd[6:8] = (1.5, -0.8)
     model.joint_qd.assign(joint_qd)
     # Set the FREE body's world twist and let eval_ik express it in its joint's (possibly moving) parent frame.
     state = model.state()
@@ -4060,7 +4084,7 @@ def test_non_root_free_joints_use_com_twists(test, device, **solver_kwargs):
             np.testing.assert_allclose(at_com, expected, rtol=0.0, atol=1e-5)
 
 
-def _non_root_free_drift(device, layout, dt, duration, **solver_kwargs):
+def _non_root_free_drift(test, device, layout, dt, duration, **solver_kwargs):
     """Step a torque-free non-root FREE body; return its relative drift from the exact rigid-body motion.
 
     Without gravity or contacts the body's COM moves in a straight line at its initial velocity and its angular
@@ -4069,6 +4093,7 @@ def _non_root_free_drift(device, layout, dt, duration, **solver_kwargs):
     """
     model, body = _build_non_root_free(device, layout)
     solver = SolverSteel(model, **solver_kwargs)
+    test.assertEqual(solver._tree_plan is not None, solver_kwargs.get("parallel_tree", False))
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
     control = model.control()
@@ -4098,8 +4123,8 @@ def test_non_root_free_joint_conserves_momentum(test, device, **solver_kwargs):
     """
     for layout in ("after_fixed_root", "second_free_root", "below_moving_link"):
         with test.subTest(layout=layout):
-            coarse = _non_root_free_drift(device, layout, 1.0 / 240.0, 0.5, **solver_kwargs)
-            fine = _non_root_free_drift(device, layout, 1.0 / 960.0, 0.5, **solver_kwargs)
+            coarse = _non_root_free_drift(test, device, layout, 1.0 / 240.0, 0.5, **solver_kwargs)
+            fine = _non_root_free_drift(test, device, layout, 1.0 / 960.0, 0.5, **solver_kwargs)
             np.testing.assert_array_less(fine, np.maximum(0.35 * coarse, 1.0e-4), err_msg=f"coarse drift {coarse}")
 
 
@@ -6771,7 +6796,9 @@ def test_sparse_direct_sweep_drive_rows_keep_the_implicit_joint_damping(test, de
     test.assertLess(np.abs(sweep - serial).max(), 1.0e-3 * np.abs(serial).max())
 
 
-def _four_bar_velocity_limit_run(device, overrides, iterations, limit, closed=True, steps=240):
+def _four_bar_velocity_limit_run(
+    device, overrides, iterations, limit, closed=True, steps=240, velocity_limit_mode="releasable"
+):
     """The landing four-bar with joint velocity limits [rad/s] on its hinges; ``closed`` starts the loop closed.
 
     Returns the solver, the body origins [m] per step, the largest hinge rate [rad/s] per step and the loop-closing
@@ -6801,6 +6828,7 @@ def _four_bar_velocity_limit_run(device, overrides, iterations, limit, closed=Tr
             articulation_constraint_max=256,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
             enable_joint_velocity_limits=True,
+            velocity_limit_mode=velocity_limit_mode,
         )
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
@@ -6832,18 +6860,18 @@ def _four_bar_velocity_limit_run(device, overrides, iterations, limit, closed=Tr
 def test_sparse_direct_sweep_velocity_limits_hold_on_the_closed_loop(test, device):
     """sweep: joint velocity limits on the loop's hinges hold with the closures solved, and a conflict is counted.
 
-    The limits are stateless projections in the regular sweep; their mechanism responses ``K^-1 J^T`` move only the
-    loop's free motion, so the loop stays closed. Landing with the loop closed and the hinges limited to 1 rad/s
-    (unlimited they reach 3.4 rad/s): every step ends within the limit, the anchors within 0.02 mm, and 64 sweeps
-    match 256 to 0.5 mm (RTX PRO 6000: 0.27 mm dense, 0.05 mm block). Serial 256 iterations differ by up to 12 mm on
-    this landing: its limit pass also fires on the unconverged loop's transient rates, and those stateless impulses
-    are never released (from one state, where the limit does not bind at the end of the step the sweep returns the
-    unlimited velocity and serial does not). A limit that never binds (10 rad/s, sheared start) follows the serial
-    sweep to 1 mm, the landing's direct-solve deviation without limits (RTX PRO 6000 in the closure rows' eigenbasis:
-    0.48 mm dense, 0.35 mm block; world-axis rows 0.09 / 0.25 mm). With the
-    parallelogram sheared at start (a 0.1 m closure gap) the closures' own correction needs hinge rates beyond
-    2 rad/s along the loop's one free motion; the projections then undo each other, and ``status[7]`` counts those
-    worlds.
+    The limits are projections in the regular sweep; their mechanism responses ``K^-1 J^T`` move only the loop's free
+    motion, so the loop stays closed. Landing with the loop closed and the hinges limited to 1 rad/s (unlimited they
+    reach 3.4 rad/s): every step ends within the limit, the anchors within 0.02 mm, and 64 sweeps match 256 to 0.5 mm
+    (RTX PRO 6000: 0.27 mm dense, 0.05 mm block). Serial 256 iterations follow the sweep to 0.22 mm (dense) with the
+    default releasable limits; with ``velocity_limit_mode="stateless"`` they differ by up to 12 mm on this landing: the
+    serial limit pass also fires on the unconverged loop's transient rates, and those stateless impulses are never
+    released (from one state, where the limit does not bind at the end of the step the sweep returns the unlimited
+    velocity and serial does not). A limit that never binds (10 rad/s, sheared start) follows the serial sweep to
+    1 mm, the landing's direct-solve deviation without limits (RTX PRO 6000 in the closure rows' eigenbasis: 0.48 mm
+    dense, 0.35 mm block; world-axis rows 0.09 / 0.25 mm). With the parallelogram sheared at start (a 0.1 m closure
+    gap) the closures' own correction needs hinge rates beyond 2 rad/s along the loop's one free motion; the
+    projections then undo each other, and ``status[7]`` counts those worlds.
     """
     sweep = {**_SPARSE_SWEEP, "closure_direct_contact_sweeps": 64}
     solver, bodies, rates, gaps = _four_bar_velocity_limit_run(device, sweep, 2, 1.0)
@@ -6865,24 +6893,25 @@ def test_sparse_direct_sweep_velocity_limits_hold_on_the_closed_loop(test, devic
 def test_sparse_direct_sweep_velocity_limit_impulses_balance_the_step(test, device):
     """sweep: the step's impulses, velocity-limit and closure rows alike, account for its velocity change.
 
-    A velocity limit is a stateless correction: each visit applies only the impulse of the current overshoot. A limit
-    row must store its net correction rather than its last one (zero once the row holds): the row's own impulse
+    A releasable limit row (the default ``velocity_limit_mode``) stores its accumulated impulse. A stateless one
+    (``velocity_limit_mode="stateless"``) applies only the impulse of the current overshoot at each visit, and must
+    still store its net correction rather than its last one (zero once the row holds): the row's own impulse
     reports the limit's reaction, and with refined responses the closures' share of the swept rows' impulses,
     ``-W J_c sum_r Z_r lambda_r``, is formed from the stored impulses, so with the last correction the closure
     impulses lost the limits' share as well, while the velocities were right. The four-bar falls with its loop closed
     and its hinges held at 1 rad/s; after a step, ``H (v_out - v_hat) = J^T lambda`` over the closure and
     velocity-limit rows, with the solve's own mass matrix and closure rows, without refinements and with one (the
-    default). Storing the last correction missed the balance by 141% (unrefined) and 95% (refined) of the momentum
-    change (RTX PRO 6000). The velocities do not depend on what a limit row stores.
+    default), in both modes. Storing the last stateless correction missed the balance by 141% (unrefined) and 95%
+    (refined) of the momentum change (RTX PRO 6000). The velocities do not depend on what a stateless row stores.
     """
-    for refinements in (0, 1):
-        with test.subTest(refinements=refinements):
+    for mode, refinements in itertools.product(("releasable", "stateless"), (0, 1)):
+        with test.subTest(velocity_limit_mode=mode, refinements=refinements):
             sweep = {
                 **_SPARSE_SWEEP,
                 "closure_direct_contact_sweeps": 64,
                 "closure_direct_contact_refinements": refinements,
             }
-            solver, _, rates, _ = _four_bar_velocity_limit_run(device, sweep, 2, 1.0, steps=3)
+            solver, _, rates, _ = _four_bar_velocity_limit_run(device, sweep, 2, 1.0, steps=3, velocity_limit_mode=mode)
             test.assertGreater(rates[-1], 1.0 - 1.0e-3)
             buf = solver._closure_direct_sparse
             np.testing.assert_array_equal(buf.status.numpy(), 0)
@@ -7704,6 +7733,8 @@ def test_sparse_direct_sweep_joint_rows_match_the_serial_sweep(test, device):
                 )
                 np.testing.assert_array_equal(solver._closure_direct_sparse.status.numpy(), 0)
                 test.assertEqual(solver._symmetric_momentum, case == "star" and mode == "sweep_nesterov")
+                # The star's rows are diagonally dominant, so its world keeps per-sweep momentum after the steps.
+                test.assertEqual(solver._world_symmetric_momentum.numpy().tolist(), [0])
                 np.testing.assert_allclose(d_traj, traj, rtol=0.0, atol=5.0e-4)
                 test.assertLess(d_pen.max(), pen.max() + 1.0e-5)
                 if case.endswith("mimic") or case == "star":
@@ -8750,9 +8781,10 @@ def _limited_four_bar(device, worlds, heights):
 
 
 def _star_four_bar(device, worlds, heights, alternate=True):
-    """The landing four-bar with four flaps hinged on its base; flaps 1-3 mimic flap 0 (a mimic star, symmetric
-    Nesterov sweeps). ``alternate``: odd worlds mimic only flaps 1-2 (no star), so a packed warp holds both kinds (the
-    sparse direct solve needs the same mimic rows in every world)."""
+    """The landing four-bar with four flaps hinged on its base; flaps 1-3 mimic flap 0, which has a tenth of their
+    mass and inertia (a strongly coupled mimic star, symmetric Nesterov sweeps). ``alternate``: odd worlds mimic only
+    flaps 1-2 (no star), so a packed warp holds both kinds (the sparse direct solve needs the same mimic rows in every
+    world)."""
     builder = newton.ModelBuilder()
     for w in range(worlds):
         builder.begin_world()
@@ -8787,7 +8819,8 @@ def _star_four_bar(device, worlds, heights, alternate=True):
         )
         flaps = []
         for k in range(4):
-            flap = builder.add_link(mass=0.05, inertia=wp.mat33(np.eye(3) * 1.0e-4))
+            scale = 0.1 if k == 0 else 1.0
+            flap = builder.add_link(mass=0.05 * scale, inertia=wp.mat33(np.eye(3) * 1.0e-4 * scale))
             flaps.append(
                 builder.add_joint_revolute(
                     base,
