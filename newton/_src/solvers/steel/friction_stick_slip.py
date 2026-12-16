@@ -286,6 +286,7 @@ def _held_slip_inverse_mass(
     slots_needed: wp.array[int],
     route: int,
     rows: SlipRows,
+    impulses: wp.array2d[float],
     c: int,
     direction: wp.vec3,
 ):
@@ -295,7 +296,9 @@ def _held_slip_inverse_mass(
     the response with the normals held is the Schur complement ``W_tt - W_tn W_nn^-1 W_nt``. The pooled friction
     acts at every anchor of the region in equal shares, so the value is the mean over the anchors ``j`` of that
     complement between ``c`` and ``j``. The held normals are the anchor's own and up to three members at the
-    footprint's extremes: the one farthest from the anchor and the farthest on either side of that line.
+    footprint's extremes: the one farthest from the anchor and the farthest on either side of that line. Only members
+    whose normal row carries an impulse this step are held: a speculative or separating member does not stop the
+    bodies from moving toward it (a box on an edge whose far corners share the patch can still roll).
     Returns -1 if the rows show no response along the slip: ``W_tt <= 0``, or a complement that is not above the
     single-precision roundoff of the terms it is the difference of (``1e-5`` of the tangential terms before the
     normals are held). The caller then uses the movable bodies' inverse masses, as where no rows are stored.
@@ -313,7 +316,7 @@ def _held_slip_inverse_mass(
             if anchor1 < 0 and patches.weight[row] > 0.0 and slots_needed[row] >= 3:
                 anchor1 = row
             distance = wp.length_sq(frame.center[row] - origin)
-            if distance > far_distance:
+            if impulses[w, slot[row]] > 0.0 and distance > far_distance:
                 far_distance = distance
                 far = row
         row = patches.next_contact[row]
@@ -325,7 +328,13 @@ def _held_slip_inverse_mass(
         best_neg = float(0.0)
         row = patches.next_contact[c]
         while row >= 0 and row != c:
-            if slot[row] >= 0 and path[row] == route and world[row] == w and row != far:
+            if (
+                slot[row] >= 0
+                and path[row] == route
+                and world[row] == w
+                and row != far
+                and impulses[w, slot[row]] > 0.0
+            ):
                 side = wp.dot(wp.cross(axis, frame.center[row] - origin), normal)
                 if side > best_pos:
                     best_pos = side
@@ -478,7 +487,9 @@ def record_slipped_anchors(
     direction = speed / slip
     inv_mass = float(-1.0)
     if rows.mode != 0:
-        inv_mass = _held_slip_inverse_mass(patches, frame, world, slot, path, slots_needed, route, rows, c, direction)
+        inv_mass = _held_slip_inverse_mass(
+            patches, frame, world, slot, path, slots_needed, route, rows, impulses, c, direction
+        )
     if inv_mass < 0.0:
         # No rows of this step in the world buffers, or rows with no positive response along the slip: the inverse
         # masses of the bodies that can move.
