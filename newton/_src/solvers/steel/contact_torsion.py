@@ -486,6 +486,7 @@ def prepare_torsion_rows(solver, state, augmented_state, contacts):
     body_velocities = augmented_state._body_v_s.numpy()
     shape_radius = solver._contact_torsion_shape_radius.numpy()
     row_radius = solver._torsion_row_radius.numpy()
+    row_axis = solver._torsion_row_axis.numpy()
     requested = count.copy()
     for group in groups:
         world = group[0].world
@@ -514,6 +515,7 @@ def prepare_torsion_rows(solver, state, augmented_state, contacts):
             normal = footprint[0]
             radius = max(radius, footprint[1])
         row_radius[world, row] = radius
+        row_axis[world, row] = normal
         for witness in group:
             membership[world, witness.slot] = row
         for body, sign in ((lead.body_a, 1.0), (lead.body_b, -1.0)):
@@ -554,6 +556,7 @@ def prepare_torsion_rows(solver, state, augmented_state, contacts):
     for name, values in fields.items():
         getattr(solver, f"_{name}").assign(values)
     solver._torsion_row_radius.assign(row_radius)
+    solver._torsion_row_axis.assign(row_axis)
     for size, values in jacobians.items():
         rows_assign(solver._J_by_size[size], values)
     solver._constraint_count.assign(count)

@@ -1,1 +1,1 @@
-Report the contact-torsion spin-row couple of articulated contacts in `SolverSteel`'s `CONTACT_F` torque, so contact wrenches and hydroelastic tactile images balance a held twist.
+Report the contact-torsion spin-row couple of articulated contacts in `SolverSteel`'s `CONTACT_F` torque, about the axis the row turns about (for hydroelastic contacts the group's weighted mean normal), so contact wrenches and hydroelastic tactile images balance a held twist.

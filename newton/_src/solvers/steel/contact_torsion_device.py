@@ -822,6 +822,7 @@ def _apply_rows(
     rebound_velocity: wp.array2d[float],
     membership: wp.array2d[int],
     row_radius: wp.array2d[float],
+    row_axis: wp.array2d[wp.vec3],
     propagation_body_a: wp.array2d[int],
     propagation_body_b: wp.array2d[int],
     propagation_J_a: wp.array3d[float],
@@ -831,6 +832,7 @@ def _apply_rows(
     propagation_mu: wp.array2d[float],
     propagation_target: wp.array2d[float],
     propagation_row_radius: wp.array2d[float],
+    propagation_row_axis: wp.array2d[wp.vec3],
 ):
     c = wp.tid()
     if work.status[0] != 0:
@@ -856,6 +858,7 @@ def _apply_rows(
         propagation_parent[world, row] = lead_row
         propagation_mu[world, row] = work.coefficient[rep]
         propagation_row_radius[world, row] = work.radius[rep]
+        propagation_row_axis[world, row] = normal
         propagation_target[world, row] = _prescribed_spin(work, lead, body_art, prescribed, body_velocity)
         propagation_body_a[world, row] = body_a
         propagation_body_b[world, row] = body_b
@@ -873,6 +876,7 @@ def _apply_rows(
     parent[world, row] = work.slot[lead]
     mu[world, row] = work.coefficient[rep]
     row_radius[world, row] = work.radius[rep]
+    row_axis[world, row] = work.normal[lead]
     phi[world, row] = 0.0
     rebound_velocity[world, row] = 0.0
     target[world, row] = _prescribed_spin(work, lead, body_art, prescribed, body_velocity)
@@ -1051,6 +1055,7 @@ class DeviceTorsionPreparation:
         self._dummy_rows_int = wp.full((1, 1), -1, dtype=int, device=device)
         self._dummy_rows_float = wp.zeros((1, 1), dtype=float, device=device)
         self._dummy_rows_vector = wp.zeros((1, 1, 6), dtype=float, device=device)
+        self._dummy_rows_axis = wp.zeros((1, 1), dtype=wp.vec3, device=device)
         self._dummy_head = wp.full(1, -1, dtype=int, device=device)
         self._saved_state = None
         self._saved_names = ()
@@ -1182,6 +1187,7 @@ class DeviceTorsionPreparation:
             "_propagation_row_mu": self._dummy_rows_float,
             "_propagation_target_velocity": self._dummy_rows_float,
             "_propagation_torsion_row_radius": self._dummy_rows_float,
+            "_propagation_torsion_row_axis": self._dummy_rows_axis,
             "_propagation_constraint_count": self._dummy_mf_count,
         }
         return [placeholders.get(name, self._dummy_rows_int) for name in names]
@@ -1356,6 +1362,7 @@ class DeviceTorsionPreparation:
                 s._row_rebound_velocity,
                 s._contact_torsion_group,
                 s._torsion_row_radius,
+                s._torsion_row_axis,
                 *self._propagation_rows(
                     "_propagation_body_a",
                     "_propagation_body_b",
@@ -1366,6 +1373,7 @@ class DeviceTorsionPreparation:
                     "_propagation_row_mu",
                     "_propagation_target_velocity",
                     "_propagation_torsion_row_radius",
+                    "_propagation_torsion_row_axis",
                 ),
             ],
             device=device,

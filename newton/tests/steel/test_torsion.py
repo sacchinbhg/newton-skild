@@ -23,6 +23,7 @@ from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.contact_torsion import (
     _TORSION_SPIN_RETIRED,
     _TORSION_WARNING,
+    _TOUCH_TOLERANCE,
     _contact_groups,
     _group_budget,
 )
@@ -40,6 +41,8 @@ from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
     PGS_CONSTRAINT_TYPE_JOINT_TARGET,
     PGS_CONSTRAINT_TYPE_TORSION,
+    accumulate_torsion_wrenches_from_impulses,
+    add_torsion_couples_to_contact_f,
 )
 from newton._src.solvers.steel.solver_steel import (
     _MFGS_TILE_SHARED_STORAGE_BYTES,
@@ -472,7 +475,18 @@ def test_capture_is_explicitly_rejected(test, device):
             solver.step(initial, output, model.control(), contacts, 0.0025)
 
 
-def _hydroelastic_pinch(radius, torque, *, device, steps=120, dt=1.0 / 600.0, observe=False, mesh_bar=False):
+def _hydroelastic_pinch(
+    radius,
+    torque,
+    *,
+    device,
+    steps=120,
+    dt=1.0 / 600.0,
+    observe=False,
+    mesh_bar=False,
+    inspect=None,
+    contact_torsion_device=True,
+):
     """Squeeze a 11.5 g bar between two hydroelastic sphere pads and twist it about the grasp axis.
 
     Each pad touches the bar on a patch about 1 mm wide, so the contacts' tangent rows hold twist only through
@@ -480,6 +494,7 @@ def _hydroelastic_pinch(radius, torque, *, device, steps=120, dt=1.0 / 600.0, ob
     the torque-free steps before the torque starts at a third of the run. With ``observe``, also returns the
     twist [N m] about the grasp axis that the contacts' ``CONTACT_F`` rows put on the bar, averaged over the last
     sixth of the run. With ``mesh_bar``, the bar is a hydroelastic triangle mesh with an SDF instead of a box.
+    ``inspect(solver, contacts, observables, body_q, dt)`` runs after each step with the step's input poses.
     """
     with wp.ScopedDevice(device):
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -533,7 +548,7 @@ def _hydroelastic_pinch(radius, torque, *, device, steps=120, dt=1.0 / 600.0, ob
             friction_anchor_beta=0.0,
             enable_restitution=False,
             iterations=16,
-            contact_torsion_device=True,
+            contact_torsion_device=contact_torsion_device,
             articulation_constraint_max=512,
             free_body_constraint_max=64,
         )
@@ -542,7 +557,9 @@ def _hydroelastic_pinch(radius, torque, *, device, steps=120, dt=1.0 / 600.0, ob
         )
         contacts = pipeline.contacts()
         observables = (
-            solver.observables(kinds={SolverBase.ObservableKind.CONTACT_F}, contacts=contacts) if observe else None
+            solver.observables(kinds={SolverBase.ObservableKind.CONTACT_F}, contacts=contacts)
+            if observe or inspect is not None
+            else None
         )
         bar_shape = int(np.nonzero(model.shape_body.numpy() == bar)[0][0])
         s0, s1 = model.state(), model.state()
@@ -555,7 +572,10 @@ def _hydroelastic_pinch(radius, torque, *, device, steps=120, dt=1.0 / 600.0, ob
             wrench[bar, 4] = torque if step >= steps // 3 else 0.0
             s0.body_f.assign(wrench)
             pipeline.collide(s0, contacts)
+            body_q = s0.body_q.numpy()
             solver.step(s0, s1, control, contacts, dt, observables=observables)
+            if inspect is not None:
+                inspect(solver, contacts, observables, body_q, dt)
             if observe and step >= steps - steps // 6:
                 twists.append(_contact_twist_on_body(contacts, observables, s0, bar, bar_shape)[1])
             s0, s1 = s1, s0
@@ -623,6 +643,144 @@ def test_hydroelastic_pinch_reports_twist_in_contact_f(test, device):
     turn, _spin, twist = _hydroelastic_pinch(1.0e-4, torque, device=device, observe=True)
     test.assertLess(abs(turn), 0.5)
     test.assertAlmostEqual(twist / -torque, 1.0, delta=0.05)
+
+
+def _footprint_axes(solver, contacts, body_q):
+    """Return ``{(world, slot): (axis, normal, contact)}`` for each dense hydroelastic contact, from the contacts alone.
+
+    ``axis`` is the mean normal of the contact's shape pair, the axis its spin row should turn about: normals point
+    from shape 1 to shape 0 and weigh stiffness times penetration (1 per touching contact when none penetrates); a
+    pair with no touching contact turns about each lead's own ``normal``.
+    """
+    n = int(contacts.rigid_contact_count.numpy()[0])
+    normal = -contacts.rigid_contact_normal.numpy()[:n].astype(np.float64)
+    shapes = np.stack((contacts.rigid_contact_shape0.numpy()[:n], contacts.rigid_contact_shape1.numpy()[:n]), axis=1)
+    stiffness = contacts.rigid_contact_stiffness.numpy()[:n].astype(np.float64)
+    paths = solver._contact_path.numpy()[:n]
+    worlds = solver._contact_world.numpy()[:n]
+    slots = solver._contact_slot.numpy()[:n]
+    shape_body = solver.model.shape_body.numpy()
+    points = []
+    for side, (point_array, margin_array) in enumerate(
+        (
+            (contacts.rigid_contact_point0, contacts.rigid_contact_margin0),
+            (contacts.rigid_contact_point1, contacts.rigid_contact_margin1),
+        )
+    ):
+        local, margin = point_array.numpy()[:n], margin_array.numpy()[:n]
+        world = np.empty((n, 3))
+        for c in range(n):
+            body = shape_body[shapes[c, side]]
+            q = body_q[body] if body >= 0 else np.array([0, 0, 0, 0, 0, 0, 1.0])
+            world[c] = np.array(wp.transform_point(wp.transform(q[:3], q[3:]), wp.vec3(*local[c])))
+        points.append(world + (1.0 - 2.0 * side) * -margin[:, None] * normal)
+    gap = np.sum(normal * (points[0] - points[1]), axis=1)
+    axes = {}
+    for pair in {tuple(p) for p in shapes}:
+        members = [c for c in range(n) if tuple(shapes[c]) == pair and paths[c] == 0 and stiffness[c] > 0.0]
+        if not members:
+            continue
+        weight = stiffness[members] * np.maximum(-gap[members], 0.0)
+        if not weight.any():
+            weight = (gap[members] <= _TOUCH_TOLERANCE).astype(np.float64)
+        axis = (weight[:, None] * normal[members]).sum(axis=0)
+        length = np.linalg.norm(axis)
+        for c in members:
+            # A group with no touching member turns about its lead contact's own normal.
+            axes[(int(worlds[c]), int(slots[c]))] = (axis / length if length > 0.0 else normal[c], normal[c], c)
+    return axes
+
+
+def test_hydroelastic_spin_couple_is_reported_about_the_row_axis(test, device):
+    """Report the couple of a hydroelastic spin row about the group's mean normal, the axis the row turns about.
+
+    The sphere pads press curved patches whose contacts have unequal weights, so the lead contact's own normal
+    differs from the group's weighted mean normal. ``CONTACT_F`` of the lead contact must then carry the couple
+    the row applied, impulse / dt times the mean normal, both on the device and on the host preparation.
+    """
+    for preparation in (True, False):
+        records = []
+
+        def inspect(solver, contacts, observables, body_q, dt, records=records):
+            axes = _footprint_axes(solver, contacts, body_q)
+            count = solver._constraint_count.numpy()
+            row_type = solver._row_type.numpy()
+            parent = solver._row_parent.numpy()
+            impulse = solver._impulses.numpy()
+            contact_f = observables.contact_f.numpy()
+            for world in range(count.shape[0]):
+                for row in range(int(count[world])):
+                    if row_type[world, row] != PGS_CONSTRAINT_TYPE_TORSION or parent[world, row] < 0:
+                        continue
+                    axis, lead_normal, c = axes[(world, int(parent[world, row]))]
+                    applied = impulse[world, row] / dt * axis
+                    records.append((axis, lead_normal, applied, contact_f[c, 3:].astype(np.float64)))
+
+        with test.subTest(contact_torsion_device=preparation):
+            turn, _spin = _hydroelastic_pinch(
+                1.0e-4, 0.003, device=device, inspect=inspect, contact_torsion_device=preparation
+            )
+            test.assertLess(abs(turn), 0.5)
+            loaded = [r for r in records if np.linalg.norm(r[2]) > 1.0e-4]
+            test.assertGreater(len(loaded), 50)
+            angle = max(np.degrees(np.arccos(np.clip(np.dot(r[0], r[1]), -1.0, 1.0))) for r in loaded)
+            # The lead normal is a few degrees off the axis; reported about it, the couple would leak that much.
+            test.assertGreater(angle, 1.0)
+            for _axis, _lead, applied, reported in loaded:
+                np.testing.assert_allclose(reported, applied, atol=1.0e-3 * np.linalg.norm(applied))
+
+
+def test_spin_couples_are_reported_about_the_row_axis(test, device):
+    """Report a spin row's couple in ``CONTACT_F`` and the parent wrenches about the row's axis, not the lead normal.
+
+    One world holds a torsion row whose axis is 10 degrees off its lead contact's normal, as on a curved
+    hydroelastic patch.
+    """
+    tilt = np.radians(10.0)
+    axis = np.array([np.sin(tilt), 0.0, np.cos(tilt)], np.float32)
+    impulse, inv_dt = 0.002, 100.0
+    with wp.ScopedDevice(device):
+        rows = {
+            "count": wp.array([2], dtype=wp.int32),
+            "type": wp.array([[PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_TORSION]], dtype=wp.int32),
+            "parent": wp.array([[-1, 0]], dtype=wp.int32),
+            "impulse": wp.array([[1.0, impulse]], dtype=wp.float32),
+            "axis": wp.array([[wp.vec3(0.0), wp.vec3(*axis)]], dtype=wp.vec3),
+        }
+        slot_contact = wp.array([[0, -1]], dtype=int)
+        contact = [wp.array([1], dtype=wp.int32)] + [wp.array([v], dtype=wp.int32) for v in (0, 0, 0)]
+        count, world, slot, path = contact
+        rows_in = [rows[k] for k in ("count", "type", "parent", "impulse", "axis")]
+        contact_f = wp.zeros(1, dtype=wp.spatial_vector)
+        wp.launch(
+            add_torsion_couples_to_contact_f,
+            dim=(1, 2),
+            inputs=[*rows_in, slot_contact, 0, count, 1, world, slot, path, inv_dt],
+            outputs=[contact_f],
+        )
+        wrench = wp.zeros(2, dtype=wp.spatial_vector)
+        wp.launch(
+            accumulate_torsion_wrenches_from_impulses,
+            dim=(1, 2),
+            inputs=[
+                *rows_in,
+                slot_contact,
+                0,
+                count,
+                1,
+                world,
+                slot,
+                path,
+                wp.array([0], dtype=int),
+                wp.array([1], dtype=int),
+                wp.array([0, 1], dtype=int),
+                inv_dt,
+            ],
+            outputs=[wrench],
+        )
+    couple = impulse * inv_dt * axis
+    np.testing.assert_allclose(contact_f.numpy()[0], [0, 0, 0, *couple], rtol=1.0e-6, atol=1.0e-9)
+    np.testing.assert_allclose(wrench.numpy(), [[0, 0, 0, *couple], [0, 0, 0, *-couple]], rtol=1.0e-6, atol=1.0e-9)
 
 
 def test_constructor_accepts_torsion_with_patches(test, device):
@@ -714,6 +872,7 @@ for _fn in (
     test_region_without_anchor_rows_carries_no_spin,
     test_region_with_inadmissible_member_is_skipped,
     test_broken_load_ring_is_rejected,
+    test_spin_couples_are_reported_about_the_row_axis,
 ):
     add_function_test(TestContactTorsionPatchGrouping, _fn.__name__, _fn, devices=get_test_devices())
 
@@ -733,6 +892,7 @@ for _fn in (
     test_hydroelastic_pinch_holds_twist,
     test_hydroelastic_mesh_pinch_holds_twist,
     test_hydroelastic_pinch_reports_twist_in_contact_f,
+    test_hydroelastic_spin_couple_is_reported_about_the_row_axis,
 ):
     add_function_test(TestContactTorsion, _fn.__name__, _fn, devices=get_cuda_test_devices())
 
@@ -1346,6 +1506,7 @@ def compare(test, *, device, modify=None, **options):
         "_target_velocity",
         "_row_rebound_velocity",
         "_contact_torsion_group",
+        "_torsion_row_axis",
     ):
         np.testing.assert_allclose(
             getattr(actual, name).numpy(), getattr(expected, name).numpy(), rtol=2e-6, atol=2e-6, err_msg=name

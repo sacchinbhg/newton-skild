@@ -2337,8 +2337,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         couple on that body. It holds the couple of the contact's rolling and spin friction rows (see
         :attr:`~newton.Model.shape_material_friction_mode`), which only free-body contacts have, and the
         couple of the spin row of a contact-torsion group of articulated contacts
-        (``steel:min_torsional_patch_radius``), reported on the group's lead contact about that
-        contact's normal. It is zero for every other contact. Contacts whose rows were dropped for capacity
+        (``steel:min_torsional_patch_radius``), reported on the group's lead contact about the axis the
+        row turns about (that contact's normal, or for hydroelastic contacts the group's weighted mean
+        normal). It is zero for every other contact. Contacts whose rows were dropped for capacity
         report zero, as do rows beyond the contact count or the rigid capacity and the
         soft-contact rows.
 
@@ -4609,12 +4610,17 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._torsion_row_radius = wp.zeros(
             self._row_parent.shape if self._contact_torsion_enabled else (1, 1), dtype=wp.float32, device=model.device
         )
+        # Axis of each torsion row: the spin turns body A by +axis. Reported couples use it, as the row's Jacobian does.
+        self._torsion_row_axis = wp.zeros(
+            self._row_parent.shape if self._contact_torsion_enabled else (1, 1), dtype=wp.vec3, device=model.device
+        )
         propagation_torsion_shape = (
             (self._world_count, self._propagation_max_constraints) if self._propagation_torsion_rows else (1, 1)
         )
         self._propagation_torsion_row_radius = wp.zeros(
             propagation_torsion_shape, dtype=wp.float32, device=model.device
         )
+        self._propagation_torsion_row_axis = wp.zeros(propagation_torsion_shape, dtype=wp.vec3, device=model.device)
         # Per-world lists the plain sweep walks in contact order: the torsion rows from the world's head and each
         # torsion row's member normal rows from its first member, both linked through _propagation_torsion_next.
         self._propagation_torsion_head = wp.full(propagation_torsion_shape[0], -1, dtype=wp.int32, device=model.device)
@@ -12135,7 +12141,15 @@ class SolverSteel(SolverBase, CouplingInterface):
             spin_families = []
             if self._contact_torsion_enabled:
                 spin_families.append(
-                    (0, self._constraint_count, self._row_type, self._row_parent, self._impulses, dense_slot_contact)
+                    (
+                        0,
+                        self._constraint_count,
+                        self._row_type,
+                        self._row_parent,
+                        self._impulses,
+                        self._torsion_row_axis,
+                        dense_slot_contact,
+                    )
                 )
             if self._propagation_torsion_rows:
                 spin_families.append(
@@ -12145,10 +12159,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._propagation_row_type,
                         self._propagation_row_parent,
                         self._propagation_impulses,
+                        self._propagation_torsion_row_axis,
                         propagation_slot_contact,
                     )
                 )
-            for path, count, row_type, row_parent, impulses, slot_contact in spin_families:
+            for path, count, row_type, row_parent, impulses, row_axis, slot_contact in spin_families:
                 wp.launch(
                     accumulate_torsion_wrenches_from_impulses,
                     dim=slot_contact.shape,
@@ -12157,6 +12172,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         row_type,
                         row_parent,
                         impulses,
+                        row_axis,
                         slot_contact,
                         path,
                         contacts.rigid_contact_count,
@@ -12164,7 +12180,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._contact_world,
                         self._contact_slot,
                         self._contact_path,
-                        contacts.rigid_contact_normal,
                         contacts.rigid_contact_shape0,
                         contacts.rigid_contact_shape1,
                         model.shape_body,
@@ -13080,7 +13095,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         families = []
         if self._contact_torsion_enabled:
             families.append(
-                (0, self._constraint_count, self._row_type, self._row_parent, self._impulses, dense_slot_contact)
+                (
+                    0,
+                    self._constraint_count,
+                    self._row_type,
+                    self._row_parent,
+                    self._impulses,
+                    self._torsion_row_axis,
+                    dense_slot_contact,
+                )
             )
         if self._propagation_torsion_rows:
             families.append(
@@ -13090,10 +13113,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._propagation_row_type,
                     self._propagation_row_parent,
                     self._propagation_impulses,
+                    self._propagation_torsion_row_axis,
                     propagation_slot_contact,
                 )
             )
-        for path, count, row_type, row_parent, impulses, slot_contact in families:
+        for path, count, row_type, row_parent, impulses, row_axis, slot_contact in families:
             wp.launch(
                 map_contact_slots,
                 dim=rigid_contact_max,
@@ -13116,6 +13140,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     row_type,
                     row_parent,
                     impulses,
+                    row_axis,
                     slot_contact,
                     path,
                     contacts.rigid_contact_count,
@@ -13123,7 +13148,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._contact_world,
                     self._contact_slot,
                     self._contact_path,
-                    contacts.rigid_contact_normal,
                     inv_dt,
                 ],
                 outputs=[contact_f],
