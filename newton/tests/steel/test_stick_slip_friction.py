@@ -822,8 +822,8 @@ def test_gripper_object_slides_on_the_kinetic_bound(test, device):
     fingers out, so the object slides on the kinetic bound (7.99 N), at 0.133 m/s after 16 steps.
     """
     speeds = _gripper_slide(device)
-    test.assertGreater(speeds[-1], 0.1)
-    test.assertLess(speeds[-1], 0.2)
+    # The pull balances the kinetic bound to 0.01 N, so the object keeps the speed the first step leaves it.
+    np.testing.assert_allclose(speeds[-1], 0.133, rtol=0.02)
 
 
 def _arm_with_box(device, worlds=1):
