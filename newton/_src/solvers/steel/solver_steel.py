@@ -311,6 +311,7 @@ from .kernels import (
     restore_body_velocities,
     rotate_mf_rows_to_free_root_anchor,
     rotate_propagation_rows_to_free_root_anchor,
+    saturate_augmented_drives,
     scale_propagation_split_response,
     scale_shape_friction,
     scatter_augmented_drive_dof_K,
@@ -2210,7 +2211,9 @@ class SolverSteel(SolverBase, CouplingInterface):
       ``dt^2 * ke`` term down to a symplectic stiffness); only the explicit drive force is
       clamped to :attr:`~newton.Model.joint_effort_limit`, and the implicit stiffness and
       damping response is unbounded, so under a large external load the drive reaction
-      can exceed the limit. ``drive_mode="rows"`` instead solves one PGS row per driven DOF with the PhysX articulation force-drive
+      can exceed the limit. With ``drive_effort_saturation="total"`` a drive that saturates
+      in the step adds no implicit stiffness or damping and acts as a constant force.
+      ``drive_mode="rows"`` instead solves one PGS row per driven DOF with the PhysX articulation force-drive
       update and clamps its impulse, which bounds the complete reaction.
       Imported MJCF ``dampratio`` position drives are resolved at construction into zero
       entries of :attr:`~newton.Model.joint_target_kd`, as :class:`~newton.solvers.SolverMuJoCo`
@@ -2580,6 +2583,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     warn_constraint_overflow = _StepOption(lambda name, value: bool(value))
     row_watermark = _ConstructionOption()
     drive_mode = _ConstructionOption()
+    drive_effort_saturation = _ConstructionOption()
     fuse_joint_velocity_limits = _ConstructionOption()
     enable_bilateral_preelimination = _ConstructionOption()
     bilateral_preelimination_include_mimics = _ConstructionOption()
@@ -2899,6 +2903,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         warn_constraint_overflow: bool = True,
         row_watermark: bool = False,
         drive_mode: Literal["augmented", "rows"] = "augmented",
+        drive_effort_saturation: Literal["explicit", "total"] = "explicit",
         fuse_joint_velocity_limits: bool = True,
         enable_bilateral_preelimination: bool = False,
         bilateral_preelimination_include_mimics: bool = True,
@@ -3216,6 +3221,21 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``joint_effort_limit * dt``. Drive rows are allocated first in each world, count against
                 ``articulation_constraint_max``, and a drive whose row does not fit is not applied
                 (the world is flagged in :attr:`constraint_overflow`).
+            drive_effort_saturation: How ``drive_mode="augmented"`` applies
+                :attr:`~newton.Model.joint_effort_limit`. ``"explicit"`` clamps only the explicit drive
+                force; the implicit ``dt * kd + dt^2 * ke`` stays in the mass matrix, so a saturated drive
+                still adds that much mass and damping to its DOF. ``"total"`` solves the clamped implicit
+                step of each limited drive for its own DOF (the joint-space diagonal mass of its subtree and
+                the other forces of the step) and replaces the implicit term by the secant slope between the
+                clamped force at the start of the step and that solution. A drive that stays saturated then
+                adds no stiffness and no damping and acts as a constant force at the limit, and a drive
+                that reaches its target within the step stops on it. The slope is also capped so that the
+                force stays within the limit if a contact or limit stops the DOF. Drives that the test finds
+                unsaturated keep their terms bit for bit. The test sees no contacts: a drive that is
+                unsaturated at the start of the step and saturates only because a contact stops it keeps
+                its implicit terms for that step. For a chain the per-DOF mass ignores the coupling to the
+                other DOFs. ``"total"`` requires ``update_mass_matrix_interval=1`` and has no effect with
+                ``drive_mode="rows"``, whose rows bound the complete force inside the solve.
             fuse_joint_velocity_limits: With ``drive_mode="rows"`` and
                 ``enable_joint_velocity_limits``, enforce the velocity limit of each driven DOF
                 with a clamp of its velocity at the end of every iteration (after the
@@ -4200,6 +4220,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         if drive_mode not in ("augmented", "rows"):
             raise ValueError(f"drive_mode must be 'augmented' or 'rows', got {drive_mode!r}")
         self._drive_mode = drive_mode
+        if drive_effort_saturation not in ("explicit", "total"):
+            raise ValueError(f"drive_effort_saturation must be 'explicit' or 'total', got {drive_effort_saturation!r}")
+        if drive_effort_saturation == "total" and drive_mode == "augmented" and self._update_mass_matrix_interval != 1:
+            raise ValueError("drive_effort_saturation='total' requires update_mass_matrix_interval=1")
+        self._drive_effort_saturation = drive_effort_saturation
+        self._drive_saturation_active = False
         drive_stiffness_theta = float(drive_stiffness_theta)
         if not 0.0 <= drive_stiffness_theta <= 1.0:
             raise ValueError(f"drive_stiffness_theta must be in [0, 1], got {drive_stiffness_theta}")
@@ -10172,6 +10198,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._aug_row_counts = wp.zeros((articulation_count,), dtype=wp.int32, device=device)
         self._aug_row_dof_index = wp.zeros((total_rows,), dtype=wp.int32, device=device)
         self._aug_row_K = wp.zeros((total_rows,), dtype=wp.float32, device=device)
+        self._drive_saturation_active = self._drive_effort_saturation == "total" and self._drive_mode == "augmented"
 
     def _release_generic_tree_buffers(self, meta4: np.ndarray) -> None:
         """Replace the generic tree kernels' per-body buffers with stand-ins when only the rod kernels run.
@@ -12089,6 +12116,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._rod_material is not None and self._rod_material.carried:
             self._rod_material.carried_bias(self, state_in, state_aug, dt)
         self._stage1_joint_tau(state_in, state_aug, state_out, control, dt)
+        if self._drive_saturation_active:
+            self._stage1_saturate_drives(state_in, state_aug, control, dt)
         if self._rod_material is not None:
             self._rod_material.linearize(model, state_in, state_aug, self._articulation_origin, dt)
         parent_wrench_prescale = None
@@ -13948,6 +13977,46 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
         return stage3_qd
+
+    def _stage1_saturate_drives(self, state_in: State, state_aug: State, control: Control, dt: float) -> None:
+        """Replace the implicit terms of saturated effort-limited drives (``drive_effort_saturation="total"``)."""
+        model = self.model
+        wp.launch(
+            saturate_augmented_drives,
+            dim=(model.articulation_count, self._articulation_max_dofs),
+            inputs=[
+                model.articulation_start,
+                self._articulation_joint_end,
+                model.joint_type,
+                model.joint_qd_start,
+                model.joint_q_start,
+                model.joint_dof_dim,
+                model.joint_ancestor,
+                model.joint_child,
+                state_aug._body_I_s,
+                state_aug._joint_S_s,
+                self._joint_armature_device,
+                state_in.joint_q,
+                state_in.joint_qd,
+                self._passive_joint_damping,
+                model.joint_target_ke,
+                model.joint_target_kd,
+                control.joint_target_q,
+                model.joint_target_q_start,
+                control.joint_target_qd,
+                model.joint_effort_limit,
+                int(model._fk_joint_order is None),
+                self._articulation_max_dofs,
+                dt,
+                self._drive_stiffness_theta,
+                self._dynamics_art_active,
+                self._aug_row_counts,
+                self._aug_row_dof_index,
+                state_aug._joint_tau,
+            ],
+            outputs=[self._aug_row_K],
+            device=model.device,
+        )
 
     def _stage1_joint_tau(
         self,
