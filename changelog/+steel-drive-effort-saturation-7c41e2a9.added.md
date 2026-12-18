@@ -1,1 +1,0 @@
-Add `drive_effort_saturation="total"` to `SolverSteel`: an augmented joint drive at its effort limit then drops its implicit stiffness and damping and acts as a constant force, instead of adding `dt^2 * ke + dt * kd` of mass to its DOF.

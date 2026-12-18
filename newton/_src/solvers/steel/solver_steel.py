@@ -2211,9 +2211,7 @@ class SolverSteel(SolverBase, CouplingInterface):
       ``dt^2 * ke`` term down to a symplectic stiffness); only the explicit drive force is
       clamped to :attr:`~newton.Model.joint_effort_limit`, and the implicit stiffness and
       damping response is unbounded, so under a large external load the drive reaction
-      can exceed the limit. With ``drive_effort_saturation="total"`` a drive that saturates
-      in the step adds no implicit stiffness or damping and acts as a constant force.
-      ``drive_mode="rows"`` instead solves one PGS row per driven DOF with the PhysX articulation force-drive
+      can exceed the limit. ``drive_mode="rows"`` instead solves one PGS row per driven DOF with the PhysX articulation force-drive
       update and clamps its impulse, which bounds the complete reaction.
       Imported MJCF ``dampratio`` position drives are resolved at construction into zero
       entries of :attr:`~newton.Model.joint_target_kd`, as :class:`~newton.solvers.SolverMuJoCo`
@@ -2583,7 +2581,6 @@ class SolverSteel(SolverBase, CouplingInterface):
     warn_constraint_overflow = _StepOption(lambda name, value: bool(value))
     row_watermark = _ConstructionOption()
     drive_mode = _ConstructionOption()
-    drive_effort_saturation = _ConstructionOption()
     fuse_joint_velocity_limits = _ConstructionOption()
     enable_bilateral_preelimination = _ConstructionOption()
     bilateral_preelimination_include_mimics = _ConstructionOption()
@@ -2903,7 +2900,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         warn_constraint_overflow: bool = True,
         row_watermark: bool = False,
         drive_mode: Literal["augmented", "rows"] = "augmented",
-        drive_effort_saturation: Literal["explicit", "total"] = "explicit",
         fuse_joint_velocity_limits: bool = True,
         enable_bilateral_preelimination: bool = False,
         bilateral_preelimination_include_mimics: bool = True,
@@ -3221,21 +3217,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``joint_effort_limit * dt``. Drive rows are allocated first in each world, count against
                 ``articulation_constraint_max``, and a drive whose row does not fit is not applied
                 (the world is flagged in :attr:`constraint_overflow`).
-            drive_effort_saturation: How ``drive_mode="augmented"`` applies
-                :attr:`~newton.Model.joint_effort_limit`. ``"explicit"`` clamps only the explicit drive
-                force; the implicit ``dt * kd + dt^2 * ke`` stays in the mass matrix, so a saturated drive
-                still adds that much mass and damping to its DOF. ``"total"`` solves the clamped implicit
-                step of each limited drive for its own DOF (the joint-space diagonal mass of its subtree and
-                the other forces of the step) and replaces the implicit term by the secant slope between the
-                clamped force at the start of the step and that solution. A drive that stays saturated then
-                adds no stiffness and no damping and acts as a constant force at the limit, and a drive
-                that reaches its target within the step stops on it. The slope is also capped so that the
-                force stays within the limit if a contact or limit stops the DOF. Drives that the test finds
-                unsaturated keep their terms bit for bit. The test sees no contacts: a drive that is
-                unsaturated at the start of the step and saturates only because a contact stops it keeps
-                its implicit terms for that step. For a chain the per-DOF mass ignores the coupling to the
-                other DOFs. ``"total"`` requires ``update_mass_matrix_interval=1`` and has no effect with
-                ``drive_mode="rows"``, whose rows bound the complete force inside the solve.
             fuse_joint_velocity_limits: With ``drive_mode="rows"`` and
                 ``enable_joint_velocity_limits``, enforce the velocity limit of each driven DOF
                 with a clamp of its velocity at the end of every iteration (after the
@@ -4220,6 +4201,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if drive_mode not in ("augmented", "rows"):
             raise ValueError(f"drive_mode must be 'augmented' or 'rows', got {drive_mode!r}")
         self._drive_mode = drive_mode
+        drive_effort_saturation = self._kernel_overrides.get("drive_effort_saturation", "explicit")
         if drive_effort_saturation not in ("explicit", "total"):
             raise ValueError(f"drive_effort_saturation must be 'explicit' or 'total', got {drive_effort_saturation!r}")
         if drive_effort_saturation == "total" and drive_mode == "augmented" and self._update_mass_matrix_interval != 1:
@@ -13979,7 +13961,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         return stage3_qd
 
     def _stage1_saturate_drives(self, state_in: State, state_aug: State, control: Control, dt: float) -> None:
-        """Replace the implicit terms of saturated effort-limited drives (``drive_effort_saturation="total"``)."""
+        """Replace the implicit terms of saturated effort-limited drives (``drive_effort_saturation="total"`` override)."""
         model = self.model
         wp.launch(
             saturate_augmented_drives,

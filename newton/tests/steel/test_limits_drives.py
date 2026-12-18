@@ -14,6 +14,7 @@ import warp as wp
 import newton
 from newton._src.core.types import MAXVAL
 from newton._src.sim.enums import BodyFlags, JointType
+from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_FRICTION,
@@ -2258,7 +2259,7 @@ add_function_test(
 
 
 def _clamped_implicit_drive_trajectory(steps, *, dt, mass, ke, kd, target, limit, force=0.0, q=0.0, qd=0.0):
-    """Reference of a force-limited implicit drive on one DOF, ``drive_effort_saturation="total"``.
+    """Reference of a force-limited implicit drive on one DOF, kernel override ``drive_effort_saturation="total"``.
 
     ``u = -(ke (q - q_t + dt qd) + kd qd)`` is the drive force at ``dv = 0`` and ``c = dt ke + kd``. The exact
     clamped step ``m dv = dt (F + clamp(u - c dv, -L, L))`` ends with the force
@@ -2303,8 +2304,17 @@ def _limited_slider(device, *, ke, kd, target, limit, mass=MASS, armature=ARMATU
     return builder.finalize(device=device)
 
 
-def _augmented_trajectory(model, steps, dt, *, body_force=None, **kwargs):
-    solver = SolverSteel(model, **kwargs)
+def _saturation_solver(model, saturation=None, **kwargs):
+    """Construct a solver, with the ``drive_effort_saturation`` kernel override when ``saturation`` is given."""
+    if saturation is None:
+        return SolverSteel(model, **kwargs)
+    with kernel_overrides({"drive_effort_saturation": saturation}):
+        return SolverSteel(model, **kwargs)
+
+
+def _augmented_trajectory(model, steps, dt, *, body_force=None, saturation=None, solver=None):
+    if solver is None:
+        solver = _saturation_solver(model, saturation)
     state_0, state_1 = model.state(), model.state()
     control = model.control()
     history = []
@@ -2323,7 +2333,7 @@ def test_total_saturation_accelerates_at_limit_over_mass(test, device):
     for ke, dt in itertools.product((1.0e3, 1.0e5, 1.0e7), (1.0 / 60.0, 1.0 / 240.0, 1.0 / 1000.0)):
         with test.subTest(ke=ke, dt=dt):
             model = _limited_slider(device, ke=ke, kd=0.0, target=100.0, limit=limit)
-            total = _augmented_trajectory(model, 3, dt, drive_effort_saturation="total")
+            total = _augmented_trajectory(model, 3, dt, saturation="total")
             np.testing.assert_allclose(total[:, 1] / (dt * np.arange(1, 4)), limit / (MASS + ARMATURE), rtol=1.0e-4)
             explicit = _augmented_trajectory(model, 1, dt)
             test.assertAlmostEqual(
@@ -2344,7 +2354,7 @@ def test_total_saturation_matches_the_clamped_implicit_reference(test, device):
         steps = int(0.5 / dt)
         with test.subTest(ke=ke, dt=dt):
             model = _limited_slider(device, ke=ke, kd=kd, target=0.05, limit=limit)
-            result = _augmented_trajectory(model, steps, dt, drive_effort_saturation="total")
+            result = _augmented_trajectory(model, steps, dt, saturation="total")
             reference = _clamped_implicit_drive_trajectory(
                 steps, dt=dt, mass=mass, ke=ke, kd=kd, target=0.05, limit=limit
             )
@@ -2383,7 +2393,7 @@ def test_total_saturation_uses_the_subtree_mass_in_any_joint_order(test, device)
         with test.subTest(parent_first=parent_first):
             model = _welded_slider(device, masses, ke, kd, target, limit, parent_first=parent_first)
             test.assertEqual(model._fk_joint_order is None, parent_first)
-            result = _augmented_trajectory(model, steps, dt, drive_effort_saturation="total")
+            result = _augmented_trajectory(model, steps, dt, saturation="total")
             np.testing.assert_allclose(result, reference, rtol=1.0e-3, atol=1.0e-5)
 
 
@@ -2394,7 +2404,7 @@ def test_total_saturation_bounds_the_reaction_to_an_external_load(test, device):
         with test.subTest(limit=limit, force=force):
             model = _limited_slider(device, ke=1.0e4, kd=0.0, target=0.0, limit=limit, mass=1.0, armature=0.0)
             body_force = np.array([[force, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
-            total = _augmented_trajectory(model, 1, dt, body_force=body_force, drive_effort_saturation="total")
+            total = _augmented_trajectory(model, 1, dt, body_force=body_force, saturation="total")
             reaction = total[0, 1] / dt - force
             test.assertAlmostEqual(reaction, -np.sign(force) * limit, delta=1.0e-3 * abs(force))
             explicit = _augmented_trajectory(model, 1, dt, body_force=body_force)
@@ -2406,7 +2416,7 @@ def test_total_saturation_keeps_unsaturated_drives_bitwise(test, device):
     model = _build_driven_chain(device, num_links=3, num_worlds=2)
     results = []
     for mode in ("explicit", "total"):
-        solver = SolverSteel(model, drive_effort_saturation=mode, enable_joint_limits=False)
+        solver = _saturation_solver(model, mode, enable_joint_limits=False)
         state_0, state_1 = model.state(), model.state()
         control = model.control()
         for _ in range(30):
@@ -2421,17 +2431,33 @@ def test_total_saturation_options_are_validated(test, device):
     """Reject an unknown saturation mode and the total mode with a reused mass factorization."""
     model = _limited_slider(device, ke=100.0, kd=1.0, target=0.0, limit=1.0)
     with test.assertRaisesRegex(ValueError, "drive_effort_saturation must be"):
-        SolverSteel(model, drive_effort_saturation="bounded")
+        _saturation_solver(model, "bounded")
     with test.assertRaisesRegex(ValueError, "requires update_mass_matrix_interval=1"):
-        SolverSteel(model, drive_effort_saturation="total", update_mass_matrix_interval=2)
-    test.assertEqual(SolverSteel(model, drive_effort_saturation="total").drive_effort_saturation, "total")
+        _saturation_solver(model, "total", update_mass_matrix_interval=2)
+    test.assertNotIn("drive_effort_saturation", inspect.signature(SolverSteel.__init__).parameters)
+
+
+def test_total_saturation_is_read_once_at_construction(test, device):
+    """Keep the saturation mode the solver was constructed with after the override context ends."""
+    limit, ke, dt = 5.0, 1.0e5, 1.0 / 240.0
+    model = _limited_slider(device, ke=ke, kd=0.0, target=100.0, limit=limit)
+    with kernel_overrides({"drive_effort_saturation": "total"}):
+        solver_total = SolverSteel(model)
+    solver_default = SolverSteel(model)
+    total = _augmented_trajectory(model, 3, dt, solver=solver_total)
+    np.testing.assert_allclose(total[:, 1] / (dt * np.arange(1, 4)), limit / (MASS + ARMATURE), rtol=1.0e-4)
+    default = _augmented_trajectory(model, 1, dt, solver=solver_default)
+    # The solver constructed outside the context keeps the explicit clamp and its implicit mass.
+    test.assertAlmostEqual(
+        default[0, 1], dt * limit / (MASS + ARMATURE + dt * dt * ke), delta=1.0e-6 * dt * limit / MASS
+    )
 
 
 def test_total_saturation_captured_steps_match_eager_steps(test, device):
     """Decide saturation on the device, so captured steps reproduce eager steps."""
     model = _limited_slider(device, ke=1.0e6, kd=100.0, target=0.05, limit=5.0)
-    solver_eager = SolverSteel(model, drive_effort_saturation="total")
-    solver_graph = SolverSteel(model, drive_effort_saturation="total")
+    solver_eager = _saturation_solver(model, "total")
+    solver_graph = _saturation_solver(model, "total")
     eager = [model.state(), model.state()]
     graph_states = [model.state(), model.state()]
     control = model.control()
@@ -2457,6 +2483,7 @@ for _func in (
     test_total_saturation_bounds_the_reaction_to_an_external_load,
     test_total_saturation_keeps_unsaturated_drives_bitwise,
     test_total_saturation_options_are_validated,
+    test_total_saturation_is_read_once_at_construction,
 ):
     add_function_test(TestSteelDriveSaturation, _func.__name__, _func, devices=all_devices)
 add_function_test(
