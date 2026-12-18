@@ -7732,22 +7732,28 @@ class SolverSteel(SolverBase, CouplingInterface):
         # A stable grouping preserves closure order even when the worlds are interleaved.
         self._connect_ordered_ready = False
         if self._ordered_rows and self._articulated_contact_response == "propagation":
+            # The model plan solves a global (world -1) articulation in world 0, so its closures join world 0's
+            # group in closure order. Every closure then has a world in range; fail loudly rather than fall back.
             worlds = articulation_world[art_np]
-            if np.all((worlds >= 0) & (worlds < self._world_count)):
-                members = np.argsort(worlds, kind="stable").astype(np.int32)
-                starts = np.searchsorted(worlds[members], np.arange(self._world_count + 1)).astype(np.int32)
-                # Subtract the first row of each world from its closures' exclusive prefix sums.
-                prefix = np.empty(n + 1, dtype=np.int64)
-                prefix[0] = 0
-                np.cumsum(self._connect_rows_np[members], out=prefix[1:])
-                world_rows = prefix[starts]
-                offsets = np.empty(n, dtype=np.int32)
-                offsets[members] = prefix[:-1] - world_rows[worlds[members]]
-                self._connect_row_offset = wp.array(offsets, dtype=wp.int32, device=device)
-                self._world_connects = wp.array(members, dtype=wp.int32, device=device)
-                self._world_connect_start = wp.array(starts, dtype=wp.int32, device=device)
-                self._world_connect_rows = wp.array(np.diff(world_rows).astype(np.int32), dtype=wp.int32, device=device)
-                self._connect_ordered_ready = True
+            if not np.all((worlds >= 0) & (worlds < self._world_count)):
+                raise RuntimeError(
+                    f"SolverSteel: loop closures map to worlds {np.unique(worlds).tolist()} outside "
+                    f"[0, {self._world_count}); deterministic=RUN_TO_RUN cannot order their propagation rows."
+                )
+            members = np.argsort(worlds, kind="stable").astype(np.int32)
+            starts = np.searchsorted(worlds[members], np.arange(self._world_count + 1)).astype(np.int32)
+            # Subtract the first row of each world from its closures' exclusive prefix sums.
+            prefix = np.empty(n + 1, dtype=np.int64)
+            prefix[0] = 0
+            np.cumsum(self._connect_rows_np[members], out=prefix[1:])
+            world_rows = prefix[starts]
+            offsets = np.empty(n, dtype=np.int32)
+            offsets[members] = prefix[:-1] - world_rows[worlds[members]]
+            self._connect_row_offset = wp.array(offsets, dtype=wp.int32, device=device)
+            self._world_connects = wp.array(members, dtype=wp.int32, device=device)
+            self._world_connect_start = wp.array(starts, dtype=wp.int32, device=device)
+            self._world_connect_rows = wp.array(np.diff(world_rows).astype(np.int32), dtype=wp.int32, device=device)
+            self._connect_ordered_ready = True
         # Three point rows, then the two hinge rows of a REVOLUTE closure or the three rotation rows of a FIXED one.
         self._connect_row_inv_norm = wp.zeros((n, 6), dtype=float, device=device)
         # World direction of each row, written by the row builder, for the force report.
