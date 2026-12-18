@@ -333,6 +333,22 @@ def test_compact_friction_history_is_refused(test, device):
     SolverSteel(model, stick_slip_friction=True)
 
 
+def test_ellipsoid_limit_surface_is_refused(test, device):
+    """The ellipsoid keeps -kappa in a coupled anchor's mu slot, which a sticking anchor's static bound overwrites."""
+    model = _flat_model(device)
+    with test.assertRaisesRegex(
+        NotImplementedError, "stick_slip_friction does not support friction_patch_limit_surface"
+    ):
+        SolverSteel(model, stick_slip_friction=True, friction_patch_limit_surface="ellipsoid")
+    # Each option alone is accepted.
+    SolverSteel(model, friction_patch_limit_surface="ellipsoid")
+    SolverSteel(model, stick_slip_friction=True)
+    # Without friction patches neither option has an effect: both only warn.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NewtonWarning)
+        SolverSteel(model, stick_slip_friction=True, friction_patch_limit_surface="ellipsoid", friction_anchor_beta=0.0)
+
+
 def _pad_breakaway(device, center_mu, rows=1):
     """Return the break-away pull over the weight of a body on ``rows`` rows of three adjacent pads.
 
@@ -1641,6 +1657,7 @@ for _fn in (
     test_non_finite_static_coefficient_is_rejected,
     test_point_friction_warns_and_uses_mu,
     test_compact_friction_history_is_refused,
+    test_ellipsoid_limit_surface_is_refused,
     test_pinch_between_articulated_pads_holds_up_to_the_static_bound,
     test_patch_keeps_the_static_coefficient_of_the_loaded_pad,
     test_kinematic_platform_mass_does_not_change_sliding_friction,
