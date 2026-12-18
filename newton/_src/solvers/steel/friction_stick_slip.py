@@ -103,11 +103,11 @@ def apply_static_friction(
 ):
     """Raise the friction bound of this step's sticking anchors from the kinetic to the static coefficient.
 
-    One thread per sorted contact. Runs after ``link_patch_rows``, so the rows hold the kinetic coefficient
-    divided among the region's anchors; the static bound of :func:`prepare_static_bounds` is divided the same
-    way. The bound is not scaled by the ratio of the two coefficients, which overflows for a very small kinetic
-    one, and the row value is not read, as a kinetic share can round to zero. A pair without a static bound keeps
-    its kinetic one, so a frictionless pair stays frictionless.
+    One thread per sorted contact. Match the kinetic split in ``link_patch_rows``. For two anchors with rows,
+    multiply the static bound from :func:`prepare_static_bounds` by each anchor's share. Otherwise divide it
+    equally among the anchors. Scaling by the ratio of the coefficients can overflow for tiny kinetic
+    coefficients, and the kinetic row itself can round to zero. A pair without a static bound keeps its
+    kinetic one, so a frictionless pair stays frictionless.
     """
     i = wp.tid()
     n = frame.center.shape[0]
@@ -132,7 +132,11 @@ def apply_static_friction(
     s = slot[c]
     share = static
     if patches.weight[c] > 0.0:
-        share /= float(_region_anchor_count(patches, world, slot, path, slots_needed, route, c))
+        anchors = _region_anchor_count(patches, world, slot, path, slots_needed, route, c)
+        if anchors == 2:
+            share *= patches.share[c]
+        else:
+            share /= float(anchors)
     mu[w, s + 1] = share
     mu[w, s + 2] = share
 
