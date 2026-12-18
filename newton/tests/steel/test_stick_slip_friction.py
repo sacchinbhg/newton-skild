@@ -613,6 +613,73 @@ def test_static_share_survives_an_underflowed_kinetic_share(test, device):
     np.testing.assert_allclose(rows[friction_rows], MU_STATIC * MU_STATIC / 2.0, rtol=1.0e-6)
 
 
+def _end_loaded_plate(device, gravity, block=True):
+    """A light 1 m x 0.1 m plate, with a heavy block at its +x end if ``block``, flat on a plane.
+
+    With the block its center of mass lies 0.43 m from the middle of its footprint, so the patch's two anchors take
+    the shares 0.07 and 0.93 of the region's budget.
+    """
+    cfg = {"mu": 0.5, "mu_static": 0.6}
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=gravity)
+    builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(**cfg))
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.02), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.5, hy=0.05, hz=0.02, cfg=newton.ModelBuilder.ShapeConfig(density=100.0, **cfg))
+    if block:
+        xform = wp.transform(wp.vec3(0.45, 0.0, 0.0), wp.quat_identity())
+        block_cfg = newton.ModelBuilder.ShapeConfig(density=20000.0, **cfg)
+        builder.add_shape_box(body, xform=xform, hx=0.05, hy=0.05, hz=0.02, cfg=block_cfg)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, friction_anchor_beta=0.2, stick_slip_friction=True)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    states = [model.state(), model.state()]
+    newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+    return model, solver, pipeline, contacts, states
+
+
+def _step_plate(model, solver, pipeline, contacts, states, steps):
+    for _ in range(steps):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 60.0)
+        states.reverse()
+
+
+def test_static_bound_follows_the_anchor_shares(test, device):
+    """Sticking anchors divide the static bound by the same shares as the kinetic one.
+
+    Divided equally, the loaded anchor of an end-loaded plate held 0.3 N per newton of load, less than its kinetic
+    0.46: on a slope below the kinetic angle it slid 62 mm and turned 6.6 deg in a second.
+    """
+    plate = _end_loaded_plate(device, gravity=(0.0, 0.0, -GRAVITY))
+    _model, solver, _pipeline, contacts, _states = plate
+    _step_plate(*plate, 3)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    weights = solver._friction_patches.view.weight.numpy()[:count]
+    shares = np.sort(solver._friction_patches.view.share.numpy()[:count][weights > 0.0])
+    rows = int(solver._mf_constraint_count.numpy()[0])
+    friction = solver._mf_row_type.numpy()[0, :rows] == PGS_CONSTRAINT_TYPE_FRICTION
+    bounds = np.sort(solver._mf_row_mu.numpy()[0, :rows][friction])
+    test.assertEqual(shares.shape[0], 2)
+    test.assertLess(shares[0], 0.1)
+    np.testing.assert_allclose(bounds, np.repeat(0.6 * shares, 2), rtol=1.0e-6)
+
+    # Symmetric shares keep the bound of one half each.
+    plate = _end_loaded_plate(device, gravity=(0.0, 0.0, -GRAVITY), block=False)
+    _model, solver, _pipeline, _contacts, _states = plate
+    _step_plate(*plate, 3)
+    rows = int(solver._mf_constraint_count.numpy()[0])
+    friction = solver._mf_row_type.numpy()[0, :rows] == PGS_CONSTRAINT_TYPE_FRICTION
+    np.testing.assert_array_equal(solver._mf_row_mu.numpy()[0, :rows][friction], np.float32(0.6) / np.float32(2.0))
+
+    # Between the two friction angles the end-loaded plate holds, and does not turn.
+    slope = math.atan(0.55)
+    plate = _end_loaded_plate(device, gravity=(0.0, -GRAVITY * math.sin(slope), -GRAVITY * math.cos(slope)))
+    _step_plate(*plate, 60)
+    q = plate[4][0].body_q.numpy()[0]
+    test.assertLess(abs(float(q[1])), 1.0e-4)
+    test.assertLess(abs(math.degrees(2.0 * math.atan2(float(q[5]), float(q[6])))), 0.01)
+
+
 def test_static_coefficients_are_stored_only_with_the_option(test, device):
     """The patch frames hold the static bounds only with stick-slip friction, and only in the current frame."""
     model = _flat_model(device)
@@ -788,6 +855,7 @@ for _fn in (
     test_a_joint_outside_the_tree_does_not_change_slip_mobility,
     test_stale_static_coefficients_below_mu_share_a_patch,
     test_static_share_survives_an_underflowed_kinetic_share,
+    test_static_bound_follows_the_anchor_shares,
     test_static_coefficients_are_stored_only_with_the_option,
 ):
     add_function_test(TestSteelStickSlipFriction, _fn.__name__, _fn, devices=get_test_devices())
