@@ -3339,7 +3339,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 the exact surface of a uniformly pressed face, so static twist holds drop to about the
                 uniform-pressure value and sliding with spin follows maximum dissipation. It runs on the CPU solve
                 path and in the CUDA matrix-free Gauss-Seidel sweep, with ``friction_mode="fixed_normal"`` and the
-                serial immediate sweep.
+                serial immediate sweep. Not supported with ``stick_slip_friction`` (construction raises
+                :class:`NotImplementedError`).
             friction_history_compact: Carry the friction-anchor history as a packed table of the
                 live friction locations (the carried fields only, in key order) instead of
                 mirroring the whole contact frame. While no record is dropped the carried history,
@@ -3617,7 +3618,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 (``friction_anchor_beta=0``, which every ``friction_mode`` other than
                 ``"fixed_normal"`` and ``contact_compliance`` require) construction warns
                 and friction uses ``mu`` alone. Not supported with ``friction_history_compact``
-                (construction raises :class:`NotImplementedError`). Construction and an eager
+                or ``friction_patch_limit_surface="ellipsoid"`` (construction raises
+                :class:`NotImplementedError`). Construction and an eager
                 ``SHAPE_PROPERTIES`` notification raise :class:`ValueError` for a scaled
                 static coefficient that is not finite in float32. The code path is fixed at
                 construction, so a captured step and a captured notification replay edits
@@ -4357,6 +4359,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             # The compact table keeps only held anchors and renumbers them, so the slip flags of released
             # anchors, kept per contact slot, would not be found by the next step's new anchors.
             raise NotImplementedError("stick_slip_friction does not support friction_history_compact yet")
+        if self._stick_slip_active and self._friction_patch_ellipsoid:
+            # Both options use the second tangent row's mu slot: the ellipsoid stores -kappa there to couple a
+            # patch's two anchors, and the static bound of a sticking anchor would overwrite it.
+            raise NotImplementedError(
+                'stick_slip_friction does not support friction_patch_limit_surface="ellipsoid" yet; '
+                'use friction_patch_limit_surface="anchors" with stick_slip_friction'
+            )
         self._contact_regularization = _finite_non_negative("contact_regularization", contact_regularization)
         if self._contact_regularization > _MAX_CONTACT_REGULARIZATION:
             raise ValueError(
