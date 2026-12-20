@@ -2373,7 +2373,9 @@ def _clamped_implicit_drive_trajectory(steps, *, dt, mass, ke, kd, target, limit
     ``u = -(ke (q - q_t + dt qd) + kd qd)`` is the drive force at ``dv = 0`` and ``c = dt ke + kd``. The exact
     clamped step ``m dv = dt (F + clamp(u - c dv, -L, L))`` ends with the force
     ``f* = clamp((m u - c dt F) / (m + dt c), -L, L)``. The drive applies ``f0 = clamp(u, -L, L)`` with the
-    secant slope through ``f*``, capped so that the force at ``dv = -qd`` stays within ``L``.
+    secant slope through ``f*``, capped so that the force at ``dv = -qd`` stays within ``L``. When ``-qd`` and
+    ``dv*`` lie on the two sides of ``dv = 0`` and the cap binds, the line turns about ``(dv*, f*)``: the force
+    at ``dv = 0`` changes so that the step ends on ``dv*`` and the force at ``dv = -qd`` stays within ``L``.
     """
     history = []
     c = dt * ke + kd
@@ -2389,7 +2391,13 @@ def _clamped_implicit_drive_trajectory(steps, *, dt, mass, ke, kd, target, limit
             slope = 0.0 if f0 == f_end else float(np.clip((f0 - f_end) / dv_end, 0.0, c))
             if qd != 0.0:
                 # The force where a contact would stop the DOF stays within the limit.
-                slope = min(slope, (limit - np.sign(qd) * f0) / abs(qd))
+                cap = (limit - np.sign(qd) * f0) / abs(qd)
+                if cap < slope:
+                    if dv_end * qd > 0.0:
+                        slope = float(np.clip((limit - np.sign(qd) * f_end) / (abs(qd) + abs(dv_end)), 0.0, c))
+                        f0 = f_end + slope * dv_end
+                    else:
+                        slope = cap
         qd = qd + dt * (force + f0) / (mass + dt * slope)
         q = q + dt * qd
         history.append((q, qd))
@@ -2536,6 +2544,42 @@ def test_total_saturation_keeps_unsaturated_drives_bitwise(test, device):
     np.testing.assert_array_equal(results[0][1], results[1][1])
 
 
+def test_total_saturation_releases_a_light_link_without_a_kick(test, device):
+    """End the step on the clamped implicit solution when a saturated drive pushes along the motion.
+
+    An external load just under the limit holds a 4 g slider while the saturated drive pulls it slowly toward
+    its target. When the load goes, the drive still starts saturated along the motion, but the free step leaves
+    saturation. A line through ``(0, f0)`` cannot then keep the force at a stop within ``L``, and a zero slope
+    would push with ``L`` through the whole step: ``dv = dt L / m`` = 2.6 m/s, 5.4 mm in one step.
+    """
+    mass, ke, kd, limit, dt = 0.004, 2.0e4, 300.0, 5.0, 1.0 / 480.0
+    model = _limited_slider(device, ke=ke, kd=kd, target=0.0, limit=limit, mass=mass, armature=0.0)
+    solver = _saturation_solver(model, "total")
+    state_0, state_1 = model.state(), model.state()
+    state_0.joint_q.assign(np.array([0.004], dtype=np.float32))
+    load = np.array([[0.999 * limit, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    control = model.control()
+    history = []
+    for step in range(65):
+        state_0.body_f.assign(load if step < 25 else np.zeros_like(load))
+        solver.step(state_0, state_1, control, None, dt)
+        state_0, state_1 = state_1, state_0
+        history.append((float(state_0.joint_q.numpy()[0]), float(state_0.joint_qd.numpy()[0])))
+    history = np.asarray(history)
+    q0, qd0 = history[24]
+    c = dt * ke + kd
+    u = -(ke * (q0 + dt * qd0) + kd * qd0)
+    # The drive starts saturated along the motion and the free step leaves saturation.
+    test.assertLess(qd0, 0.0)
+    test.assertLess(u, -limit)
+    f_free = mass * u / (mass + dt * c)
+    test.assertLess(abs(f_free), limit)
+    np.testing.assert_allclose(history[25, 1], qd0 + dt * f_free / mass, rtol=1.0e-3)
+    # No release step moves the link by more than half a millimetre (a kick moves it by 5.4 mm).
+    test.assertLess(np.max(np.abs(np.diff(history[24:, 0]))), 5.0e-4)
+    test.assertLess(np.max(np.abs(history[25:, 1])), 0.25)
+
+
 def test_total_saturation_options_are_validated(test, device):
     """Reject an unknown saturation mode and the total mode with a reused mass factorization."""
     model = _limited_slider(device, ke=100.0, kd=1.0, target=0.0, limit=1.0)
@@ -2591,6 +2635,7 @@ for _func in (
     test_total_saturation_uses_the_subtree_mass_in_any_joint_order,
     test_total_saturation_bounds_the_reaction_to_an_external_load,
     test_total_saturation_keeps_unsaturated_drives_bitwise,
+    test_total_saturation_releases_a_light_link_without_a_kick,
     test_total_saturation_options_are_validated,
     test_total_saturation_is_read_once_at_construction,
 ):

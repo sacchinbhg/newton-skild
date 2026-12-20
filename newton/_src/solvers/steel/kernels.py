@@ -5904,6 +5904,12 @@ def saturate_augmented_drives(
     and acts as a constant force ``L``. A drive that the test finds unsaturated keeps its terms unchanged.
     A contact or limit can stop the DOF, ``dv = -qd``, which lies past ``dv*`` when the drive brakes toward
     its target; the slope is capped at ``(L - sign(qd) f0) / |qd|`` so the force there stays within ``L``.
+    When the drive pushes along the motion and leaves saturation in the step, the stop and ``dv*`` lie on
+    the two sides of ``dv = 0`` and a line through ``(0, f0)`` cannot meet both: the cap would be zero and
+    the drive would push with the full ``L`` through the step that the test says ends at ``f*`` (a light
+    link then jumps by ``dt L / m``). There the line turns about ``(dv*, f*)`` instead: the slope is the
+    largest in ``[0, c]`` that keeps the force at the stop within ``L``, and the explicit force in ``tau``
+    becomes the line's value at ``dv = 0`` (within ``L``). The free step then ends on ``dv*``.
     """
     articulation, slot = wp.tid()
     if articulation_active[articulation] == 0 or slot >= row_counts[articulation]:
@@ -5985,7 +5991,15 @@ def saturate_augmented_drives(
             slope = wp.clamp(gap / dv_end, 0.0, c)
         # A contact or limit can stop the DOF (dv = -qd), past dv*: keep the force there within the limit.
         if qd != 0.0:
-            slope = wp.min(slope, (limit - wp.sign(qd) * f0) / wp.abs(qd))
+            cap = (limit - wp.sign(qd) * f0) / wp.abs(qd)
+            if cap < slope:
+                if dv_end * qd > 0.0:
+                    # The stop and dv* lie on two sides of dv = 0: turn the line about (dv*, f*), not (0, f0).
+                    span = wp.abs(qd) + wp.abs(dv_end)
+                    slope = wp.clamp((limit - wp.sign(qd) * f_end) / span, 0.0, c)
+                    tau[dof] = other + f_end + slope * dv_end
+                else:
+                    slope = cap
     row_K[row] = slope * dt + damping_K
 
 
