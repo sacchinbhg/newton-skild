@@ -18,7 +18,11 @@ from newton._src.geometry.contact_reduction_global import (
     export_contact_to_buffer,
 )
 from newton._src.geometry.contact_reduction_hydroelastic import HydroelasticContactReduction
-from newton._src.sim.collide import _resolve_auto_triangle_pairs, _TrianglePairCountEstimate
+from newton._src.sim.collide import (
+    _TRIANGLE_PAIRS_PER_MESH_PAIR,
+    _resolve_auto_triangle_pairs,
+    _TrianglePairCountEstimate,
+)
 from newton.solvers import SolverSemiImplicit
 from newton.solvers.experimental.coupled import SolverCoupled
 from newton.tests.unittest_utils import add_function_test, get_test_devices
@@ -342,6 +346,76 @@ def test_deterministic_limit_applies_only_with_reducer(test, device):
     test.assertEqual(clipped, packing_limit)
 
 
+def _torus_mesh(nu: int, nv: int, major: float, minor: float) -> newton.Mesh:
+    """Return a closed torus triangle mesh with ``2 * nu * nv`` triangles."""
+    u, v = np.meshgrid(
+        np.linspace(0.0, 2.0 * np.pi, nu, endpoint=False),
+        np.linspace(0.0, 2.0 * np.pi, nv, endpoint=False),
+        indexing="ij",
+    )
+    ring = major + minor * np.cos(v)
+    vertices = np.stack([ring * np.cos(u), ring * np.sin(u), minor * np.sin(v)], axis=-1).reshape(-1, 3)
+    indices = []
+    for i in range(nu):
+        for j in range(nv):
+            a, b = i * nv + j, ((i + 1) % nu) * nv + j
+            c, d = ((i + 1) % nu) * nv + (j + 1) % nv, i * nv + (j + 1) % nv
+            indices += [a, b, c, a, c, d]
+    return newton.Mesh(vertices.astype(np.float32), np.array(indices, dtype=np.int32), compute_inertia=False)
+
+
+def _ring_on_box_worlds_model(device, world_count: int, nu: int = 64, nv: int = 20, gap: float = 0.01):
+    """Replicate a thin torus lying on a static box, both with a large contact gap."""
+    minor = 0.003
+    cfg = newton.ModelBuilder.ShapeConfig(gap=gap, density=1000.0)
+    world = newton.ModelBuilder()
+    world.add_shape_box(
+        -1, xform=wp.transform(wp.vec3(0.0, 0.0, -0.05), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.05, cfg=cfg
+    )
+    body = world.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, minor + 0.0005), wp.quat_identity()), mass=0.01)
+    world.add_shape_mesh(body, mesh=_torus_mesh(nu, nv, 0.05, minor), cfg=cfg)
+    root = newton.ModelBuilder()
+    root.replicate(world, world_count)
+    return root.finalize(device=device)
+
+
+def test_default_capacity_covers_fine_mesh_inside_gap(test, device):
+    """Budget the triangles a large shape can reach on a small, fine mesh, so no world loses contacts."""
+    single = newton.CollisionPipeline(_ring_on_box_worlds_model(device, 1), max_triangle_pairs=100_000)
+    single_contacts = single.contacts()
+    single.collide(single.model.state(), single_contacts)
+    world_candidates = int(single.narrow_phase.global_contact_reducer.contact_count.numpy()[0])
+    world_contacts = int(single_contacts.rigid_contact_count.numpy()[0])
+    # The gap reaches far more triangles than the fixed per-pair budget.
+    test.assertGreater(world_candidates, 4 * _TRIANGLE_PAIRS_PER_MESH_PAIR)
+
+    world_count = 8
+    model = _ring_on_box_worlds_model(device, world_count)
+    # Remove the 1,000,000-slot floor, which hides the per-pair budget below about 500 worlds.
+    with mock.patch("newton._src.sim.collide._TRIANGLE_PAIRS_MIN_CAPACITY", 1):
+        pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    pipeline.collide(model.state(), contacts)
+    narrow_phase = pipeline.narrow_phase
+    test.assertGreaterEqual(narrow_phase.max_triangle_pairs, world_count * world_candidates)
+    test.assertEqual(int(narrow_phase.global_contact_reducer.buffer_overflows.numpy()[0]), 0)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    per_world = np.bincount(
+        model.shape_world.numpy()[contacts.rigid_contact_shape0.numpy()[:count]], minlength=world_count
+    )
+    np.testing.assert_array_equal(per_world, np.full(world_count, world_contacts))
+
+
+def test_default_capacity_keeps_coarse_mesh_budget(test, device):
+    """Keep the per-pair budget for meshes that it already covers, so coarse robot meshes allocate no more."""
+    world_count = 4
+    # 2 * 8 * 4 = 64 triangles: the reachable-triangle estimate stays within one pair's fixed budget.
+    model = _ring_on_box_worlds_model(device, world_count, nu=8, nv=4)
+    with mock.patch("newton._src.sim.collide._TRIANGLE_PAIRS_MIN_CAPACITY", 1):
+        pipeline = newton.CollisionPipeline(model)
+    test.assertEqual(pipeline.narrow_phase.max_triangle_pairs, world_count * _TRIANGLE_PAIRS_PER_MESH_PAIR)
+
+
 class TestContactReductionOverflow(unittest.TestCase):
     pass
 
@@ -388,6 +462,20 @@ add_function_test(
     TestContactReductionOverflow,
     "test_default_capacity_scales_with_world_count",
     test_default_capacity_scales_with_world_count,
+    devices=devices,
+)
+
+add_function_test(
+    TestContactReductionOverflow,
+    "test_default_capacity_covers_fine_mesh_inside_gap",
+    test_default_capacity_covers_fine_mesh_inside_gap,
+    devices=devices,
+)
+
+add_function_test(
+    TestContactReductionOverflow,
+    "test_default_capacity_keeps_coarse_mesh_budget",
+    test_default_capacity_keeps_coarse_mesh_budget,
     devices=devices,
 )
 

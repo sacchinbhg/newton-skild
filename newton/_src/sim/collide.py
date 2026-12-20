@@ -1229,6 +1229,10 @@ def _estimate_rigid_contacts_per_shape(
 # per touching pair before reduction; convex shapes on dense meshes can emit more.
 _TRIANGLE_PAIRS_PER_MESH_PAIR = 128
 _TRIANGLE_PAIR_NEIGHBORS_PER_SHAPE = 6
+# Reduction candidates per mesh triangle that a convex partner can reach. Only front-facing
+# triangles pass the midphase, and each can emit more than one candidate (a box under a
+# 10,240-triangle torus measured about 0.8 per triangle).
+_REDUCTION_CANDIDATES_PER_REACHABLE_TRIANGLE = 2
 # Legacy fixed default; automatic sizing never allocates less.
 _TRIANGLE_PAIRS_MIN_CAPACITY = 1_000_000
 _TRIANGLE_PAIRS_LARGE_BUFFER_BYTES = 256 * 1024 * 1024
@@ -1266,6 +1270,14 @@ def _estimate_triangle_pair_details(
     Global shapes count once in every world they can touch, and global-global
     pairs count once.
 
+    A small, fine triangle mesh inside the reach (bounds plus margins and gaps)
+    of a larger convex partner can send most of its triangles to the reducer, far
+    more than the per-pair budget. So each triangle mesh also gets the
+    candidates of its largest reachable partner (see
+    :func:`_reachable_triangle_excess`), less the per-pair budget its routed
+    pairs in that world already hold. Meshes that the per-pair budget covers add
+    nothing.
+
     With ``shape_pairs`` the routed pairs are counted exactly. Without them
     (NXN/SAP) they are counted per world from
     shape-type counts, skipping static-static pairs; this ignores group,
@@ -1301,7 +1313,7 @@ def _estimate_triangle_pair_details(
     )
 
     if shape_pairs is not None:
-        pairs_per_bucket, participants_per_bucket = _count_routed_pairs(
+        pairs_per_bucket, participants_per_bucket, excess = _count_routed_pairs(
             model, shape_pairs, shape_world, mesh_like_mask, planar_sdf_mask, hydroelastic, variant_row_mask
         )
         source = "shape pairs"
@@ -1314,13 +1326,16 @@ def _estimate_triangle_pair_details(
             planar_sdf_mask,
             model.shape_type.numpy(),
         )
+        excess = _reachable_triangle_excess_from_masks(model, shape_world, collide_mask, len(pairs_per_bucket))
         source = "shape counts"
 
     neighbor_budget = (participants_per_bucket * _TRIANGLE_PAIR_NEIGHBORS_PER_SHAPE + 1) // 2
     budgeted_pairs = np.minimum(pairs_per_bucket, neighbor_budget)
     budgeted_pair_count = int(budgeted_pairs.sum())
     return _TrianglePairCountEstimate(
-        capacity=max(_TRIANGLE_PAIRS_MIN_CAPACITY, budgeted_pair_count * _TRIANGLE_PAIRS_PER_MESH_PAIR),
+        capacity=max(
+            _TRIANGLE_PAIRS_MIN_CAPACITY, budgeted_pair_count * _TRIANGLE_PAIRS_PER_MESH_PAIR + int(excess.sum())
+        ),
         world_count=world_count,
         mesh_pair_count=int(pairs_per_bucket.sum()),
         budgeted_pair_count=budgeted_pair_count,
@@ -1337,8 +1352,8 @@ def _count_routed_pairs(
     planar_sdf_mask: np.ndarray,
     hydroelastic: bool,
     variant_row_mask: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Count routed pairs and their participating shapes per bucket from an explicit pair list.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return routed pair counts, participant counts and excess triangle candidates per bucket.
 
     Bucket 0 holds global-global pairs and bucket ``w + 1`` holds pairs of world ``w``;
     an explicit cross-world pair is counted once, in the bucket of its larger world.
@@ -1363,14 +1378,167 @@ def _count_routed_pairs(
     shape_a = shape_a[routed].astype(np.int64)
     shape_b = shape_b[routed].astype(np.int64)
     if len(shape_a) == 0:
-        return np.zeros(1, dtype=np.int64), np.zeros(1, dtype=np.int64)
+        return np.zeros(1, dtype=np.int64), np.zeros(1, dtype=np.int64), np.zeros(1, dtype=np.int64)
 
     bucket = np.maximum(shape_world[shape_a], shape_world[shape_b]) + 1
     bucket_count = int(bucket.max()) + 1
     pairs_per_bucket = np.bincount(bucket, minlength=bucket_count)
     participant_keys = np.unique(np.concatenate((shape_a, shape_b)) * bucket_count + np.concatenate((bucket, bucket)))
     participants_per_bucket = np.bincount(participant_keys % bucket_count, minlength=bucket_count)
-    return pairs_per_bucket, participants_per_bucket
+    excess = _reachable_triangle_excess(
+        model,
+        np.concatenate((shape_a, shape_b)),
+        np.concatenate((shape_b, shape_a)),
+        np.concatenate((bucket, bucket)),
+        bucket_count,
+    )
+    return pairs_per_bucket, participants_per_bucket, excess
+
+
+def _triangle_mesh_reach_stats(model: Model, shapes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return the triangle count and scaled surface area [m^2] of each triangle-mesh shape in ``shapes``."""
+    triangle_count = np.zeros(len(shapes), dtype=np.int64)
+    area = np.zeros(len(shapes), dtype=np.float64)
+    scales = model.shape_scale.numpy()
+    stats: dict[tuple[int, tuple[float, ...]], tuple[int, float]] = {}
+    for i, shape in enumerate(shapes):
+        mesh = model.shape_source[shape]
+        if getattr(mesh, "indices", None) is None or getattr(mesh, "vertices", None) is None:
+            continue
+        scale = tuple(float(x) for x in scales[shape])
+        key = (id(mesh), scale)
+        if key not in stats:
+            indices = np.asarray(mesh.indices, dtype=np.int64).reshape(-1, 3)
+            tri = (np.asarray(mesh.vertices, dtype=np.float64) * np.asarray(scale))[indices]
+            cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+            stats[key] = (len(indices), 0.5 * float(np.linalg.norm(cross, axis=1).sum()))
+        triangle_count[i], area[i] = stats[key]
+    return triangle_count, area
+
+
+def _shape_contact_reach(model: Model) -> np.ndarray:
+    """Return each shape's bounding radius plus its margin and gap [m]."""
+    radius = model.shape_collision_radius.numpy().astype(np.float64)
+    return radius + model.shape_margin.numpy() + model.shape_gap.numpy()
+
+
+def _reachable_triangle_candidates(model: Model, mesh_shape: np.ndarray, partner_reach: np.ndarray) -> np.ndarray:
+    """Estimate the reduction candidates a convex partner can draw from a triangle mesh.
+
+    The partner reaches the mesh's triangles inside a disc whose radius is ``partner_reach``
+    [m] plus the mesh's own margin and gap, as a fraction of the mesh's surface area, and
+    never more than all of them.
+
+    Args:
+        model: The simulation model.
+        mesh_shape: Triangle-mesh shape indices.
+        partner_reach: Bounding radius plus margin and gap of each mesh's partner [m].
+
+    Returns:
+        The candidate estimate for each entry.
+    """
+    meshes, inverse = np.unique(mesh_shape, return_inverse=True)
+    triangle_count, area = _triangle_mesh_reach_stats(model, meshes)
+    own_reach = (model.shape_margin.numpy() + model.shape_gap.numpy()).astype(np.float64)[mesh_shape]
+    reach = partner_reach + own_reach
+    disc = np.pi * reach * reach
+    area = area[inverse]
+    fraction = np.where(area > disc, disc / np.maximum(area, 1.0e-30), 1.0)
+    return np.ceil(_REDUCTION_CANDIDATES_PER_REACHABLE_TRIANGLE * triangle_count[inverse] * fraction).astype(np.int64)
+
+
+def _reachable_triangle_excess(
+    model: Model, shape: np.ndarray, partner: np.ndarray, bucket: np.ndarray, bucket_count: int
+) -> np.ndarray:
+    """Per bucket, the reachable-triangle candidates of each triangle mesh beyond its pairs' fixed budget.
+
+    ``shape``, ``partner`` and ``bucket`` list every routed pair in both orders. For each
+    (triangle mesh, bucket) the largest convex partner sets the estimate of
+    :func:`_reachable_triangle_candidates`. The mesh's routed pairs in that bucket, up to
+    ``_TRIANGLE_PAIR_NEIGHBORS_PER_SHAPE`` of them, already hold ``_TRIANGLE_PAIRS_PER_MESH_PAIR``
+    each, so only the remainder is added.
+    """
+    excess = np.zeros(bucket_count, dtype=np.int64)
+    shape_types = model.shape_type.numpy()
+    is_mesh = shape_types[shape] == int(GeoType.MESH)
+    partner_types = shape_types[partner]
+    convex_partner = (
+        is_mesh
+        & (partner_types != int(GeoType.MESH))
+        & (partner_types != int(GeoType.PLANE))
+        & (partner_types != int(GeoType.HFIELD))
+    )
+    if not np.any(convex_partner):
+        return excess
+    reach = _shape_contact_reach(model)
+    key = shape[convex_partner] * bucket_count + bucket[convex_partner]
+    keys, inverse = np.unique(key, return_inverse=True)
+    # Largest partner reach per (mesh, bucket).
+    key_reach = np.zeros(len(keys), dtype=np.float64)
+    np.maximum.at(key_reach, inverse, reach[partner[convex_partner]])
+    key_candidates = _reachable_triangle_candidates(model, keys // bucket_count, key_reach)
+    # Routed pairs of each (mesh, bucket), all partner types.
+    pair_keys, pair_counts = np.unique(shape[is_mesh] * bucket_count + bucket[is_mesh], return_counts=True)
+    pairs = pair_counts[np.searchsorted(pair_keys, keys)]
+    held = np.minimum(pairs, _TRIANGLE_PAIR_NEIGHBORS_PER_SHAPE) * _TRIANGLE_PAIRS_PER_MESH_PAIR
+    np.add.at(excess, keys % bucket_count, np.maximum(key_candidates - held, 0))
+    return excess
+
+
+def _reachable_triangle_excess_from_masks(
+    model: Model, shape_world: np.ndarray, collide_mask: np.ndarray, bucket_count: int
+) -> np.ndarray:
+    """Bound :func:`_reachable_triangle_excess` per bucket from the shapes the broad phase pairs.
+
+    Every collidable convex shape in a mesh's world segment (its world plus the global
+    shapes) counts as a partner, and every other collidable shape as a routed pair.
+    """
+    excess = np.zeros(bucket_count, dtype=np.int64)
+    shape_types = model.shape_type.numpy()
+    is_mesh = collide_mask & (shape_types == int(GeoType.MESH))
+    if not np.any(is_mesh):
+        return excess
+    convex = (
+        collide_mask
+        & (shape_types != int(GeoType.MESH))
+        & (shape_types != int(GeoType.PLANE))
+        & (shape_types != int(GeoType.HFIELD))
+    )
+    reach = _shape_contact_reach(model)
+    # Bucket 0 holds global shapes, bucket w + 1 those of world w.
+    shape_bucket = shape_world + 1
+    bucket_reach = np.full(bucket_count, -1.0)
+    np.maximum.at(bucket_reach, shape_bucket[convex], reach[convex])
+    bucket_shapes = np.bincount(shape_bucket[collide_mask], minlength=bucket_count)
+
+    mesh_shapes, mesh_buckets, partner_reach, pairs = [], [], [], []
+    world_meshes = np.flatnonzero(is_mesh & (shape_bucket > 0))
+    if len(world_meshes):
+        b = shape_bucket[world_meshes]
+        mesh_shapes.append(world_meshes)
+        mesh_buckets.append(b)
+        partner_reach.append(np.maximum(bucket_reach[b], bucket_reach[0]))
+        pairs.append(bucket_shapes[b] + bucket_shapes[0] - 1)
+    global_meshes = np.flatnonzero(is_mesh & (shape_bucket == 0))
+    if len(global_meshes):
+        # A global mesh pairs with every world's shapes in that world's bucket, and with the other global shapes.
+        b = np.tile(np.arange(bucket_count), len(global_meshes))
+        g = np.repeat(global_meshes, bucket_count)
+        mesh_shapes.append(g)
+        mesh_buckets.append(b)
+        partner_reach.append(bucket_reach[b])
+        pairs.append(np.where(b == 0, bucket_shapes[0] - 1, bucket_shapes[b]))
+    mesh_shapes = np.concatenate(mesh_shapes)
+    mesh_buckets = np.concatenate(mesh_buckets)
+    partner_reach = np.concatenate(partner_reach)
+    pairs = np.concatenate(pairs)
+    has_partner = partner_reach >= 0.0
+    if not np.any(has_partner):
+        return excess
+    candidates = _reachable_triangle_candidates(model, mesh_shapes[has_partner], partner_reach[has_partner])
+    held = np.minimum(pairs[has_partner], _TRIANGLE_PAIR_NEIGHBORS_PER_SHAPE) * _TRIANGLE_PAIRS_PER_MESH_PAIR
+    np.add.at(excess, mesh_buckets[has_partner], np.maximum(candidates - held, 0))
+    return excess
 
 
 def _count_routed_pairs_from_masks(
@@ -1457,7 +1625,8 @@ def _resolve_auto_triangle_pairs(
             f"(the minimum of {_TRIANGLE_PAIRS_MIN_CAPACITY:,} needs {legacy_bytes / (1024 * 1024):,.1f} MiB). "
             f"Estimate inputs -- {estimate.budgeted_pair_count:,} budgeted of {estimate.mesh_pair_count:,} "
             f"mesh-routed pairs from {estimate.source}, at most {estimate.busiest_world_pair_count:,} in one of "
-            f"{estimate.world_count:,} worlds, {_TRIANGLE_PAIRS_PER_MESH_PAIR} candidates per pair. Pass "
+            f"{estimate.world_count:,} worlds, {_TRIANGLE_PAIRS_PER_MESH_PAIR} candidates per pair plus the triangles "
+            "that large shapes can reach on fine meshes. Pass "
             "max_triangle_pairs explicitly to choose the memory budget and silence this warning.",
             NewtonWarning,
             stacklevel=3,
