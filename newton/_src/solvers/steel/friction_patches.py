@@ -1991,6 +1991,8 @@ class _FrictionPatchState:
                     _add(frame, f, wp.vec2, 8)
                 else:
                     setattr(frame, f, wp.zeros(0, dtype=wp.vec2, device=device))
+            # Stick-slip friction alone stores static bounds: :meth:`reserve_static_bounds`.
+            frame.mu_static = wp.zeros(0, dtype=float, device=device)
             for f in ("radius", "support_gap_limit", "gap", "separation"):
                 if _want(f):
                     _add(frame, f, wp.float32, 4)
