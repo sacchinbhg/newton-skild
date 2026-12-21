@@ -13132,9 +13132,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             "SolverSteel(contact_compliance=True) got hydroelastic contacts with "
             "HydroelasticSDF.SpeculativeStiffness.CONSTANT. Each speculative contact then has the stiffness "
             "of a 0.01 m^2 patch, so a body can rest on the speculative contacts instead of the pressure "
-            "field, and the solver force can exceed the field. Create the CollisionPipeline with "
-            "HydroelasticSDF.Config(speculative_stiffness=HydroelasticSDF.SpeculativeStiffness.PATCH) "
-            "to let the pressure field carry the load.",
+            "field, and the solver force can exceed the field. To let the pressure field carry the load, "
+            "pass sdf_hydroelastic_config=HydroelasticSDF.Config("
+            "speculative_stiffness=HydroelasticSDF.SpeculativeStiffness.PATCH) to CollisionPipeline. "
+            "PATCH requires reduce_contacts=True.",
             NewtonWarning,
             stacklevel=3,
         )
