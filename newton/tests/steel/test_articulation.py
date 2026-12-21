@@ -1887,14 +1887,14 @@ def test_rows_remain_allocated(test, device):
 
 
 def test_prescribed_parent_closure_warns_and_falls_back(test, device):
-    """Disable elimination for the whole solver when a closure has a kinematic or world parent."""
+    """Disable elimination for the whole solver when a closure has a kinematic parent; a world parent is eliminated."""
     b, _, _, _ = _build_carried_load()
-    with test.assertWarnsRegex(newton.NewtonWarning, "kinematic or world parent.*whole solver"):
+    with test.assertWarnsRegex(newton.NewtonWarning, "kinematic parent.*whole solver"):
         solver = SolverSteel(b.finalize(device=device), enable_bilateral_preelimination=True)
     test.assertFalse(solver._preelim_active)
     test.assertEqual(solver._connect_count, 3)
 
-    # An eligible four-bar is eliminated alone, but not next to a world-parent closure.
+    # An eligible four-bar is eliminated alone, and next to a world-parent closure too: the world does not move.
     eligible = SolverSteel(
         _build_four_bar().finalize(device=device), solve_mode="serial", enable_bilateral_preelimination=True
     )
@@ -1905,11 +1905,79 @@ def test_prescribed_parent_closure_warns_and_falls_back(test, device):
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=r".*another joint already connects these bodies")
         b.add_joint_ball(-1, load, parent_xform=wp.transform(wp.vec3(1.0, 0.0, 0.5), wp.quat_identity()))
-    with test.assertWarnsRegex(newton.NewtonWarning, "whole solver"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", newton.NewtonWarning)
         mixed = SolverSteel(b.finalize(device=device), enable_bilateral_preelimination=True)
-    test.assertFalse(mixed._preelim_active)
-    test.assertEqual(mixed._preelim_count, 0)
+    test.assertTrue(mixed._preelim_active)
+    test.assertEqual(mixed._preelim_count, 2)
     test.assertEqual(mixed._connect_count, 2)
+
+
+def _slide_on_world_closed_platform(device, platform_mass, closure, **solver_kwargs):
+    """Return the platform's displacement [m], its spin [rad/s] and the box speed [m/s] after 16 steps at 240 Hz.
+
+    An 8 kg box slides at 0.9 m/s (``mu`` 0.3), 0.5 m off the platform's center, on a platform link on a free tree
+    joint that a loop closure to the world holds: ``"weld"`` (FIXED) or ``"hinge"`` (REVOLUTE about z). ``"tree_hinge"``
+    is the reference: the platform on a tree REVOLUTE joint about z, without a closure.
+    """
+    b = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.3, density=0.0)
+    inertia = wp.mat33(np.eye(3, dtype=np.float32) * platform_mass)
+    platform = b.add_link(mass=platform_mass, inertia=inertia)
+    if closure == "tree_hinge":
+        b.add_articulation([b.add_joint_revolute(parent=-1, child=platform, axis=(0.0, 0.0, 1.0))])
+    else:
+        b.add_articulation([b.add_joint_free(parent=-1, child=platform)])
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=r".*another joint already connects these bodies")
+            if closure == "weld":
+                b.add_joint_fixed(parent=-1, child=platform)
+            else:
+                b.add_joint_revolute(parent=-1, child=platform, axis=(0.0, 0.0, 1.0))
+    b.add_shape_box(platform, hx=5.0, hy=1.0, hz=0.05, cfg=cfg)
+    box_inertia = wp.mat33(np.eye(3, dtype=np.float32) * (8.0 * 2.0 * 0.1 * 0.1 / 3.0))
+    box = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.5, 0.15), wp.quat_identity()), mass=8.0, inertia=box_inertia)
+    b.add_shape_box(box, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
+    model = b.finalize(device=device)
+    solver = SolverSteel(model, **solver_kwargs)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    box_joint = int(np.flatnonzero(model.joint_child.numpy() == box)[0])
+    joint_qd = state_0.joint_qd.numpy()
+    joint_qd[model.joint_qd_start.numpy()[box_joint]] = 0.9
+    state_0.joint_qd.assign(joint_qd)
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    for _ in range(16):
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, 1.0 / 240.0)
+        state_0, state_1 = state_1, state_0
+    body_q, body_qd = state_0.body_q.numpy(), state_0.body_qd.numpy()
+    return float(np.linalg.norm(body_q[platform, :3])), float(body_qd[platform, 5]), float(body_qd[box, 0])
+
+
+def test_preelimination_holds_a_light_world_welded_link(test, device):
+    """Eliminate a closure to the world: a light platform welded to it holds under a heavy sliding box at 12 sweeps.
+
+    Iteratively, a 0.05 kg platform welded to the world moved 11 mm in 16 steps under an 8 kg box at 12 sweeps, and
+    the box received two thirds of its friction (0.769 instead of 0.704 m/s). A hinge closure that lets the platform
+    turn follows the same platform on a tree hinge.
+    """
+    expected = 0.9 - 0.3 * 9.81 * 16 / 240.0
+    options = {"iterations": 12, "enable_bilateral_preelimination": True}
+    for mass in (1.0, 0.05, 0.01):
+        with test.subTest(closure="weld", mass=mass):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", newton.NewtonWarning)
+                drift, _spin, speed = _slide_on_world_closed_platform(device, mass, "weld", **options)
+            test.assertLess(drift, 1.0e-5)
+            test.assertAlmostEqual(speed, expected, delta=1.0e-3)
+        with test.subTest(closure="hinge", mass=mass):
+            drift, spin, speed = _slide_on_world_closed_platform(device, mass, "hinge", **options)
+            _drift, ref_spin, ref_speed = _slide_on_world_closed_platform(device, mass, "tree_hinge", iterations=12)
+            test.assertLess(drift, 1.0e-5)
+            np.testing.assert_allclose(spin, ref_spin, rtol=5.0e-3)
+            np.testing.assert_allclose(speed, ref_speed, rtol=1.0e-3)
 
 
 def test_preelimination_capture_matches_eager(test, device):
@@ -2044,6 +2112,13 @@ for _name in (
     "test_warmstart_with_preelimination_holds_a_loaded_closure",
 ):
     add_function_test(TestSteelPreelimination, _name, globals()[_name], devices=cuda_devices)
+
+add_function_test(
+    TestSteelPreelimination,
+    "test_preelimination_holds_a_light_world_welded_link",
+    test_preelimination_holds_a_light_world_welded_link,
+    devices=get_test_devices(),
+)
 
 
 add_function_test(

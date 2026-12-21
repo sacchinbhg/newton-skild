@@ -1328,7 +1328,14 @@ class _SteelModelPlan:
     world_count: int
 
     @classmethod
-    def build(cls, model: Model, kinematic_dof_mask: np.ndarray, *, dense_response: bool = False) -> "_SteelModelPlan":
+    def build(
+        cls,
+        model: Model,
+        kinematic_dof_mask: np.ndarray,
+        *,
+        dense_response: bool = False,
+        closed_roots_dense: bool = False,
+    ) -> "_SteelModelPlan":
         """Build the immutable response layout from physical model topology.
 
         Global articulations (world ``-1``) are solved in world 0. An articulation's tree
@@ -1400,6 +1407,12 @@ class _SteelModelPlan:
                 # A provider can change every entry of L, including coupling
                 # between rotation and translation of a single free root.
                 free_rigid = free_rigid[:0]
+            if closed_roots_dense:
+                # Bilateral pre-elimination eliminates closure rows in the dense rows of their articulation: a free
+                # root that a loop closure holds keeps its contacts there too, so they see the eliminated closure.
+                closed = np.zeros(articulation_count, dtype=bool)
+                closed[loop_joint_articulation[loop_joint_articulation >= 0]] = True
+                free_rigid = free_rigid[~closed[free_rigid]]
             is_free_rigid[free_rigid] = 1
             free_rigid_body_indices = joint_child[first_joints[free_rigid]]
 
@@ -3339,7 +3352,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 bilateral rows by the same factor. The rows stay allocated and in the sweep,
                 which reduces this residual further. If any articulation owns more than
                 eight bilateral rows (a FIXED loop closure, such as a link-break weld, takes
-                six), any loop closure has a kinematic or world parent, or
+                six), any loop closure has a kinematic parent (a world parent is supported), or
                 ``velocity_iterations`` is positive, elimination is disabled for the
                 whole solver (every articulation keeps iterative rows) with a warning at
                 construction.
@@ -4956,7 +4969,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Fully kinematic free bodies are removed from the response mapping; their
         # prescribed motion enters the contact targets of the rows that touch them.
         self._model_plan = _SteelModelPlan.build(
-            model, self._kinematic_dof_mask_host, dense_response=response_provider is not None
+            model,
+            self._kinematic_dof_mask_host,
+            dense_response=response_provider is not None,
+            closed_roots_dense=self._enable_bilateral_preelimination
+            and self._articulated_contact_response == "immediate",
         )
         if response_provider is not None:
             if not all(callable(getattr(response_provider, name, None)) for name in ("prepare", "finish")):
@@ -8360,10 +8377,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 stacklevel=3,
             )
             return
-        if self._connect_count and np.any(self._connect_parent_prescribed_np != 0):
+        # A world parent does not move, so its closure rows act on the child's articulation alone and are eliminated
+        # like any other; a kinematic parent's prescribed motion is not in the projection.
+        if self._connect_count and np.any((self._connect_parent_prescribed_np != 0) & (self._connect_body_p_np >= 0)):
             warnings.warn(
                 "SolverSteel: enable_bilateral_preelimination does not support loop closures with a "
-                "kinematic or world parent; pre-elimination is disabled for the whole solver and every "
+                "kinematic parent; pre-elimination is disabled for the whole solver and every "
                 "articulation keeps iterative mimic and connect rows.",
                 NewtonWarning,
                 stacklevel=3,

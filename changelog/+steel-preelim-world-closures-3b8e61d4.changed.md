@@ -1,0 +1,1 @@
+Pre-eliminate `SolverSteel` loop closures whose parent is the world under `enable_bilateral_preelimination=True`; only a kinematic parent still disables pre-elimination. A free root held by a loop closure then keeps its contact rows in its articulation's dense rows, so a light link welded to the world holds under a heavy sliding part at the default 12 iterations.
