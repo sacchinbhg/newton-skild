@@ -377,9 +377,6 @@ _SMALL_DOF_THRESHOLD_DEFAULT = 12
 _MFGS_RESIDENT_METADATA_MAX_BYTES = 4096
 # Most velocity-limit rows per world whose unit DOF the MF-GS kernel stages, so their J*v is one shared read.
 _MFGS_VELOCITY_LIMIT_UNIT_CAPACITY = 256
-# The tile allocator's per-thread offsets in the sweep's 32-thread blocks. Warp before 1.20 declares them in every
-# CUDA kernel; later releases only in kernels that allocate tiles, which the sweep does not.
-_MFGS_TILE_SHARED_STORAGE_BYTES = 128 if tuple(int(part) for part in wp.config.version.split(".")[:2]) < (1, 20) else 0
 # Threads per block of the tiled Cholesky, triangular-solve and H^-1 J^T kernels.
 _TILE_THREADS = 64
 # Block-size range of the serial kernels, whose threads each walk one articulation (or one row of it).
@@ -12240,7 +12237,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         world_bytes = _mfgs_block_shared_bytes(
             *mfgs_dims, **mfgs_metadata, pair_cache=self._mfgs_pair_cache, torsion_links=self._mfgs_torsion_links
         )
-        world_bytes -= _MFGS_TILE_SHARED_STORAGE_BYTES
         smem = min(
             int(getattr(model.device, "max_shared_memory_per_block", 0)) or _STATIC_SHARED_MEMORY_BYTES,
             _STATIC_SHARED_MEMORY_BYTES,
@@ -12259,10 +12255,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                     f"general_sweep_worlds_per_warp={G}: {needs} need {lanes} lanes per world "
                     f"(at most {max_G} worlds per warp)"
                 )
-            if G > 1 and _MFGS_TILE_SHARED_STORAGE_BYTES + G * world_bytes > smem:
+            if G > 1 and G * world_bytes > smem:
                 raise ValueError(
                     f"general_sweep_worlds_per_warp={G}: the general sweep needs "
-                    f"{_MFGS_TILE_SHARED_STORAGE_BYTES + G * world_bytes} bytes of shared memory, {smem} allowed"
+                    f"{G * world_bytes} bytes of shared memory, {smem} allowed"
                 )
             return G
         if reasons:
@@ -27421,7 +27417,7 @@ _MFGS_SM_SMEM_GRANULARITY = 128
 
 def _mfgs_resident_worlds(G: int, world_bytes: int) -> int:
     """Worlds one SM holds at once with ``G`` worlds per one-warp block of ``world_bytes`` shared memory per world."""
-    block = _MFGS_TILE_SHARED_STORAGE_BYTES + G * world_bytes
+    block = G * world_bytes
     smem = -(-block // _MFGS_SM_SMEM_GRANULARITY) * _MFGS_SM_SMEM_GRANULARITY
     blocks = min(
         _MFGS_SM_MAX_BLOCKS,
@@ -27457,7 +27453,7 @@ def _auto_mfgs_worlds_per_warp(
         worlds > _mfgs_resident_worlds(G, world_bytes) * sm_count
         and 2 * G <= max_worlds
         and 32 // (2 * G) >= max(_MFGS_AUTO_MIN_LANES, dofs / _MFGS_AUTO_DOFS_PER_LANE)
-        and _MFGS_TILE_SHARED_STORAGE_BYTES + 2 * G * world_bytes <= max_block_bytes
+        and 2 * G * world_bytes <= max_block_bytes
         and _mfgs_resident_worlds(2 * G, world_bytes) >= _MFGS_AUTO_MIN_GAIN * _mfgs_resident_worlds(G, world_bytes)
     ):
         G *= 2
