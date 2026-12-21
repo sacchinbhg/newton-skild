@@ -55,7 +55,8 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     contacts: a drive that is unsaturated at the start of the step and saturates only because a contact stops it keeps
     its implicit terms for that step. For a chain the per-DOF mass ignores the coupling to the other DOFs.
     ``"total"`` requires ``update_mass_matrix_interval=1`` and has no effect with ``drive_mode="rows"``, whose rows
-    bound the complete force inside the solve.
+    bound the complete force inside the solve. The constructor option of the same name selects the mode too; the
+    override, when set, takes precedence.
 
     ``closure_direct_factor="sparse"`` replaces the serial sweep over loop-closure rows by the
     experimental sparse direct solve (see ``closure_direct_sparse.py``), tuned by

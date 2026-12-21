@@ -2660,6 +2660,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     warn_constraint_overflow = _StepOption(lambda name, value: bool(value))
     row_watermark = _ConstructionOption()
     drive_mode = _ConstructionOption()
+    drive_effort_saturation = _ConstructionOption()
     fuse_joint_velocity_limits = _ConstructionOption()
     enable_bilateral_preelimination = _ConstructionOption()
     bilateral_preelimination_include_mimics = _ConstructionOption()
@@ -2984,6 +2985,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         warn_constraint_overflow: bool = True,
         row_watermark: bool = False,
         drive_mode: Literal["augmented", "rows"] = "augmented",
+        drive_effort_saturation: Literal["explicit", "total"] = "explicit",
         fuse_joint_velocity_limits: bool = True,
         enable_bilateral_preelimination: bool = False,
         bilateral_preelimination_include_mimics: bool = True,
@@ -3315,6 +3317,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``joint_effort_limit * dt``. Drive rows are allocated first in each world, count against
                 ``articulation_constraint_max``, and a drive whose row does not fit is not applied
                 (the world is flagged in :attr:`constraint_overflow`).
+            drive_effort_saturation: How ``drive_mode="augmented"`` applies
+                :attr:`~newton.Model.joint_effort_limit`. ``"explicit"`` (default) clamps only the explicit
+                drive force; the implicit ``dt * kd + theta * dt^2 * ke`` stays in the mass matrix, so a
+                saturated drive still adds that much mass and damping to its DOF. The added mass grows with
+                ``dt^2``: at 60 Hz a drive with ``ke = 5000`` adds 1.4 kg·m² to its joint, and a saturated arm
+                lags far behind the free motion that its effort limit allows. ``"total"`` solves the clamped
+                implicit step of each limited drive for its own DOF (the joint-space diagonal mass of its
+                subtree and the other forces of the step) and replaces the implicit term by the secant slope
+                between the clamped force at the start of the step and that solution: a drive that stays
+                saturated acts as a constant force at its limit, and a drive that reaches its target within the
+                step stops on it. The slope is capped so that the force stays within the limit if a contact or
+                limit stops the DOF. Drives that the test finds unsaturated keep their terms bit for bit. The test
+                sees no contacts: a drive that is unsaturated at the start of the step and saturates only because a
+                contact stops it keeps its implicit terms for that step. For a chain the per-DOF mass ignores the
+                coupling to the other DOFs. The ``drive_effort_saturation`` key of the private
+                ``kernel_overrides`` test seam, when set, takes precedence. Requires ``update_mass_matrix_interval=1``; no effect with
+                ``drive_mode="rows"``, whose rows bound the complete force inside the solve. Construction-only.
             fuse_joint_velocity_limits: With ``drive_mode="rows"`` and
                 ``enable_joint_velocity_limits``, enforce the velocity limit of each driven DOF
                 with a clamp of its velocity at the end of every iteration (after the
@@ -4444,7 +4463,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if drive_mode not in ("augmented", "rows"):
             raise ValueError(f"drive_mode must be 'augmented' or 'rows', got {drive_mode!r}")
         self._drive_mode = drive_mode
-        drive_effort_saturation = self._kernel_overrides.get("drive_effort_saturation", "explicit")
+        drive_effort_saturation = self._kernel_overrides.get("drive_effort_saturation", drive_effort_saturation)
         if drive_effort_saturation not in ("explicit", "total"):
             raise ValueError(f"drive_effort_saturation must be 'explicit' or 'total', got {drive_effort_saturation!r}")
         if drive_effort_saturation == "total" and drive_mode == "augmented" and self._update_mass_matrix_interval != 1:

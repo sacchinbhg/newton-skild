@@ -2587,7 +2587,11 @@ def test_total_saturation_options_are_validated(test, device):
         _saturation_solver(model, "bounded")
     with test.assertRaisesRegex(ValueError, "requires update_mass_matrix_interval=1"):
         _saturation_solver(model, "total", update_mass_matrix_interval=2)
-    test.assertNotIn("drive_effort_saturation", inspect.signature(SolverSteel.__init__).parameters)
+    with test.assertRaisesRegex(ValueError, "drive_effort_saturation must be"):
+        SolverSteel(model, drive_effort_saturation="bounded")
+    with test.assertRaisesRegex(ValueError, "requires update_mass_matrix_interval=1"):
+        SolverSteel(model, drive_effort_saturation="total", update_mass_matrix_interval=2)
+    test.assertEqual(inspect.signature(SolverSteel.__init__).parameters["drive_effort_saturation"].default, "explicit")
 
 
 def test_total_saturation_is_read_once_at_construction(test, device):
@@ -2625,6 +2629,63 @@ def test_total_saturation_captured_steps_match_eager_steps(test, device):
     np.testing.assert_allclose(graph_states[0].joint_qd.numpy(), eager[0].joint_qd.numpy(), rtol=1.0e-6, atol=1.0e-7)
 
 
+def test_total_saturation_option_matches_the_override(test, device):
+    """Select total saturation with the constructor option: bit for bit the override's steps, which still wins."""
+    model = _limited_slider(device, ke=1.0e5, kd=50.0, target=0.08, limit=5.0)
+    option = _augmented_trajectory(model, 40, DT, solver=SolverSteel(model, drive_effort_saturation="total"))
+    override = _augmented_trajectory(model, 40, DT, saturation="total")
+    np.testing.assert_array_equal(option, override)
+    with kernel_overrides({"drive_effort_saturation": "explicit"}):
+        solver = SolverSteel(model, drive_effort_saturation="total")
+    explicit = _augmented_trajectory(model, 40, DT, saturation="explicit")
+    np.testing.assert_array_equal(_augmented_trajectory(model, 40, DT, solver=solver), explicit)
+    # Without saturation the option changes nothing.
+    calm = _limited_slider(device, ke=10.0, kd=1.0, target=0.01, limit=5.0)
+    np.testing.assert_array_equal(
+        _augmented_trajectory(calm, 40, DT, solver=SolverSteel(calm, drive_effort_saturation="total")),
+        _augmented_trajectory(calm, 40, DT),
+    )
+
+
+def _limited_hinge_tracking(device, rate, saturation, duration=1.0):
+    """A 1 kg m^2 hinge with a stiff drive limited to 30 N m tracking a 1 Hz sine of 0.3 rad; returns q at 20 Hz."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    joint = builder.add_joint_revolute(
+        -1, body, axis=newton.Axis.Z, target_ke=5000.0, target_kd=100.0, armature=0.0, effort_limit=30.0
+    )
+    builder.add_articulation([joint])
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, drive_effort_saturation=saturation)
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    dt = 1.0 / rate
+    samples = []
+    for k in range(int(round(duration * rate))):
+        t = k * dt
+        control.joint_target_q.assign(np.array([0.3 * np.sin(2.0 * np.pi * t)], dtype=np.float32))
+        control.joint_target_qd.assign(np.array([0.3 * 2.0 * np.pi * np.cos(2.0 * np.pi * t)], dtype=np.float32))
+        solver.step(state_0, state_1, control, None, dt)
+        state_0, state_1 = state_1, state_0
+        if (k + 1) % (rate // 20) == 0:
+            samples.append(float(state_0.joint_q.numpy()[0]))
+    return np.asarray(samples)
+
+
+def test_total_saturation_keeps_a_saturated_arm_on_its_reference_at_60_hz(test, device):
+    """At 60 Hz the implicit ``dt^2 ke`` of a saturated drive is mass the effort limit cannot move.
+
+    The target starts moving at 1.9 rad/s, so the drive starts saturated (``kd`` alone asks for 188 N m) and
+    saturates again whenever it lags. With the explicit clamp the 60 Hz joint carries ``dt^2 ke + dt kd = 3.1``
+    kg m^2 of drive mass on its 1 kg m^2 and leaves the 1.2 kHz path by 0.61 rad; with total saturation it stays
+    within 0.04 rad of it.
+    """
+    reference = _limited_hinge_tracking(device, 1200, "total")
+    total = _limited_hinge_tracking(device, 60, "total")
+    explicit = _limited_hinge_tracking(device, 60, "explicit")
+    test.assertLess(np.max(np.abs(total - reference)), 0.05)
+    test.assertGreater(np.max(np.abs(explicit - reference)), 0.3)
+
+
 class TestSteelDriveSaturation(unittest.TestCase):
     pass
 
@@ -2638,6 +2699,8 @@ for _func in (
     test_total_saturation_releases_a_light_link_without_a_kick,
     test_total_saturation_options_are_validated,
     test_total_saturation_is_read_once_at_construction,
+    test_total_saturation_option_matches_the_override,
+    test_total_saturation_keeps_a_saturated_arm_on_its_reference_at_60_hz,
 ):
     add_function_test(TestSteelDriveSaturation, _func.__name__, _func, devices=all_devices)
 add_function_test(
