@@ -994,19 +994,23 @@ def _finalize_constraint_status(
 _RIGID_BODY_VLIM_RECONSTRUCT_ERROR = (
     "Finite rigid-body velocity limits need a solver constructed with one; reconstruct it"
 )
+_HELD_ROOT_VLIM_RECONSTRUCT_ERROR = (
+    "A free root that a pre-eliminated loop closure holds has no velocity-limit rows; reconstruct the solver, which "
+    "then keeps the closure iterative"
+)
 
 
 @wp.kernel
 def _flag_unnotified_rigid_body_velocity_limits(
-    free_bodies: wp.array[int],
+    bodies: wp.array[int],
     body_flags: wp.array[wp.int32],
     max_linear: wp.array[float],
     max_angular: wp.array[float],
     flagged: wp.array[int],
 ):
-    """Flag when any dynamic free body has a finite positive velocity limit on a solver without velocity-limit slots."""
+    """Flag when any dynamic body of ``bodies`` (none has velocity-limit slots) has a finite positive velocity limit."""
     tid = wp.tid()
-    body = free_bodies[tid]
+    body = bodies[tid]
     # The row allocation skips kinematic bodies, so their limits are never enforced.
     if (body_flags[body] & BodyFlags.KINEMATIC) != 0:
         return
@@ -1334,7 +1338,7 @@ class _SteelModelPlan:
         kinematic_dof_mask: np.ndarray,
         *,
         dense_response: bool = False,
-        closed_roots_dense: bool = False,
+        held_roots: np.ndarray | None = None,
     ) -> "_SteelModelPlan":
         """Build the immutable response layout from physical model topology.
 
@@ -1344,6 +1348,9 @@ class _SteelModelPlan:
         belongs to an articulation is a loop-closing joint of that articulation: it stays
         out of the tree and its mass matrix and is enforced by constraint rows. Unowned
         joints of bodies without an articulation are not simulated.
+
+        ``held_roots`` lists articulations whose single FREE root stays off the free-body route: its contacts take
+        the dense rows of its articulation, where bilateral pre-elimination eliminates the loop closure that holds it.
         """
         articulation_count = model.articulation_count
         articulation_dof_count = np.zeros(articulation_count, dtype=np.int32)
@@ -1407,12 +1414,8 @@ class _SteelModelPlan:
                 # A provider can change every entry of L, including coupling
                 # between rotation and translation of a single free root.
                 free_rigid = free_rigid[:0]
-            if closed_roots_dense:
-                # Bilateral pre-elimination eliminates closure rows in the dense rows of their articulation: a free
-                # root that a loop closure holds keeps its contacts there too, so they see the eliminated closure.
-                closed = np.zeros(articulation_count, dtype=bool)
-                closed[loop_joint_articulation[loop_joint_articulation >= 0]] = True
-                free_rigid = free_rigid[~closed[free_rigid]]
+            if held_roots is not None:
+                free_rigid = np.setdiff1d(free_rigid, held_roots)
             is_free_rigid[free_rigid] = 1
             free_rigid_body_indices = joint_child[first_joints[free_rigid]]
 
@@ -1455,6 +1458,179 @@ class _SteelModelPlan:
         for array in arrays:
             array.setflags(write=False)
         return cls(*arrays, world_count)
+
+
+def _mimic_row_table(model: Model, response_dof_count: np.ndarray) -> tuple[np.ndarray, tuple[list, ...]] | None:
+    """Enumerate the mimic rows that constraint rows enforce; ``None`` when the model has no mimic source.
+
+    Returns the accepted joint equality rows and, per mimic row, its follower and leader DOF and coordinate, its
+    articulation and its coefficient source (equality row, or the follower joint for joint-owned rows). Rows of a
+    fully prescribed articulation are omitted. See :meth:`SolverSteel._build_mimic_plan`.
+    """
+    if not model.articulation_count or not model.joint_count:
+        return None
+    joint_mimic = (
+        model.joint_mimic_joint.numpy().astype(np.int32, copy=False)
+        if model.joint_mimic_joint is not None
+        else np.full(model.joint_count, -1, dtype=np.int32)
+    )
+    equality_rows = _joint_equality_rows(model)
+    if equality_rows.size == 0 and not np.any(joint_mimic >= 0):
+        return None
+
+    joint_type = model.joint_type.numpy()
+    joint_qd_start = model.joint_qd_start.numpy().astype(np.int32, copy=False)
+    joint_q_start = model.joint_q_start.numpy().astype(np.int32, copy=False)
+    joint_articulation = model.joint_articulation.numpy().astype(np.int32, copy=False)
+
+    # Per row: follower/leader DOF and coordinate, articulation, and the coefficient
+    # source (equality row, or the follower joint for joint-owned rows).
+    dof0, dof1, q0, q1, row_art, equality, owner = [], [], [], [], [], [], []
+
+    def add_row(name: str, follower_dof: int, leader_dof: int, follower_q: int, leader_q: int, joints, source):
+        a0, a1 = (int(joint_articulation[j]) for j in joints)
+        if a0 < 0 or a0 != a1:
+            raise NotImplementedError(
+                f"SolverSteel: mimic '{name}' couples joints of different articulations "
+                f"({a0} and {a1}); only mimics within one articulation are supported."
+            )
+        if follower_dof == leader_dof:
+            raise ValueError(f"SolverSteel: mimic '{name}' couples a DOF to itself.")
+        if response_dof_count[a0] == 0:
+            return  # A fully prescribed articulation has nothing to enforce.
+        dof0.append(follower_dof)
+        dof1.append(leader_dof)
+        q0.append(follower_q)
+        q1.append(leader_q)
+        row_art.append(a0)
+        equality.append(source[0])
+        owner.append(source[1])
+
+    if equality_rows.size:
+        mujoco = model.mujoco
+        eq_joint1 = mujoco.equality_constraint_joint1.numpy()
+        eq_joint2 = mujoco.equality_constraint_joint2.numpy()
+        for row in equality_rows.tolist():
+            follower, leader = int(eq_joint1[row]), int(eq_joint2[row])
+            add_row(
+                f"equality_constraint_{row}",
+                int(joint_qd_start[follower]),
+                int(joint_qd_start[leader]),
+                int(joint_q_start[follower]),
+                int(joint_q_start[leader]),
+                (follower, leader),
+                (row, -1),
+            )
+
+    joint_qd_end = np.append(joint_qd_start[1:], model.joint_dof_count)
+    joint_q_end = np.append(joint_q_start[1:], model.joint_coord_count)
+    for follower in np.flatnonzero(joint_mimic >= 0).tolist():
+        leader = int(joint_mimic[follower])
+        for joint in (follower, leader):
+            if joint_q_end[joint] - joint_q_start[joint] != joint_qd_end[joint] - joint_qd_start[joint]:
+                raise NotImplementedError(
+                    f"SolverSteel: mimic joint {joint} ({JointType(joint_type[joint]).name}) has different "
+                    "position and velocity coordinate counts; only REVOLUTE, PRISMATIC, FIXED and D6 "
+                    "mimics are supported."
+                )
+        for i in range(int(joint_qd_end[follower] - joint_qd_start[follower])):
+            add_row(
+                f"joint_mimic_{follower}[{i}]",
+                int(joint_qd_start[follower]) + i,
+                int(joint_qd_start[leader]) + i,
+                int(joint_q_start[follower]) + i,
+                int(joint_q_start[leader]) + i,
+                (follower, leader),
+                (-1, follower),
+            )
+    return equality_rows, (dof0, dof1, q0, q1, row_art, equality, owner)
+
+
+@dataclass(frozen=True)
+class _LoopClosureTable:
+    """Host table of the loop closures that constraint rows enforce, one entry per closure."""
+
+    loop_joints: np.ndarray
+    """Every loop-closing joint the rows can enforce, including those of fully prescribed articulations."""
+    joint: np.ndarray
+    articulation: np.ndarray
+    parent: np.ndarray
+    child: np.ndarray
+    prescribed: np.ndarray
+    """1 for a world or kinematic parent of another articulation, which contributes no DOFs."""
+    foreign: np.ndarray
+    """1 for a kinematic parent of another articulation."""
+    rows: np.ndarray
+
+
+def _loop_closure_table(model: Model, plan: _SteelModelPlan, immediate: bool) -> _LoopClosureTable | None:
+    """Tabulate the loop closures of ``plan`` that constraint rows enforce; ``None`` when there are none.
+
+    Raises :class:`NotImplementedError` for an unsupported closure joint type and for a closure between two dynamic
+    articulations. See :meth:`SolverSteel._build_connect_plan`.
+    """
+    loop_joint_articulation = plan.loop_joint_articulation
+    loop_joints = np.flatnonzero(loop_joint_articulation >= 0)
+    if loop_joints.size == 0:
+        return None
+    joint_type = model.joint_type.numpy()
+    if immediate:
+        # Loop-closing rods enter the immediate response's mass matrix (RodMaterial).
+        loop_joints = loop_joints[joint_type[loop_joints] != int(JointType.ROD)]
+    if not loop_joints.size:
+        return None
+    joint_parent = model.joint_parent.numpy()
+    joint_child = model.joint_child.numpy()
+    # Each body's articulation through its tree joint; a loop joint never assigns its child.
+    tree_joint, tree_articulation = _concatenated_ranges(
+        model.articulation_start.numpy()[: model.articulation_count], plan.articulation_joint_end
+    )
+    placed = joint_child[tree_joint] >= 0
+    body_articulation = np.full(model.body_count, -1, dtype=np.int64)
+    body_articulation[joint_child[tree_joint[placed]]] = tree_articulation[placed]
+    kinematic_bodies = (model.body_flags.numpy() & int(BodyFlags.KINEMATIC)) != 0
+    response_dof_count = plan.response_dof_count
+
+    art_l, body_p, body_c, prescribed_l = [], [], [], []
+    joint_l, foreign_l, rows_l = [], [], []
+    for j in loop_joints.tolist():
+        art = int(loop_joint_articulation[j])
+        if int(joint_type[j]) == int(JointType.BALL):
+            rows = 3
+        elif int(joint_type[j]) == int(JointType.REVOLUTE):
+            rows = 5
+        elif int(joint_type[j]) in (int(JointType.FIXED), int(JointType.ROD)):
+            rows = 6
+        else:
+            raise NotImplementedError(
+                f"SolverSteel: loop-closing joint {j} is a {JointType(joint_type[j]).name} joint; "
+                "only BALL, REVOLUTE and FIXED loop-closing joints are supported."
+            )
+        parent = int(joint_parent[j])
+        prescribed = 0
+        foreign = 0
+        if parent < 0:
+            prescribed = 1
+        elif int(body_articulation[parent]) != art:
+            foreign = 1
+            if not kinematic_bodies[parent]:
+                raise NotImplementedError(
+                    f"SolverSteel: loop-closing joint {j} connects articulations "
+                    f"{int(body_articulation[parent])} and {art}; its parent must belong to the child's "
+                    "articulation, be kinematic or be the world."
+                )
+            prescribed = 1
+        if response_dof_count[art] == 0:
+            continue  # A fully prescribed articulation has nothing to enforce.
+        art_l.append(art)
+        body_p.append(parent)
+        body_c.append(int(joint_child[j]))
+        prescribed_l.append(prescribed)
+        joint_l.append(j)
+        foreign_l.append(foreign)
+        rows_l.append(rows)
+    columns = (joint_l, art_l, body_p, body_c, prescribed_l, foreign_l, rows_l)
+    return _LoopClosureTable(loop_joints, *(np.asarray(column, dtype=np.int32) for column in columns))
 
 
 @dataclass(frozen=True)
@@ -3350,12 +3526,24 @@ class SolverSteel(SolverBase, CouplingInterface):
                 velocity residual of ``R (S + R)^-1 (J_B v + b_B)`` remains after the
                 projection, and the corrected responses of other rows still couple into the
                 bilateral rows by the same factor. The rows stay allocated and in the sweep,
-                which reduces this residual further. If any articulation owns more than
-                eight bilateral rows (a FIXED loop closure, such as a link-break weld, takes
-                six), any loop closure has a kinematic parent (a world parent is supported), or
-                ``velocity_iterations`` is positive, elimination is disabled for the
-                whole solver (every articulation keeps iterative rows) with a warning at
-                construction.
+                which reduces this residual further. When elimination runs, the contacts of a
+                single FREE root that a loop closure holds (to the world, for example) take the
+                dense rows of its articulation instead of the free-body rows, so they see the
+                eliminated closure. Those contacts then get the spin and rolling friction of
+                articulated contacts: spin only from contact torsion (a positive
+                ``steel:min_torsional_patch_radius``) and rolling only with
+                ``articulated_rolling_friction=True``; the free-body spin and rolling rows and
+                ``free_rigid_torsional_friction`` and ``free_rigid_rolling_friction`` do not apply
+                to them. If any articulation owns more than eight bilateral rows (a FIXED loop
+                closure, such as a link-break weld, takes six), any loop closure has a kinematic
+                parent (a world parent is supported), ``velocity_iterations`` is positive, or a
+                free root that a loop closure holds has a finite positive
+                ``steel:rigid_body_max_linear_velocity`` or ``steel:rigid_body_max_angular_velocity``
+                at construction (see :meth:`register_custom_attributes`), elimination is disabled
+                for the whole solver with a warning at construction: every articulation keeps
+                iterative rows and every free root keeps the free-body rows and their speed
+                limits. Notifying ``BODY_PROPERTIES`` after giving such a held root a limit raises
+                :class:`ValueError`; construct a new solver to enforce it.
             bilateral_preelimination_include_mimics: With pre-elimination enabled, also
                 eliminate mimic rows. ``False`` eliminates only the connect rows and keeps
                 mimic rows iterative, which avoids a singular block when a mimic row is
@@ -4969,12 +5157,22 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Fully kinematic free bodies are removed from the response mapping; their
         # prescribed motion enters the contact targets of the rows that touch them.
         self._model_plan = _SteelModelPlan.build(
-            model,
-            self._kinematic_dof_mask_host,
-            dense_response=response_provider is not None,
-            closed_roots_dense=self._enable_bilateral_preelimination
-            and self._articulated_contact_response == "immediate",
+            model, self._kinematic_dof_mask_host, dense_response=response_provider is not None
         )
+        self._decide_preelimination(model)
+        self._preelim_held_root_body_array = None
+        if self._preelim_held_roots.size:
+            self._preelim_held_root_body_array = wp.array(
+                self._preelim_held_root_bodies, dtype=wp.int32, device=model.device
+            )
+            # Elimination runs: the contacts of a free root that an eliminated closure holds take the dense rows of
+            # its articulation, so they see the eliminated closure.
+            self._model_plan = _SteelModelPlan.build(
+                model,
+                self._kinematic_dof_mask_host,
+                dense_response=response_provider is not None,
+                held_roots=self._preelim_held_roots,
+            )
         if response_provider is not None:
             if not all(callable(getattr(response_provider, name, None)) for name in ("prepare", "finish")):
                 raise TypeError("response_provider must implement prepare and finish")
@@ -6342,6 +6540,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             and self._free_rigid_bodies_have_velocity_limits()
         ):
             raise ValueError(_RIGID_BODY_VLIM_RECONSTRUCT_ERROR)
+        if (
+            flags & ModelFlags.BODY_PROPERTIES
+            and not np.isinf(self._velocity_limit_activation_fraction)
+            and self._bodies_have_velocity_limits(self._preelim_held_root_bodies)
+        ):
+            raise ValueError(_HELD_ROOT_VLIM_RECONSTRUCT_ERROR)
         if flags & ModelFlags.CONSTRAINT_PROPERTIES:
             _validate_equality_constraints(self.model)
             if self._mimic_reads_equality:
@@ -7532,53 +7736,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mimic_slot = None
         self._mimic_row_coupling = None
         self._world_symmetric_momentum = wp.zeros(max(self._world_count, 1), dtype=wp.int32, device=model.device)
-        if not model.articulation_count or not model.joint_count:
+        table = _mimic_row_table(model, self._model_plan.response_dof_count)
+        if table is None:
             return
-
-        joint_mimic = (
-            model.joint_mimic_joint.numpy().astype(np.int32, copy=False)
-            if model.joint_mimic_joint is not None
-            else np.full(model.joint_count, -1, dtype=np.int32)
-        )
-        equality_rows = _joint_equality_rows(model)
-        if equality_rows.size == 0 and not np.any(joint_mimic >= 0):
-            return
-
-        joint_type = model.joint_type.numpy()
-        joint_qd_start = model.joint_qd_start.numpy().astype(np.int32, copy=False)
-        joint_q_start = model.joint_q_start.numpy().astype(np.int32, copy=False)
-        joint_articulation = model.joint_articulation.numpy().astype(np.int32, copy=False)
-        response_dof_count = self._model_plan.response_dof_count
-        articulation_world = self._model_plan.articulation_world
-
-        # Per row: follower/leader DOF and coordinate, articulation, and the coefficient
-        # source (equality row, or the follower joint for joint-owned rows).
-        dof0, dof1, q0, q1, row_art, equality, owner = [], [], [], [], [], [], []
-
-        def add_row(name: str, follower_dof: int, leader_dof: int, follower_q: int, leader_q: int, joints, source):
-            a0, a1 = (int(joint_articulation[j]) for j in joints)
-            if a0 < 0 or a0 != a1:
-                raise NotImplementedError(
-                    f"SolverSteel: mimic '{name}' couples joints of different articulations "
-                    f"({a0} and {a1}); only mimics within one articulation are supported."
-                )
-            if follower_dof == leader_dof:
-                raise ValueError(f"SolverSteel: mimic '{name}' couples a DOF to itself.")
-            if response_dof_count[a0] == 0:
-                return  # A fully prescribed articulation has nothing to enforce.
-            dof0.append(follower_dof)
-            dof1.append(leader_dof)
-            q0.append(follower_q)
-            q1.append(leader_q)
-            row_art.append(a0)
-            equality.append(source[0])
-            owner.append(source[1])
-
+        equality_rows, (dof0, dof1, q0, q1, row_art, equality, owner) = table
         if equality_rows.size:
-            mujoco = model.mujoco
-            eq_joint1 = mujoco.equality_constraint_joint1.numpy()
-            eq_joint2 = mujoco.equality_constraint_joint2.numpy()
-            higher_order = np.any(mujoco.equality_constraint_polycoef.numpy()[equality_rows, 2:] != 0.0, axis=1)
+            polycoef = model.mujoco.equality_constraint_polycoef.numpy()
+            higher_order = np.any(polycoef[equality_rows, 2:] != 0.0, axis=1)
             if np.any(higher_order):
                 warnings.warn(
                     f"SolverSteel: joint equality rows {equality_rows[higher_order][:16].tolist()} use "
@@ -7586,39 +7750,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     NewtonWarning,
                     stacklevel=3,
                 )
-            for row in equality_rows.tolist():
-                follower, leader = int(eq_joint1[row]), int(eq_joint2[row])
-                add_row(
-                    f"equality_constraint_{row}",
-                    int(joint_qd_start[follower]),
-                    int(joint_qd_start[leader]),
-                    int(joint_q_start[follower]),
-                    int(joint_q_start[leader]),
-                    (follower, leader),
-                    (row, -1),
-                )
-
-        joint_qd_end = np.append(joint_qd_start[1:], model.joint_dof_count)
-        joint_q_end = np.append(joint_q_start[1:], model.joint_coord_count)
-        for follower in np.flatnonzero(joint_mimic >= 0).tolist():
-            leader = int(joint_mimic[follower])
-            for joint in (follower, leader):
-                if joint_q_end[joint] - joint_q_start[joint] != joint_qd_end[joint] - joint_qd_start[joint]:
-                    raise NotImplementedError(
-                        f"SolverSteel: mimic joint {joint} ({JointType(joint_type[joint]).name}) has different "
-                        "position and velocity coordinate counts; only REVOLUTE, PRISMATIC, FIXED and D6 "
-                        "mimics are supported."
-                    )
-            for i in range(int(joint_qd_end[follower] - joint_qd_start[follower])):
-                add_row(
-                    f"joint_mimic_{follower}[{i}]",
-                    int(joint_qd_start[follower]) + i,
-                    int(joint_qd_start[leader]) + i,
-                    int(joint_q_start[follower]) + i,
-                    int(joint_q_start[leader]) + i,
-                    (follower, leader),
-                    (-1, follower),
-                )
+        response_dof_count = self._model_plan.response_dof_count
+        articulation_world = self._model_plan.articulation_world
 
         n = len(dof0)
         if n == 0:
@@ -7674,6 +7807,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._mimic_equality_np, self._mimic_owner_np = np.asarray(equality), np.asarray(owner)
             self._mimic_row_coupling_np = np.zeros(n, dtype=np.int64)
             self._mimic_row_witness_np = np.full((n, 2), -1, dtype=np.int32)
+            joint_articulation = model.joint_articulation.numpy().astype(np.int32, copy=False)
             self._build_mimic_coupling_compare(model, row_art_np, joint_articulation)
             if self._mimic_reads_equality:
                 # Equality rows switch on and off at runtime, so each step sums the pairs of its active rows.
@@ -8118,78 +8252,27 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._connect_slot = None
         self._connect_row_inv_norm = None
         self._connect_at_midpoint = None
-        loop_joint_articulation = self._model_plan.loop_joint_articulation
-        loop_joints = np.flatnonzero(loop_joint_articulation >= 0)
         self._revolute_loop_joints = np.zeros(0, dtype=np.int32)
-        if loop_joints.size == 0:
+        table = _loop_closure_table(model, self._model_plan, self._articulated_contact_response == "immediate")
+        if table is None:
             return
-
         joint_type = model.joint_type.numpy()
-        if self._articulated_contact_response == "immediate":
-            # Loop-closing rods enter the immediate response's mass matrix (RodMaterial).
-            loop_joints = loop_joints[joint_type[loop_joints] != int(JointType.ROD)]
-        if not loop_joints.size:
-            return
-        self._revolute_loop_joints = loop_joints[joint_type[loop_joints] == int(JointType.REVOLUTE)]
+        self._revolute_loop_joints = table.loop_joints[joint_type[table.loop_joints] == int(JointType.REVOLUTE)]
         self._warn_ignored_revolute_loop_inputs(stacklevel=4)
-        joint_parent = model.joint_parent.numpy()
-        joint_child = model.joint_child.numpy()
-        body_articulation = self._body_to_articulation.numpy()
-        kinematic_bodies = (model.body_flags.numpy() & int(BodyFlags.KINEMATIC)) != 0
-        response_dof_count = self._model_plan.response_dof_count
         articulation_world = self._model_plan.articulation_world
-
-        art_l, body_p, body_c, prescribed_l = [], [], [], []
-        joint_l, foreign_l, rows_l = [], [], []
-        for j in loop_joints.tolist():
-            art = int(loop_joint_articulation[j])
-            if int(joint_type[j]) == int(JointType.BALL):
-                rows = 3
-            elif int(joint_type[j]) == int(JointType.REVOLUTE):
-                rows = 5
-            elif int(joint_type[j]) in (int(JointType.FIXED), int(JointType.ROD)):
-                rows = 6
-            else:
-                raise NotImplementedError(
-                    f"SolverSteel: loop-closing joint {j} is a {JointType(joint_type[j]).name} joint; "
-                    "only BALL, REVOLUTE and FIXED loop-closing joints are supported."
-                )
-            parent = int(joint_parent[j])
-            prescribed = 0
-            foreign = 0
-            if parent < 0:
-                prescribed = 1
-            elif int(body_articulation[parent]) != art:
-                foreign = 1
-                if not kinematic_bodies[parent]:
-                    raise NotImplementedError(
-                        f"SolverSteel: loop-closing joint {j} connects articulations "
-                        f"{int(body_articulation[parent])} and {art}; its parent must belong to the child's "
-                        "articulation, be kinematic or be the world."
-                    )
-                prescribed = 1
-            if response_dof_count[art] == 0:
-                continue  # A fully prescribed articulation has nothing to enforce.
-            art_l.append(art)
-            body_p.append(parent)
-            body_c.append(int(joint_child[j]))
-            prescribed_l.append(prescribed)
-            joint_l.append(j)
-            foreign_l.append(foreign)
-            rows_l.append(rows)
-
-        n = len(art_l)
+        response_dof_count = self._model_plan.response_dof_count
+        art_np, body_p, body_c = table.articulation, table.parent, table.child
+        n = len(art_np)
         if n == 0:
             return
         device = model.device
-        art_np = np.asarray(art_l, dtype=np.int32)
         self._connect_art_np = art_np
-        self._connect_parent_prescribed_np = np.asarray(prescribed_l, dtype=np.int32)
+        self._connect_parent_prescribed_np = table.prescribed
         # Closures whose parent is a kinematic body of another articulation; body-flag
         # notifications re-check that the parent stays kinematic.
-        self._connect_parent_foreign_np = np.asarray(foreign_l, dtype=np.int32)
-        self._connect_body_p_np = np.asarray(body_p, dtype=np.int32)
-        self._connect_joint_np = np.asarray(joint_l, dtype=np.int32)
+        self._connect_parent_foreign_np = table.foreign
+        self._connect_body_p_np = body_p
+        self._connect_joint_np = table.joint
         self._connect_joint = wp.array(self._connect_joint_np, dtype=wp.int32, device=device)
         self._connect_art = wp.array(art_np, dtype=wp.int32, device=device)
         self._connect_world = wp.array(articulation_world[art_np], dtype=wp.int32, device=device)
@@ -8198,7 +8281,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._connect_parent_prescribed = wp.array(self._connect_parent_prescribed_np, dtype=wp.int32, device=device)
         self._connect_sizes = frozenset(int(response_dof_count[a]) for a in np.unique(art_np))
         self._connect_slot = wp.full((n,), -1, dtype=wp.int32, device=device)
-        self._connect_rows_np = np.asarray(rows_l, dtype=np.int32)
+        self._connect_rows_np = table.rows
         self._connect_rows = wp.array(self._connect_rows_np, dtype=wp.int32, device=device)
         # A stable grouping preserves closure order even when the worlds are interleaved.
         self._connect_ordered_ready = False
@@ -8237,7 +8320,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._connect_has_rods = bool(np.any(joint_type[self._connect_joint_np] == int(JointType.ROD)))
         if self._connect_basis != CONNECT_BASIS_WORLD and not self._closure_ds_active:
-            self._build_connect_support(model, np.asarray(body_p, dtype=np.int32), np.asarray(body_c, dtype=np.int32))
+            self._build_connect_support(model, body_p, body_c)
 
     def _build_connect_support(self, model, body_p: np.ndarray, body_c: np.ndarray) -> None:
         """Tabulate the local DOFs each closure's rows can be nonzero on, for :func:`rebasis_connect_rows_for_size`.
@@ -8344,72 +8427,90 @@ class SolverSteel(SolverBase, CouplingInterface):
                     "kinematic, or remove the loop joint from the model and reconstruct the solver."
                 )
 
-    def _build_preelimination_plan(self, model) -> None:
-        """Build the static tables of bilateral pre-elimination.
+    def _decide_preelimination(self, model) -> None:
+        """Decide once, from the original response layout, whether bilateral pre-elimination runs.
 
-        Per articulation that owns bilateral rows this allocates an index into the packed
-        per-articulation buffers and the factor scratch. The row slots and the factor are
-        rebuilt on the device every step. Unsupported configurations warn and keep the
-        mimic and connect rows in the iterative sweep.
+        Sets ``_preelim_rows``, the bilateral row capacity of each articulation that owns bilateral rows (empty
+        when elimination does not run), and ``_preelim_held_roots``, the articulations whose FREE root an
+        eliminated loop closure holds: their contacts leave the free-body route for the dense rows. An unsupported
+        configuration warns once and keeps the original layout with iterative mimic and connect rows.
         """
-        self._preelim_count = 0
-        self._preelim_active = False
-        include_mimics = self._bilateral_preelimination_include_mimics
+        self._preelim_rows: dict[int, int] = {}
+        self._preelim_held_roots = np.zeros(0, dtype=np.int64)
+        self._preelim_held_root_bodies = np.zeros(0, dtype=np.int64)
         if not self._enable_bilateral_preelimination:
             return
-        if self._connect_count == 0 and (self._mimic_count == 0 or not include_mimics):
-            return
-        if self._articulated_contact_response != "immediate":
-            warnings.warn(
-                "SolverSteel: bilateral pre-elimination does not support the propagation contact responses; "
-                "pre-elimination is disabled and the mimic rows stay iterative.",
-                NewtonWarning,
-                stacklevel=3,
-            )
-            return
-        if self._velocity_iterations > 0:
-            # The velocity-only iterations rebuild the velocity without the bilateral projection.
-            warnings.warn(
-                "SolverSteel: enable_bilateral_preelimination does not support velocity_iterations > 0; "
-                "pre-elimination is disabled for the whole solver and every articulation keeps iterative mimic "
-                "and connect rows.",
-                NewtonWarning,
-                stacklevel=3,
-            )
-            return
-        # A world parent does not move, so its closure rows act on the child's articulation alone and are eliminated
-        # like any other; a kinematic parent's prescribed motion is not in the projection.
-        if self._connect_count and np.any((self._connect_parent_prescribed_np != 0) & (self._connect_body_p_np >= 0)):
-            warnings.warn(
-                "SolverSteel: enable_bilateral_preelimination does not support loop closures with a "
-                "kinematic parent; pre-elimination is disabled for the whole solver and every "
-                "articulation keeps iterative mimic and connect rows.",
-                NewtonWarning,
-                stacklevel=3,
-            )
-            return
-
-        # Per-articulation bilateral row capacity (every row the articulation can own).
+        plan = self._model_plan
+        immediate = self._articulated_contact_response == "immediate"
+        closures = _loop_closure_table(model, plan, immediate)
+        mimics = (
+            _mimic_row_table(model, plan.response_dof_count) if self._bilateral_preelimination_include_mimics else None
+        )
         counts: dict[int, int] = {}
-        if self._mimic_count and include_mimics:
-            for art, count in enumerate(np.diff(self._mimic_art_start_np)):
-                if count:
-                    counts[art] = int(count)
-        if self._connect_count:
-            for art, row_count in zip(self._connect_art_np.tolist(), self._connect_rows_np.tolist(), strict=True):
+        if mimics is not None:
+            _equality_rows, (_dof0, _dof1, _q0, _q1, mimic_articulation, _equality, _owner) = mimics
+            for art in mimic_articulation:
+                counts[art] = counts.get(art, 0) + 1
+        if closures is not None:
+            for art, row_count in zip(closures.articulation.tolist(), closures.rows.tolist(), strict=True):
                 counts[art] = counts.get(art, 0) + row_count
         if not counts:
             return
-        rows = max(counts.values())
-        if rows > PREELIM_MAX_ROWS:
-            warnings.warn(
-                f"SolverSteel: an articulation owns {rows} bilateral rows, more than the pre-elimination "
-                f"capacity of {PREELIM_MAX_ROWS}; pre-elimination is disabled for the whole solver and every "
-                "articulation keeps iterative mimic and connect rows. Set "
-                "bilateral_preelimination_include_mimics=False to pre-eliminate only the connect rows.",
-                NewtonWarning,
-                stacklevel=3,
+        held = np.zeros(0, dtype=np.int64)
+        if closures is not None:
+            held = np.intersect1d(closures.articulation, np.flatnonzero(plan.is_free_rigid)).astype(np.int64)
+        held_bodies = model.joint_child.numpy()[model.articulation_start.numpy()[held]].astype(np.int64)
+        whole_solver = (
+            "pre-elimination is disabled for the whole solver and every articulation keeps iterative mimic and "
+            "connect rows."
+        )
+        reason = None
+        if not immediate:
+            reason = (
+                "bilateral pre-elimination does not support the propagation contact responses; "
+                "pre-elimination is disabled and the mimic rows stay iterative."
             )
+        elif self._velocity_iterations > 0:
+            # The velocity-only iterations rebuild the velocity without the bilateral projection.
+            reason = f"enable_bilateral_preelimination does not support velocity_iterations > 0; {whole_solver}"
+        elif closures is not None and np.any(closures.foreign):
+            # A world parent does not move, so its closure rows act on the child's articulation alone and are
+            # eliminated like any other; a kinematic parent's prescribed motion is not in the projection.
+            reason = (
+                "enable_bilateral_preelimination does not support loop closures with a kinematic parent; "
+                f"{whole_solver}"
+            )
+        elif (rows := max(counts.values())) > PREELIM_MAX_ROWS:
+            reason = (
+                f"an articulation owns {rows} bilateral rows, more than the pre-elimination "
+                f"capacity of {PREELIM_MAX_ROWS}; {whole_solver} Set bilateral_preelimination_include_mimics=False "
+                "to pre-eliminate only the connect rows."
+            )
+        elif not np.isinf(self._velocity_limit_activation_fraction) and self._bodies_have_velocity_limits(held_bodies):
+            # Free-body velocity limits are rows of the free-body route, which a held root leaves.
+            reason = (
+                "enable_bilateral_preelimination does not support steel:rigid_body_max_linear_velocity or "
+                "steel:rigid_body_max_angular_velocity on a free root that a loop closure holds; "
+                f"{whole_solver}"
+            )
+        if reason is not None:
+            warnings.warn(f"SolverSteel: {reason}", NewtonWarning, stacklevel=3)
+            return
+        self._preelim_rows = counts
+        self._preelim_held_roots = held
+        self._preelim_held_root_bodies = held_bodies
+
+    def _build_preelimination_plan(self, model) -> None:
+        """Build the static tables of bilateral pre-elimination that :meth:`_decide_preelimination` enabled.
+
+        Per articulation that owns bilateral rows this allocates an index into the packed
+        per-articulation buffers and the factor scratch. The row slots and the factor are
+        rebuilt on the device every step.
+        """
+        self._preelim_count = 0
+        self._preelim_active = False
+        counts = self._preelim_rows
+        if not counts:
             return
 
         device = model.device
@@ -10469,11 +10570,14 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _free_rigid_bodies_have_velocity_limits(self) -> bool:
         """Return whether a dynamic free rigid body has a finite positive linear or angular velocity limit (host read)."""
+        return self._has_free_rigid_bodies and self._bodies_have_velocity_limits(self._free_rigid_body_indices.numpy())
+
+    def _bodies_have_velocity_limits(self, bodies: np.ndarray) -> bool:
+        """Return whether a dynamic body of ``bodies`` has a finite positive linear or angular speed limit."""
         linear = self._namespaced_attribute("rigid_body_max_linear_velocity")
         angular = self._namespaced_attribute("rigid_body_max_angular_velocity")
-        if not self._has_free_rigid_bodies or linear is None or angular is None:
+        if not len(bodies) or linear is None or angular is None:
             return False
-        bodies = self._free_rigid_body_indices.numpy()
         bodies = bodies[(self.model.body_flags.numpy()[bodies] & int(BodyFlags.KINEMATIC)) == 0]
         limits = np.concatenate((linear.numpy()[bodies], angular.numpy()[bodies]))
         return bool(np.any(np.isfinite(limits) & (limits > 0.0)))
@@ -13269,24 +13373,29 @@ class SolverSteel(SolverBase, CouplingInterface):
         return state_out
 
     def _check_rigid_body_velocity_limit_slots(self) -> None:
-        """Latch a device flag if a finite rigid-body velocity limit appears on a solver without limit slots."""
-        if (
-            not self._has_free_rigid_bodies
-            or self._has_rigid_body_velocity_limits
-            or np.isinf(self._velocity_limit_activation_fraction)
-        ):
+        """Latch a device flag if a finite rigid-body velocity limit appears on a body without limit slots.
+
+        Those are the free rigid bodies of a solver constructed without a limit, and the free roots that an
+        eliminated loop closure holds, which have no free-body rows.
+        """
+        if np.isinf(self._velocity_limit_activation_fraction):
             return
         linear = self._namespaced_attribute("rigid_body_max_linear_velocity")
         angular = self._namespaced_attribute("rigid_body_max_angular_velocity")
         if linear is None or angular is None:
             return
-        wp.launch(
-            _flag_unnotified_rigid_body_velocity_limits,
-            dim=self._free_rigid_body_count,
-            inputs=[self._free_rigid_body_indices, self.model.body_flags, linear, angular],
-            outputs=[self._unnotified_rigid_body_velocity_limit],
-            device=self.model.device,
-        )
+        unslotted = [(self._preelim_held_root_body_array, len(self._preelim_held_root_bodies))]
+        if self._has_free_rigid_bodies and not self._has_rigid_body_velocity_limits:
+            unslotted.append((self._free_rigid_body_indices, self._free_rigid_body_count))
+        for bodies, count in unslotted:
+            if count:
+                wp.launch(
+                    _flag_unnotified_rigid_body_velocity_limits,
+                    dim=count,
+                    inputs=[bodies, self.model.body_flags, linear, angular],
+                    outputs=[self._unnotified_rigid_body_velocity_limit],
+                    device=self.model.device,
+                )
 
     def _advance(
         self,

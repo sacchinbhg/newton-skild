@@ -1980,6 +1980,104 @@ def test_preelimination_holds_a_light_world_welded_link(test, device):
             np.testing.assert_allclose(speed, ref_speed, rtol=1.0e-3)
 
 
+def _spin_world_hinged_root(device, cap=None, linear_cap=None, edit_cap=None, notify=True, **solver_kwargs):
+    """Return ``(solver, wz)``: a 1 kg free root held by a world REVOLUTE closure about z, after one 1/60 s step.
+
+    The root starts at 5 rad/s about z without gravity; ``cap`` and ``linear_cap`` are its
+    ``steel:rigid_body_max_angular_velocity`` [rad/s] and ``steel:rigid_body_max_linear_velocity`` [m/s] at
+    construction. ``edit_cap`` sets the angular limit after construction, then notifies ``BODY_PROPERTIES`` if
+    ``notify``.
+    """
+    b = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(b)
+    attributes = {}
+    if cap is not None:
+        attributes["steel:rigid_body_max_angular_velocity"] = cap
+    if linear_cap is not None:
+        attributes["steel:rigid_body_max_linear_velocity"] = linear_cap
+    root = b.add_link(mass=1.0, inertia=wp.mat33(np.eye(3, dtype=np.float32) * 0.1), custom_attributes=attributes)
+    b.add_articulation([b.add_joint_free(parent=-1, child=root)])
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r".*another joint already connects these bodies")
+        b.add_joint_revolute(parent=-1, child=root, axis=(0.0, 0.0, 1.0))
+    model = b.finalize(device=device)
+    solver = SolverSteel(model, **solver_kwargs)
+    if edit_cap is not None:
+        limits = model.steel.rigid_body_max_angular_velocity.numpy()
+        limits[root] = edit_cap
+        model.steel.rigid_body_max_angular_velocity.assign(limits)
+        if notify:
+            solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    joint_qd = state_0.joint_qd.numpy()
+    joint_qd[5] = 5.0
+    state_0.joint_qd.assign(joint_qd)
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    solver.step(state_0, state_1, control, None, 1.0 / 60.0)
+    return solver, float(state_1.body_qd.numpy()[root, 5])
+
+
+# One step of the default angular damping (0.05 1/s) at 1/60 s, applied after the speed limit.
+_SPIN_DAMPING = 1.0 - 0.05 / 60.0
+
+
+def test_preelimination_keeps_held_root_speed_limits(test, device):
+    """A speed limit on a free root that a loop closure holds keeps the original layout and iterative closures.
+
+    Eliminating the closure moves the root's rows off the free-body route, which carries its speed-limit rows; the
+    limit then did not apply (4.99583 rad/s instead of 0.99917 rad/s).
+    """
+    options = {"enable_bilateral_preelimination": True}
+    with test.assertWarnsRegex(newton.NewtonWarning, "rigid_body_max_angular_velocity on a free root.*whole solver"):
+        solver, wz = _spin_world_hinged_root(device, cap=1.0, **options)
+    test.assertFalse(solver._preelim_active)
+    test.assertEqual(solver._free_rigid_body_count, 1)
+    test.assertEqual(solver._model_plan.is_free_rigid.tolist(), [1])
+    test.assertTrue(solver._has_rigid_body_velocity_limits)
+    test.assertAlmostEqual(wz, 1.0 * _SPIN_DAMPING, delta=1.0e-6)
+    _option_off, wz_off = _spin_world_hinged_root(device, cap=1.0)
+    test.assertEqual(wz, wz_off)
+
+    # A linear limit alone also keeps the layout; the closure holds the root's position.
+    with test.assertWarnsRegex(newton.NewtonWarning, "rigid_body_max_linear_velocity"):
+        solver, wz = _spin_world_hinged_root(device, linear_cap=1.0, **options)
+    test.assertFalse(solver._preelim_active)
+    test.assertEqual(solver._free_rigid_body_count, 1)
+    test.assertAlmostEqual(wz, 5.0 * _SPIN_DAMPING, delta=1.0e-5)
+
+
+def test_ineligible_preelimination_keeps_free_root_routing(test, device):
+    """With elimination disabled by ``velocity_iterations``, a held free root keeps the free-body rows and its limit."""
+    for cap, expected in ((1.0, 1.0 * _SPIN_DAMPING), (None, 5.0 * _SPIN_DAMPING)):
+        with test.subTest(cap=cap):
+            with test.assertWarnsRegex(newton.NewtonWarning, "velocity_iterations > 0"):
+                solver, wz = _spin_world_hinged_root(
+                    device, cap=cap, enable_bilateral_preelimination=True, velocity_iterations=1
+                )
+            test.assertFalse(solver._preelim_active)
+            test.assertEqual(solver._free_rigid_body_count, 1)
+            test.assertEqual(solver._model_plan.is_free_rigid.tolist(), [1])
+            test.assertAlmostEqual(wz, expected, delta=1.0e-5)
+            _option_off, wz_off = _spin_world_hinged_root(device, cap=cap, velocity_iterations=1)
+            test.assertEqual(wz, wz_off)
+
+
+def test_preelimination_routes_unlimited_held_root_dense(test, device):
+    """Without a speed limit, an eliminated closure's free root takes the dense rows; a later limit is reported."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", newton.NewtonWarning)
+        solver, wz = _spin_world_hinged_root(device, enable_bilateral_preelimination=True)
+    test.assertTrue(solver._preelim_active)
+    test.assertEqual(solver._free_rigid_body_count, 0)
+    test.assertEqual(solver._model_plan.is_free_rigid.tolist(), [0])
+    test.assertAlmostEqual(wz, 5.0 * _SPIN_DAMPING, delta=1.0e-5)
+    with test.assertRaisesRegex(ValueError, "pre-eliminated loop closure"):
+        _spin_world_hinged_root(device, edit_cap=1.0, enable_bilateral_preelimination=True)
+    solver, _wz = _spin_world_hinged_root(device, edit_cap=1.0, notify=False, enable_bilateral_preelimination=True)
+    with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+        solver.check_constraint_capacity()
+
+
 def test_preelimination_capture_matches_eager(test, device):
     """Replay the pre-eliminated four-bar's eager trajectory from a CUDA graph."""
     model = _build_four_bar().finalize(device=device)
@@ -2113,12 +2211,13 @@ for _name in (
 ):
     add_function_test(TestSteelPreelimination, _name, globals()[_name], devices=cuda_devices)
 
-add_function_test(
-    TestSteelPreelimination,
+for _name in (
     "test_preelimination_holds_a_light_world_welded_link",
-    test_preelimination_holds_a_light_world_welded_link,
-    devices=get_test_devices(),
-)
+    "test_preelimination_keeps_held_root_speed_limits",
+    "test_ineligible_preelimination_keeps_free_root_routing",
+    "test_preelimination_routes_unlimited_held_root_dense",
+):
+    add_function_test(TestSteelPreelimination, _name, globals()[_name], devices=get_test_devices())
 
 
 add_function_test(
