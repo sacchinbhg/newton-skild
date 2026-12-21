@@ -620,6 +620,90 @@ def solve_snippet(inner_max: int) -> str:
 """
 
 
+def solve_snippet_cached(inner_max: int) -> str:
+    """``solve_snippet`` on a block's cached row data (``pinch_block_reuse``): the same iteration, read from shared
+    memory only.
+
+    Expects, besides ``lane``, ``n``, ``Gg``, ``pinch_L``, ``s_x``, ``s_l0``, ``s_y``, ``s_g`` and ``friction``: ``s_u``
+    holding ``u0 - G lambda0`` (so the gradient at y is ``s_u + G y + creg y``), ``s_cr`` and ``s_mu`` (each row's
+    regularization and friction coefficient), and per contact c of the block ``s_pout[c]`` (the normal load of its patch
+    partners outside the block, fixed during the solve) and ``s_pmask[c]`` (a bit per in-block contact partner)."""
+    return f"""
+        {{
+            const float pinch_step = 1.0f / pinch_L;
+            for (int a = lane; a < n; a += 32) s_y[a] = s_x[a];
+            __syncwarp();
+            float pinch_theta = 1.0f;
+            for (int pinch_it = 0; pinch_it < {int(inner_max)}; ++pinch_it) {{
+                for (int a = lane; a < n; a += 32) {{
+                    // four partial sums: independent multiply-adds (n is a multiple of 3)
+                    const float* Ga = Gg + a * n;
+                    float a0 = s_u[a] + s_cr[a] * s_y[a], a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                    int b = 0;
+                    for (; b + 3 < n; b += 4) {{
+                        a0 += Ga[b] * s_y[b];
+                        a1 += Ga[b + 1] * s_y[b + 1];
+                        a2 += Ga[b + 2] * s_y[b + 2];
+                        a3 += Ga[b + 3] * s_y[b + 3];
+                    }}
+                    for (; b < n; ++b) a0 += Ga[b] * s_y[b];
+                    s_g[a] = (a0 + a1) + (a2 + a3);
+                }}
+                __syncwarp();
+                float rdot = 0.0f;
+                float moved = 0.0f;
+                for (int a = 3 * lane; a < n; a += 96) {{
+                    const float xn = fmaxf(s_y[a] - pinch_step * s_g[a], 0.0f);
+                    rdot += s_g[a] * (xn - s_x[a]);
+                    moved = fmaxf(moved, fabsf(xn - s_x[a]));
+                    s_g[a] = xn;
+                }}
+                __syncwarp();
+                for (int a = 3 * lane; a < n; a += 96) {{
+                    float t1 = 0.0f, t2 = 0.0f;
+                    if (friction) {{
+                        const int c = a / 3;
+                        float ld = s_g[a] + s_pout[c];
+                        for (unsigned m = s_pmask[c]; m; m &= m - 1) ld += s_g[3 * (__ffs(m) - 1)];
+                        const float radius = fmaxf(s_mu[a] * ld, 0.0f);
+                        t1 = s_y[a + 1] - pinch_step * s_g[a + 1];
+                        t2 = s_y[a + 2] - pinch_step * s_g[a + 2];
+                        const float m2 = sqrtf(t1 * t1 + t2 * t2);
+                        if (m2 > radius) {{ const float sc = m2 > 0.0f ? radius / m2 : 0.0f; t1 *= sc; t2 *= sc; }}
+                    }}
+                    rdot += s_g[a + 1] * (t1 - s_x[a + 1]) + s_g[a + 2] * (t2 - s_x[a + 2]);
+                    moved = fmaxf(moved, fmaxf(fabsf(t1 - s_x[a + 1]), fabsf(t2 - s_x[a + 2])));
+                    s_g[a + 1] = t1;
+                    s_g[a + 2] = t2;
+                }}
+                // one reduction for both: the restart test and the stop test
+                for (int o = 16; o > 0; o >>= 1) {{
+                    rdot += __shfl_xor_sync(0xFFFFFFFFu, rdot, o);
+                    moved = fmaxf(moved, __shfl_xor_sync(0xFFFFFFFFu, moved, o));
+                }}
+                __syncwarp();
+                float theta_next = 0.5f * (-pinch_theta * pinch_theta + pinch_theta * sqrtf(pinch_theta * pinch_theta + 4.0f));
+                float beta = pinch_theta * (1.0f - pinch_theta) / (pinch_theta * pinch_theta + theta_next);
+                if (rdot > 0.0f) {{ beta = 0.0f; theta_next = 1.0f; }}
+                for (int a = lane; a < n; a += 32) {{
+                    const float xn = s_g[a];
+                    s_y[a] = xn + beta * (xn - s_x[a]);
+                    s_x[a] = xn;
+                }}
+                pinch_theta = theta_next;
+                __syncwarp();
+                if (moved * pinch_L < {TOL}f) break;
+            }}
+            int bad = 0;
+            for (int a = lane; a < n; a += 32) bad |= !isfinite(s_x[a]);
+            if (__any_sync(0xFFFFFFFFu, bad)) {{
+                for (int a = lane; a < n; a += 32) s_x[a] = s_l0[a];
+            }}
+            __syncwarp();
+        }}
+"""
+
+
 @wp.func
 def block_slot(blk_gs: wp.array2d[int], blk_ng: wp.array[int], world: int, slot: int):
     """A world's block row ``slot`` (three per contact, the blocks in order): its block and row in it; -1 past them."""
@@ -749,13 +833,65 @@ def block_loop_snippet(body: str, setup: str = "", lam_ref: str = "return lam[ro
     )
 
 
+_CACHE_ROWS = """
+        // Per-solve constants of the cached iteration (solve_snippet_cached): u0 - G lambda0, each row's
+        // regularization and friction coefficient, and each contact's patch partners (in-block bits, outside load).
+        for (int a = lane; a < n; a += 32) {
+            float acc = s_u[a];
+            const float* Ga = Gg + a * n;
+            for (int b = 0; b < n; ++b) acc -= Ga[b] * s_l0[b];
+            s_cr[a] = creg_of(a);
+            s_mu[a] = mu_of(a);
+            if (a % 3 == 0) {
+                float ld = 0.0f;
+                unsigned mask = 0u;
+                const int self_row = rowid[base + a];
+                int nx = next[base + a];
+                const int row_capacity = row_parent.shape[1];
+                for (int guard = 0; nx != -1 && guard < row_capacity; ++guard) {
+                    int row;
+                    if (nx >= 0) {
+                        row = rowid[nx];
+                        if (row == self_row) break;
+                        const int local = nx - base;
+                        if (local >= 0 && local < n) mask |= 1u << (local / 3); else ld += lam_ref(row);
+                        nx = next[nx];
+                    } else {
+                        row = -2 - nx;
+                        if (row == self_row) break;
+                        ld += lam_ref(row);
+                        const int p2 = parent[row];
+                        nx = -1;
+                        if (p2 >= 0 && p2 != row) {
+                            nx = -2 - p2;
+                            for (int c = 0; 3 * c < n; ++c)
+                                if (rowid[base + 3 * c] == p2) { nx = base + 3 * c; break; }
+                        }
+                    }
+                }
+                s_pout[a / 3] = ld;
+                s_pmask[a / 3] = mask;
+            }
+            s_u[a] = acc;
+        }
+        __syncwarp();
+"""
+
+
 def block_solve_snippet(
-    inner_max: int, residual: str, apply: str, setup: str = "", lam_ref: str = "return lam[row];"
+    inner_max: int,
+    residual: str,
+    apply: str,
+    setup: str = "",
+    lam_ref: str = "return lam[row];",
+    cached: bool = False,
 ) -> str:
     """CUDA: every block of a world solved against the current velocities. ``residual`` sets ``u``, row ``ra``'s velocity
     error (block row ``a``); ``apply`` moves the velocities by the impulse change ``s_x - s_l0`` of the block's rows
     ``rowid[base + a]``. Besides ``block_loop_snippet``'s parameters the kernel takes ``blk_L`` and ``friction``.
-    A block's G that fits stays in shared memory: every iteration reads all of it."""
+    A block's G that fits stays in shared memory: every iteration reads all of it. ``cached`` (``pinch_block_reuse``)
+    gathers each solve's constant row data into shared memory first and iterates on it (``solve_snippet_cached``)."""
+    solve = (_CACHE_ROWS + solve_snippet_cached(inner_max)) if cached else solve_snippet(inner_max)
     body = f"""
         if (n * n <= {SHG}) {{
             float* sg = s_G_all + wid * {SHG};
@@ -772,11 +908,12 @@ def block_solve_snippet(
         }}
         __syncwarp();
         const float pinch_L = blk_L.data[world * {KMAX} + g];
-{solve_snippet(inner_max)}
+{solve}
         for (int a = lane; a < n; a += 32) lam_ref(rowid[base + a]) = s_x[a];
         __syncwarp();
 {apply}
 """
+    cache_decl = _CACHE_DECL if cached else ""
     decl = f"""
     __shared__ float s_u_all[{WARP_WORLDS} * {NB}];
     __shared__ float s_l0_all[{WARP_WORLDS} * {NB}];
@@ -785,8 +922,19 @@ def block_solve_snippet(
     float* s_u = s_u_all + wid * {NB};
     float* s_l0 = s_l0_all + wid * {NB};
     float* s_x = s_x_all + wid * {NB};
-{setup}"""
+{cache_decl}{setup}"""
     return block_loop_snippet(body, decl, lam_ref)
+
+
+_CACHE_DECL = f"""    __shared__ float s_cr_all[{WARP_WORLDS} * {NB}];
+    __shared__ float s_mu_all[{WARP_WORLDS} * {NB}];
+    __shared__ float s_pout_all[{WARP_WORLDS} * {KG}];
+    __shared__ unsigned s_pmask_all[{WARP_WORLDS} * {KG}];
+    float* s_cr = s_cr_all + wid * {NB};
+    float* s_mu = s_mu_all + wid * {NB};
+    float* s_pout = s_pout_all + wid * {KG};
+    unsigned* s_pmask = s_pmask_all + wid * {KG};
+"""
 
 
 @cache

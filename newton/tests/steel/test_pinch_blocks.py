@@ -749,6 +749,277 @@ def _block_iterations_are_validated(test, device):
         solver.pinch_block_iterations = 8
 
 
+def _block_reuse_off_is_unchanged(test, device):
+    """``pinch_block_reuse=False`` gives the same steps bit for bit as leaving it out; ``True`` changes them (the option
+    reaches the block kernels) and still holds the light part at 60 Hz."""
+    rtr = wp.DeterministicMode.RUN_TO_RUN
+    runs = [
+        _light_part_lift(device, 60, rtr, pinch_blocks=True, pinch_block_iterations=32),
+        _light_part_lift(device, 60, rtr, pinch_blocks=True, pinch_block_iterations=32, pinch_block_reuse=False),
+        _light_part_lift(device, 60, rtr, pinch_blocks=True, pinch_block_iterations=32, pinch_block_reuse=True),
+    ]
+    test.assertEqual(runs[0].tobytes(), runs[1].tobytes())
+    test.assertNotEqual(runs[0].tobytes(), runs[2].tobytes())
+    np.testing.assert_allclose(runs[2], 0.0, atol=2.0e-3)
+    np.testing.assert_allclose(runs[2], runs[0], atol=2.0e-4)
+
+
+def _synthetic_block(device, contacts=4):
+    """One immediate-response block of ``contacts`` contacts on a 20 g body between 10 kg jaws (J = I, Y = G), with
+    friction patches inside the block (contacts 0 and 1) and across it (the last contact and an outside row that
+    carries 0.5 of normal impulse). Returns the solve kernel's inputs and outputs (impulses, velocity) as a callable of
+    the kernel, and the block's objective."""
+    from newton._src.solvers.steel.pinch import GCAP, KMAX  # noqa: PLC0415
+
+    rng = np.random.default_rng(3)
+    k, n = contacts, 3 * contacts
+    rows = n + 3
+    jb = np.zeros((n, 6))
+    for c in range(k):
+        side = 1.0 if c % 2 == 0 else -1.0
+        nrm = np.array([side, 0.0, 0.0]) + 0.05 * rng.standard_normal(3)
+        nrm /= np.linalg.norm(nrm)
+        t1 = np.cross(nrm, [0.0, 0.0, 1.0])
+        t1 /= np.linalg.norm(t1)
+        t2 = np.cross(nrm, t1)
+        p = np.array([-side * 0.01, rng.uniform(-0.01, 0.01), rng.uniform(-0.01, 0.01)])
+        for i, d in enumerate((nrm, t1, t2)):
+            jb[3 * c + i, :3] = d
+            jb[3 * c + i, 3:] = np.cross(p, d)
+    G = jb @ np.diag([50.0] * 3 + [5.0e5] * 3) @ jb.T + np.eye(n) / 10.0
+    rhs = np.zeros(rows)
+    rhs[0:n:3] = -0.05
+    rhs[1:n:3] = 0.02 * rng.standard_normal(k)
+    rhs[2:n:3] = -0.1
+    row_parent = np.full((1, rows), -1, np.int32)
+    for c in range(k):
+        row_parent[0, 3 * c + 1] = row_parent[0, 3 * c + 2] = 3 * c
+    row_parent[0, 0], row_parent[0, 3] = 3, 0
+    row_parent[0, 3 * (k - 1)], row_parent[0, n] = n, 3 * (k - 1)
+    blk_gs = np.zeros((1, KMAX + 1), np.int32)
+    blk_gs[0, 1] = k
+    blk_goff = np.zeros((1, KMAX + 1), np.int32)
+    blk_goff[0, 1] = n * n
+    g_flat = np.zeros((1, GCAP), np.float32)
+    g_flat[0, : n * n] = G.ravel()
+    rowid = np.zeros((1, 3 * KMAX), np.int32)
+    rowid[0, :n] = np.arange(n)
+    nxt = np.full((1, 3 * KMAX), -1, np.int32)
+    creg = np.zeros((1, 3 * KMAX), np.float32)
+    mu = np.zeros((1, 3 * KMAX), np.float32)
+    for c in range(k):
+        p = row_parent[0, 3 * c]
+        nxt[0, 3 * c] = p if p < n else -2 - p
+        creg[0, 3 * c] = 1.0e-3 * G[3 * c, 3 * c]
+        mu[0, 3 * c] = 0.8
+    H = G + np.diag(creg[0, :n])
+    step = np.zeros((1, KMAX), np.float32)
+    step[0, 0] = 1.25 * np.linalg.eigvalsh(H).max()
+    J = np.zeros((1, rows, n), np.float32)
+    J[0, :n] = np.eye(n)
+    Y = np.zeros((1, rows, n), np.float32)
+    Y[0, :n] = G
+    start = np.zeros((1, rows), np.float32)
+    start[0, n] = 0.5
+
+    def arr(x, dtype=wp.float32):
+        return wp.array(x, dtype=dtype, device=device)
+
+    def run(kernel):
+        impulses = arr(start)
+        v = wp.zeros(n, dtype=wp.float32, device=device)
+        z6 = wp.zeros((1, 1, 6), dtype=wp.float32, device=device)
+        zi = wp.zeros((1, 1), dtype=wp.int32, device=device)
+        zf = wp.zeros((1, 1), dtype=wp.float32, device=device)
+        wp.launch_tiled(
+            kernel,
+            dim=[1],
+            inputs=[1, arr(blk_gs, wp.int32), arr(blk_goff, wp.int32), arr(np.array([1], np.int32), wp.int32),
+                    arr(g_flat), arr(rowid, wp.int32), arr(nxt, wp.int32), arr(creg), arr(mu), arr(step),
+                    arr(row_parent, wp.int32), arr(J), arr(Y), arr(rhs[None, :].astype(np.float32)),
+                    arr(np.arange(n, dtype=np.int32)[None, :], wp.int32), z6, z6, z6, z6, zi, zi, zf, 1, 1],
+            outputs=[impulses, wp.zeros((1, 1), dtype=wp.float32, device=device), v],
+            block_dim=128,
+            device=device,
+        )  # fmt: skip
+        return impulses.numpy()[0, :n].astype(np.float64), v.numpy().astype(np.float64)
+
+    def objective(x):
+        return 0.5 * x @ H @ x + rhs[:n] @ x
+
+    return run, objective, G
+
+
+def _cached_block_solve_matches_the_plain_solve(test, device):
+    """The cached iteration of ``pinch_block_reuse`` (each solve's row data, patch partners and outside patch loads
+    gathered into shared memory) gives the plain block solve's iterates, and moves the velocity by Y dlambda."""
+    from newton._src.solvers.steel.immediate_block import _solve_kernel  # noqa: PLC0415
+
+    run, objective, G = _synthetic_block(device)
+    for cap in (8, 64):
+        plain, _ = run(_solve_kernel(False, cap, False))
+        cached, v_cached = run(_solve_kernel(False, cap, True))
+        np.testing.assert_allclose(cached, plain, rtol=1.0e-4, atol=1.0e-6)
+        np.testing.assert_allclose(v_cached, G @ cached, rtol=1.0e-3, atol=1.0e-5)
+        test.assertLess(objective(cached), 0.0)
+    # The outside partner's load widens the last contact's friction disk: without it the disk would be smaller.
+    long_plain, _ = run(_solve_kernel(False, 4096, False))
+    long_cached, _ = run(_solve_kernel(False, 4096, True))
+    test.assertAlmostEqual(objective(long_cached), objective(long_plain), delta=1.0e-6 * abs(objective(long_plain)))
+
+
+def _lift_with_solver(device, rate, steps, deterministic=None, capture=False, **options):
+    """``_light_part_lift`` that also returns the solver; ``capture`` replays each step from a CUDA graph (one per
+    buffer parity, captured after two real steps)."""
+    model = _branched_gripper_with_light_part(device)
+    solver = newton.solvers.SolverSteel(model, deterministic=deterministic, **options)
+    pipeline = newton.CollisionPipeline(model, deterministic=deterministic)
+    contacts = pipeline.contacts()
+    states = [model.state(), model.state()]
+    control = model.control()
+    targets = np.zeros((4, 4), dtype=np.float32)
+    dt = 1.0 / rate
+    graphs = {}
+
+    def one(k):
+        pipeline.collide(states[k % 2], contacts)
+        solver.step(states[k % 2], states[(k + 1) % 2], control, contacts, dt)
+
+    for k in range(steps):
+        t = (k + 1) * dt
+        close = 0.015 * min(1.0, t / 0.3)
+        lift = 0.05 * min(1.0, max(0.0, (t - 0.4) / 0.3))
+        targets[:, 1], targets[:, 2], targets[:, 3] = lift, close, -close
+        control.joint_target_q.assign(np.concatenate([np.concatenate([row, [0.0] * 7]) for row in targets]))
+        if not capture or k < 2:
+            one(k)
+            continue
+        parity = k % 2
+        if parity not in graphs:
+            with wp.ScopedCapture(device=device) as cap:
+                one(k)
+            graphs[parity] = cap.graph
+        wp.capture_launch(graphs[parity])
+    q = states[steps % 2].joint_q.numpy().reshape(4, -1)
+    return (q[:, 6] - 0.0105) - q[:, 1], solver
+
+
+def _kept_blocks_match_a_fresh_search(test, device):
+    """With ``pinch_block_reuse`` most steps of a held grasp keep the last full search's blocks, and on each such step
+    the kept blocks hold exactly the rows a fresh search of that step finds (contacts change rows every step; a kept row
+    is found again by its contact). A contact set that changes, or a refresh, searches in full."""
+    import newton._src.solvers.steel.immediate_block as ib_module  # noqa: PLC0415
+
+    model = _branched_gripper_with_light_part(device)
+    solver = newton.solvers.SolverSteel(model, pinch_blocks=True, pinch_block_iterations=32, pinch_block_reuse=True)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    block = solver._immediate_block
+    search = block.search
+    original = ib_module.ImmediateBlock._prepare_reuse
+    compared = []
+
+    def snapshot():
+        ng, gs, rows = search.blk_ng.numpy(), search.blk_gs.numpy(), search.blk_row.numpy()
+        return [[sorted(rows[w, gs[w, g] : gs[w, g + 1]].tolist()) for g in range(ng[w])] for w in range(4)]
+
+    def checked(self, solver_, contacts_, regularize):
+        kept_before = int(block.steps.numpy()[1])
+        original(self, solver_, contacts_, regularize)
+        if int(block.steps.numpy()[1]) == kept_before:
+            return
+        kept = snapshot()
+        saved = [wp.clone(x) for x in (search.blk_row, search.blk_gs, search.blk_goff, search.blk_ng, search.blk_n,
+                                       search.any_block)]  # fmt: skip
+        self._search(solver_, contacts_, 0)
+        search.blk_ng.zero_()
+        if search.any_candidate.numpy()[0]:
+            self._form(solver_)
+        compared.append(kept == snapshot())
+        for dst, src in zip((search.blk_row, search.blk_gs, search.blk_goff, search.blk_ng, search.blk_n,
+                             search.any_block), saved, strict=True):  # fmt: skip
+            wp.copy(dst, src)
+        if search.any_block.numpy()[0]:
+            self._build_blocks(solver_, regularize)
+
+    ib_module.ImmediateBlock._prepare_reuse = checked
+    try:
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        targets = np.zeros((4, 4), dtype=np.float32)
+        for k in range(54):
+            t = (k + 1) / 60.0
+            close = 0.015 * min(1.0, t / 0.3)
+            lift = 0.05 * min(1.0, max(0.0, (t - 0.4) / 0.3))
+            targets[:, 1], targets[:, 2], targets[:, 3] = lift, close, -close
+            control.joint_target_q.assign(np.concatenate([np.concatenate([row, [0.0] * 7]) for row in targets]))
+            pipeline.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, 1.0 / 60.0)
+            state_0, state_1 = state_1, state_0
+    finally:
+        ib_module.ImmediateBlock._prepare_reuse = original
+    full, kept = (int(x) for x in block.steps.numpy())
+    test.assertEqual(full + kept, 54)
+    test.assertGreaterEqual(full, 54 // block.refresh)  # every refresh step searches in full
+    test.assertGreater(kept, 27)
+    test.assertEqual(len(compared), kept)
+    test.assertTrue(all(compared))
+
+
+def _kept_row_without_its_contact_searches_in_full(test, device):
+    """A kept block row whose contact no longer has a block's row layout (or is gone) is never solved: the step falls
+    back to a full search."""
+    model = _branched_gripper_with_light_part(device)
+    solver = newton.solvers.SolverSteel(model, pinch_blocks=True, pinch_block_iterations=32, pinch_block_reuse=True)
+    block = solver._immediate_block
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    control.joint_target_q.assign(np.tile(np.array([0.0, 0.0, 0.015, -0.015] + [0.0] * 7, np.float32), 4))
+    for _ in range(20):  # close on the part
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, 1.0 / 60.0)
+        state_0, state_1 = state_1, state_0
+    test.assertGreater(int(block.c_ng.numpy().sum()), 0)
+    # Corrupt the kept keys of world 2: no contact matches them, so the next kept step must search in full.
+    keys = block.c_key.numpy()
+    keys[2, :, 0] = 10_000
+    block.c_key.assign(keys)
+    block.counter.assign(np.array([1], np.int32))  # not a refresh step
+    before = block.steps.numpy().copy()
+    pipeline.collide(state_0, contacts)
+    solver.step(state_0, state_1, control, contacts, 1.0 / 60.0)
+    after = block.steps.numpy()
+    test.assertEqual(int(after[0] - before[0]), 1)  # a full search
+    if int(block.flag.numpy()[0]) == 1:  # the contact sets matched: the missing row alone forced the search
+        test.assertEqual(int(block.missing.numpy()[0]), 1)
+    keys = block.c_key.numpy()[2, : int(block.c_n.numpy()[2])]
+    test.assertTrue(np.all((keys[:, 0] >= 0) & (keys[:, 0] < 10_000)))  # world 2's real contacts are kept again
+
+
+def _block_reuse_runs_in_a_graph(test, device):
+    """``pinch_block_reuse`` branches on the device (kept or full search) and replays from CUDA graphs with the eager
+    result, bit for bit under RUN_TO_RUN."""
+    rtr = wp.DeterministicMode.RUN_TO_RUN
+    options = {"pinch_blocks": True, "pinch_block_iterations": 32, "pinch_block_reuse": True}
+    eager, s_eager = _lift_with_solver(device, 60, 54, rtr, **options)
+    graph, s_graph = _lift_with_solver(device, 60, 54, rtr, capture=True, **options)
+    test.assertEqual(eager.tobytes(), graph.tobytes())
+    np.testing.assert_allclose(graph, 0.0, atol=2.0e-3)
+    test.assertEqual(s_eager._immediate_block.steps.numpy().tolist(), s_graph._immediate_block.steps.numpy().tolist())
+
+
+def _block_reuse_is_validated(test, device):
+    model = _branched_gripper_with_light_part(device, worlds=1)
+    for bad in (1, "yes", None):
+        with test.assertRaises(ValueError):
+            newton.solvers.SolverSteel(model, pinch_block_reuse=bad)
+    solver = newton.solvers.SolverSteel(model, pinch_block_reuse=True)
+    test.assertTrue(solver.pinch_block_reuse)
+    test.assertFalse(newton.solvers.SolverSteel(model).pinch_block_reuse)
+    with test.assertRaises(AttributeError):
+        solver.pinch_block_reuse = False
+
+
 class TestSteelPinchBlocks(unittest.TestCase):
     pass
 
@@ -764,8 +1035,17 @@ for _name, _fn in (
     ("test_light_part_is_held_at_60_hz", _light_part_is_held_at_60_hz),
     ("test_light_part_is_held_with_few_block_iterations", _light_part_is_held_with_few_block_iterations),
     ("test_default_block_iterations_match_the_built_in_cap", _default_block_iterations_match_the_built_in_cap),
+    ("test_block_reuse_off_is_unchanged", _block_reuse_off_is_unchanged),
+    ("test_cached_block_solve_matches_the_plain_solve", _cached_block_solve_matches_the_plain_solve),
+    ("test_kept_blocks_match_a_fresh_search", _kept_blocks_match_a_fresh_search),
+    ("test_kept_row_without_its_contact_searches_in_full", _kept_row_without_its_contact_searches_in_full),
+    ("test_block_reuse_runs_in_a_graph", _block_reuse_runs_in_a_graph),
 ):
     add_function_test(TestSteelPinchBlocks, _name, _fn, devices=get_cuda_test_devices())
+
+add_function_test(
+    TestSteelPinchBlocks, "test_block_reuse_is_validated", _block_reuse_is_validated, devices=get_test_devices()
+)
 
 add_function_test(
     TestSteelPinchBlocks,

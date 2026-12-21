@@ -1,0 +1,1 @@
+Add the `pinch_block_reuse` option to `SolverSteel` to make pinch blocks cheaper: each block solve iterates on row data gathered once into shared memory, and steps whose contact sets are unchanged keep the last search's blocks, which made 60 Hz grasps 17 to 28 % cheaper per simulated second in the measured scenes.

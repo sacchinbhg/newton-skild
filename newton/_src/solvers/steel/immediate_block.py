@@ -475,12 +475,12 @@ _LAM_REF = "return row >= MF ? mflam[row - MF] : lam[row];"
 
 
 @cache
-def _solve_kernel(free_members: bool, inner_max: int = INNER_IMMEDIATE):
+def _solve_kernel(free_members: bool, inner_max: int = INNER_IMMEDIATE, cached: bool = False):
     """The block solve; ``free_members`` compiles in the free-body rows ``_attach`` adds (MF_ROW ids), ``inner_max`` caps
-    the iterations of each solve."""
+    the iterations of each solve, ``cached`` iterates on row data gathered into shared memory (``pinch_block_reuse``)."""
     flag = f"#define FREE_MEMBERS {1 if free_members else 0}\n"
     lam_ref = _LAM_REF if free_members else "return lam[row];"
-    snippet = block_solve_snippet(inner_max, _RESIDUAL, _APPLY, flag + _SETUP, lam_ref)
+    snippet = block_solve_snippet(inner_max, _RESIDUAL, _APPLY, flag + _SETUP, lam_ref, cached)
 
     @wp.func_native(snippet)
     def solve_native(
@@ -645,6 +645,294 @@ def _joint_friction_after_blocks(
     )  # fmt: skip
 
 
+# pinch_block_reuse: the block structure of the last full search is kept while every world's contact set stays the
+# same (a count and two hash sums of the contacts' shape pairs per world) and REUSE_REFRESH steps have not passed.
+# A reused step finds each kept block row again by its contact's shape pair and solve path and takes this step's row;
+# every matrix, step size and row datum is still built from this step's rows.
+REUSE_REFRESH = 8  # a full search at least every REUSE_REFRESH steps (the candidate and coupling tests see more than
+# the contact set: a grasp that opens keeps its contacts within the contact gap)
+
+
+@wp.func
+def _pair_hash(s0: int, s1: int, salt: int):
+    h = (s0 + 1) * 73856093 + (s1 + 2) * 19349663 + salt * 83492791
+    h = h ^ (h >> 13)
+    h = h * 1274126177
+    return h ^ (h >> 16)
+
+
+@wp.func
+def _contact_world_of(s0: int, s1: int, shape_world: wp.array[int]):
+    w = int(-1)
+    if s0 >= 0:
+        w = shape_world[s0]
+    if w < 0 and s1 >= 0:
+        w = shape_world[s1]
+    return w
+
+
+@wp.kernel(enable_backward=False)
+def _signature(
+    contact_count: wp.array[int],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    shape_world: wp.array[int],
+    world_count: int,
+    # outputs
+    sig: wp.array2d[int],
+):
+    """Each world's contact set: its count and two order-independent hash sums of the shape pairs."""
+    c = wp.tid()
+    if c >= wp.min(contact_count[0], shape0.shape[0]):
+        return
+    a = shape0[c]
+    b = shape1[c]
+    w = _contact_world_of(a, b, shape_world)
+    if w < 0 or w >= world_count:
+        return
+    wp.atomic_add(sig, w, 0, 1)
+    wp.atomic_add(sig, w, 1, _pair_hash(a, b, 1))
+    wp.atomic_add(sig, w, 2, _pair_hash(b, a, 7))
+
+
+@wp.kernel(enable_backward=False)
+def _decide_begin(counter: wp.array[int], refresh: int, flag: wp.array[int]):
+    """Count the step; a refresh step (and the first) searches in full."""
+    k = counter[0]
+    counter[0] = k + 1
+    flag[0] = wp.where(k % refresh == 0, 0, 1)
+
+
+@wp.kernel(enable_backward=False)
+def _decide_world(sig: wp.array2d[int], c_sig: wp.array2d[int], c_valid: wp.array[int], flag: wp.array[int]):
+    """Any world whose contact set changed since the kept search clears the reuse flag."""
+    w = wp.tid()
+    if c_valid[w] == 0 or sig[w, 0] != c_sig[w, 0] or sig[w, 1] != c_sig[w, 1] or sig[w, 2] != c_sig[w, 2]:
+        flag[0] = 0
+
+
+@wp.kernel(enable_backward=False)
+def _claim_kept(c_claim: wp.array[int], owner: wp.array[int]):
+    """A reused step claims the worlds the kept search claimed (``_claim``)."""
+    world = wp.tid()
+    if c_claim[world] != 0:
+        owner[world] = PGS_LOCAL_SOLVE_OWNER_GENERAL
+
+
+@wp.kernel(enable_backward=False)
+def _record_claim(cand_n: wp.array[int], cand_core: wp.array2d[int], c_claim: wp.array[int]):
+    world = wp.tid()
+    claimed = int(0)
+    for p in range(cand_n[world]):
+        if cand_core[world, p] != 0:
+            claimed = 1
+    c_claim[world] = claimed
+
+
+@wp.kernel(enable_backward=False)
+def _row_contacts(
+    contact_count: wp.array[int],
+    contact_world: wp.array[int],
+    contact_path: wp.array[int],
+    contact_slot: wp.array[int],
+    # outputs
+    row_contact: wp.array2d[int],
+    mf_row_contact: wp.array2d[int],
+):
+    """The contact of each dense contact row (path 0) and free-body contact row (path 1) of this step."""
+    c = wp.tid()
+    if c >= wp.min(contact_count[0], contact_slot.shape[0]):
+        return
+    r = contact_slot[c]
+    if r < 0:
+        return
+    w = contact_world[c]
+    if contact_path[c] == 0 and r < row_contact.shape[1]:
+        row_contact[w, r] = c
+    elif contact_path[c] == 1 and r < mf_row_contact.shape[1]:
+        mf_row_contact[w, r] = c
+
+
+@wp.kernel(enable_backward=False)
+def _keep(
+    sig: wp.array2d[int],
+    blk_row: wp.array2d[int],
+    blk_gs: wp.array2d[int],
+    blk_goff: wp.array2d[int],
+    blk_ng: wp.array[int],
+    blk_n: wp.array[int],
+    row_contact: wp.array2d[int],
+    mf_row_contact: wp.array2d[int],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    # outputs
+    c_sig: wp.array2d[int],
+    c_valid: wp.array[int],
+    c_key: wp.array3d[int],
+    c_gs: wp.array2d[int],
+    c_goff: wp.array2d[int],
+    c_ng: wp.array[int],
+    c_n: wp.array[int],
+):
+    """After a full search: keep each world's contact set and its blocks, each block row by its contact's shape pair
+    and path. A row without a contact (none expected) leaves the world without a kept structure."""
+    w = wp.tid()
+    for k in range(3):
+        c_sig[w, k] = sig[w, k]
+    ng = blk_ng[w]
+    valid = int(1)
+    n = int(0)
+    if ng > 0:
+        n = blk_gs[w, ng]
+    for p in range(n):
+        r = blk_row[w, p]
+        c = int(-1)
+        path = int(0)
+        if r >= MF_ROW:
+            path = 1
+            if r - MF_ROW < mf_row_contact.shape[1]:
+                c = mf_row_contact[w, r - MF_ROW]
+        elif r < row_contact.shape[1]:
+            c = row_contact[w, r]
+        if c < 0:
+            valid = 0
+            c_key[w, p, 0] = -1
+            c_key[w, p, 1] = -1
+            c_key[w, p, 2] = -1
+        else:
+            c_key[w, p, 0] = shape0[c]
+            c_key[w, p, 1] = shape1[c]
+            c_key[w, p, 2] = path
+    for g in range(ng + 1):
+        c_gs[w, g] = blk_gs[w, g]
+        c_goff[w, g] = blk_goff[w, g]
+    c_ng[w] = ng
+    c_n[w] = n
+    c_valid[w] = valid
+
+
+@wp.func
+def _friction_pair(w: int, r: int, count: int, row_type: wp.array2d[int], row_parent: wp.array2d[int]):
+    """Whether row r is a contact row followed by its two friction rows (the layout a block row needs)."""
+    if r < 0 or r + 2 >= wp.min(count, row_type.shape[1]):
+        return False
+    if row_type[w, r] != PGS_CONSTRAINT_TYPE_CONTACT:
+        return False
+    for k in range(1, 3):
+        if row_type[w, r + k] != PGS_CONSTRAINT_TYPE_FRICTION or row_parent[w, r + k] != r:
+            return False
+    return True
+
+
+@wp.kernel(enable_backward=False)
+def _remap(
+    contact_count: wp.array[int],
+    contact_world: wp.array[int],
+    contact_path: wp.array[int],
+    contact_slot: wp.array[int],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    c_key: wp.array3d[int],
+    c_n: wp.array[int],
+    row_count: wp.array[int],
+    row_type: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    mf_count: wp.array[int],
+    mf_type: wp.array2d[int],
+    mf_parent: wp.array2d[int],
+    mf_eff_mass_inv: wp.array2d[float],
+    mf_dof_a: wp.array2d[int],
+    mf_dof_b: wp.array2d[int],
+    # in/out
+    taken: wp.array2d[int],
+    blk_row: wp.array2d[int],
+):
+    """A reused step: each contact whose rows a block can take (a contact row with its two friction rows; a free-body
+    row also needs one moving side and a positive effective mass, as ``_attach`` asks) takes the first free kept block
+    row with its shape pair and path."""
+    c = wp.tid()
+    if c >= wp.min(contact_count[0], contact_slot.shape[0]):
+        return
+    r = contact_slot[c]
+    path = contact_path[c]
+    if r < 0 or (path != 0 and path != 1):
+        return
+    w = contact_world[c]
+    if path == 0:
+        if not _friction_pair(w, r, row_count[w], row_type, row_parent):
+            return
+    else:
+        if not _friction_pair(w, r, mf_count[w], mf_type, mf_parent):
+            return
+        if mf_eff_mass_inv[w, r] <= 0.0 or (mf_dof_a[w, r] >= 0) == (mf_dof_b[w, r] >= 0):
+            return
+    a = shape0[c]
+    b = shape1[c]
+    for p in range(c_n[w]):
+        if c_key[w, p, 0] == a and c_key[w, p, 1] == b and c_key[w, p, 2] == path:
+            if wp.atomic_cas(taken, w, p, 0, 1) == 0:
+                blk_row[w, p] = wp.where(path == 1, MF_ROW + r, r)
+                return
+
+
+@wp.kernel(enable_backward=False)
+def _restore(
+    c_gs: wp.array2d[int],
+    c_goff: wp.array2d[int],
+    c_ng: wp.array[int],
+    c_n: wp.array[int],
+    taken: wp.array2d[int],
+    # outputs
+    blk_row: wp.array2d[int],
+    blk_gs: wp.array2d[int],
+    blk_goff: wp.array2d[int],
+    blk_ng: wp.array[int],
+    blk_n: wp.array[int],
+    any_block: wp.array[int],
+    missing: wp.array[int],
+):
+    """A reused step: the kept layout, each block's rows in the full search's order (its dense rows ascending, then
+    its free-body rows ascending: MF_ROW ids sort last). A kept row that no contact took sets ``missing``."""
+    w = wp.tid()
+    ng = c_ng[w]
+    n = c_n[w]
+    for p in range(n):
+        if taken[w, p] == 0:
+            missing[0] = 1
+    for g in range(ng + 1):
+        blk_gs[w, g] = c_gs[w, g]
+        blk_goff[w, g] = c_goff[w, g]
+    for g in range(ng):
+        s0 = c_gs[w, g]
+        s1 = c_gs[w, g + 1]
+        for p in range(s0 + 1, s1):
+            v = blk_row[w, p]
+            q = p
+            while q > s0:
+                if blk_row[w, q - 1] <= v:
+                    break
+                blk_row[w, q] = blk_row[w, q - 1]
+                q -= 1
+            blk_row[w, q] = v
+    blk_ng[w] = ng
+    blk_n[w] = n
+    if ng > 0:
+        wp.atomic_max(any_block, 0, 1)
+
+
+@wp.kernel(enable_backward=False)
+def _need_search(flag: wp.array[int], missing: wp.array[int], need: wp.array[int], steps: wp.array[int]):
+    """Search in full unless the step keeps the blocks and found every kept row; ``steps`` counts [full, kept]."""
+    full = wp.where(flag[0] == 0 or missing[0] != 0, 1, 0)
+    need[0] = full
+    steps[1 - full] = steps[1 - full] + 1
+
+
+@wp.kernel(enable_backward=False)
+def _both(a: wp.array[int], b: wp.array[int], out: wp.array[int]):
+    out[0] = wp.where(a[0] != 0 and b[0] != 0, 1, 0)
+
+
 class ImmediateBlock:
     """Find, build and solve the pinch blocks of the immediate response's dense rows (the search in ``pinch``)."""
 
@@ -673,6 +961,31 @@ class ImmediateBlock:
         self.plain_owner = wp.zeros(max(self.worlds, 1), dtype=wp.int32, device=self.device)
         self.block_owner = wp.zeros(max(self.worlds, 1), dtype=wp.int32, device=self.device)
         self.inner_max = solver._pinch_block_iterations or INNER_IMMEDIATE
+        self.reuse = bool(getattr(solver, "_pinch_block_reuse", False))
+        self._decided = False
+        if self.reuse:
+            w, dev = max(self.worlds, 1), self.device
+            self.sig = wp.zeros((w, 3), dtype=wp.int32, device=dev)
+            self.c_sig = wp.zeros((w, 3), dtype=wp.int32, device=dev)
+            self.c_valid = wp.zeros(w, dtype=wp.int32, device=dev)
+            self.c_key = wp.zeros((w, KMAX, 3), dtype=wp.int32, device=dev)
+            self.c_gs = wp.zeros((w, KMAX + 1), dtype=wp.int32, device=dev)
+            self.c_goff = wp.zeros((w, KMAX + 1), dtype=wp.int32, device=dev)
+            self.c_ng = wp.zeros(w, dtype=wp.int32, device=dev)
+            self.c_n = wp.zeros(w, dtype=wp.int32, device=dev)
+            self.c_claim = wp.zeros(w, dtype=wp.int32, device=dev)
+            self.taken = wp.zeros((w, KMAX), dtype=wp.int32, device=dev)
+            self.row_contact = wp.zeros((w, max(self.rows, 1)), dtype=wp.int32, device=dev)
+            self.mf_row_contact = wp.zeros((w, max(int(solver._mf_row_type.shape[1]), 1)), dtype=wp.int32,
+                                           device=dev)  # fmt: skip
+            self.counter = wp.zeros(1, dtype=wp.int32, device=dev)
+            self.flag = wp.zeros(1, dtype=wp.int32, device=dev)
+            self.missing = wp.zeros(1, dtype=wp.int32, device=dev)
+            self.need = wp.zeros(1, dtype=wp.int32, device=dev)
+            self.need_blocks = wp.zeros(1, dtype=wp.int32, device=dev)
+            self.refresh = REUSE_REFRESH
+            self.steps = wp.zeros(2, dtype=wp.int32, device=dev)  # solves with a full search, with kept blocks
+            self.no_shape = wp.zeros(1, dtype=wp.int32, device=dev)
 
     def _search(self, solver, contacts, geometric: int) -> None:
         sr = self.search
@@ -708,16 +1021,54 @@ class ImmediateBlock:
             )
         sr.select(solver._constraint_count, self.body_a, self.body_b, self.body_art)
 
+    def _decide(self, solver, contacts) -> None:
+        """``pinch_block_reuse``: whether this step keeps the last full search's blocks (``flag``): every world's
+        contact set is the one that search saw, and it is not a refresh step."""
+        self.sig.zero_()
+        if contacts is not None and contacts.rigid_contact_active_capacity:
+            wp.launch(
+                _signature,
+                dim=contacts.rigid_contact_active_capacity,
+                inputs=[solver._vmm_step_contact_count(contacts), contacts.rigid_contact_shape0,
+                        contacts.rigid_contact_shape1, solver.model.shape_world, self.worlds],
+                outputs=[self.sig],
+                device=self.device,
+            )  # fmt: skip
+        wp.launch(_decide_begin, dim=1, inputs=[self.counter, int(self.refresh)], outputs=[self.flag],
+                  device=self.device)  # fmt: skip
+        wp.launch(_decide_world, dim=self.worlds, inputs=[self.sig, self.c_sig, self.c_valid], outputs=[self.flag],
+                  device=self.device)  # fmt: skip
+        self._decided = True
+
     def claim(self, solver, contacts) -> None:
         """Right after the worlds' owners are chosen, before J Y: worlds with an opposed grasp take the general sweep,
         whose rows the blocks are built from (an articulation-local solve keeps its world's rows to itself)."""
-        self._search(solver, contacts, 1)
-        wp.launch(_claim, dim=self.worlds, inputs=[self.search.cand_n, self.search.cand_core],
-                  outputs=[solver._local_solve_owner], device=self.device)  # fmt: skip
+        if not self.reuse:
+            self._search(solver, contacts, 1)
+            wp.launch(_claim, dim=self.worlds, inputs=[self.search.cand_n, self.search.cand_core],
+                      outputs=[solver._local_solve_owner], device=self.device)  # fmt: skip
+            return
+        self._decide(solver, contacts)
+
+        def kept():
+            wp.launch(_claim_kept, dim=self.worlds, inputs=[self.c_claim], outputs=[solver._local_solve_owner],
+                      device=self.device)  # fmt: skip
+
+        def full():
+            self._search(solver, contacts, 1)
+            wp.launch(_claim, dim=self.worlds, inputs=[self.search.cand_n, self.search.cand_core],
+                      outputs=[solver._local_solve_owner], device=self.device)  # fmt: skip
+            wp.launch(_record_claim, dim=self.worlds, inputs=[self.search.cand_n, self.search.cand_core],
+                      outputs=[self.c_claim], device=self.device)  # fmt: skip
+
+        solver._propagation_branch(self.flag, kept, full)
 
     def prepare(self, solver, contacts, regularize: bool) -> None:
         """This step's blocks, their matrices and step sizes: the rows are fixed for the step. A step without a candidate
         contact in any world skips everything past the candidate search on the device."""
+        if self.reuse:
+            self._prepare_reuse(solver, contacts, regularize)
+            return
         sr = self.search
         self._search(solver, contacts, 0)
         # No block until form_blocks finds one; a skipped stage leaves no stale block behind.
@@ -761,6 +1112,104 @@ class ImmediateBlock:
 
         solver._propagation_branch(sr.any_candidate, blocks, lambda: None)
 
+    def _form(self, solver) -> None:
+        """The blocks from the candidates: couplings, components, free-body members."""
+        sr = self.search
+        wp.launch(
+            _couple,
+            dim=(self.worlds, KMAX, KMAX),
+            inputs=[sr.cand_row, sr.cand_n, solver._J_world, solver._Y_world],
+            outputs=[sr.gnn],
+            device=self.device,
+        )
+        sr.form_blocks(self.body_a, self.body_b)
+        if self.attach_free:
+            wp.launch(
+                _attach,
+                dim=self.worlds,
+                inputs=[self.attach_free, self.body_a, self.body_b, solver._mf_constraint_count,
+                        solver._mf_row_type, solver._mf_row_parent, solver._mf_dof_a, solver._mf_dof_b,
+                        solver._mf_body_a, solver._mf_body_b, solver._mf_eff_mass_inv, self.body_art, solver._is_free_rigid,
+                        self.scratch],
+                outputs=[sr.blk_row, sr.blk_gs, sr.blk_goff, sr.blk_ng, sr.blk_n, sr.status],
+                device=self.device,
+            )  # fmt: skip
+
+    def _build_blocks(self, solver, regularize: bool) -> None:
+        """This step's block matrices, row table, step sizes and sweep owner masks."""
+        sr = self.search
+        wp.launch(
+            _build,
+            dim=(self.worlds, 3 * KMAX),
+            inputs=[sr.blk_row, sr.blk_gs, sr.blk_goff, sr.blk_ng, solver._J_world, solver._Y_world, solver._diag,
+                    solver._row_w, solver._row_mu, solver._row_parent, solver._mf_J_a, solver._mf_J_b,
+                    solver._mf_MiJt_a, solver._mf_MiJt_b, solver._mf_dof_a, solver._mf_dof_b,
+                    solver._mf_eff_mass_inv, solver._mf_row_w, solver._mf_row_mu, int(regularize)],
+            outputs=[sr.G, sr.blk_rowid, sr.blk_next, sr.blk_creg, sr.blk_mu],
+            device=self.device,
+        )  # fmt: skip
+        sr.step_sizes(solver._row_parent, solver._impulses)
+        if solver._immediate_colors is None and solver._contact_unit_sweep is None:
+            wp.launch(_owners, dim=self.worlds, inputs=[solver._local_solve_owner, sr.blk_ng],
+                      outputs=[self.plain_owner, self.block_owner], device=self.device)  # fmt: skip
+
+    def _prepare_reuse(self, solver, contacts, regularize: bool) -> None:
+        """``prepare`` with ``pinch_block_reuse``: a step whose contact sets all match the kept search finds the kept
+        block rows again by their contacts; otherwise (or when a kept row finds no contact) it searches in full and
+        keeps the result. Either way the matrices and step sizes are this step's."""
+        sr = self.search
+        if not self._decided:
+            self._decide(solver, contacts)
+        self._decided = False
+        self.missing.zero_()
+        count = solver._vmm_step_contact_count(contacts) if contacts is not None else None
+        capacity = contacts.rigid_contact_active_capacity if contacts is not None else 0
+        shape0 = contacts.rigid_contact_shape0 if contacts is not None else None
+        shape1 = contacts.rigid_contact_shape1 if contacts is not None else None
+
+        def kept():
+            self.taken.zero_()
+            sr.any_block.zero_()
+            if capacity:
+                wp.launch(_remap, dim=capacity,
+                          inputs=[count, solver._contact_world, solver._contact_path, solver._contact_slot, shape0,
+                                  shape1, self.c_key, self.c_n, solver._constraint_count, solver._row_type,
+                                  solver._row_parent, solver._mf_constraint_count, solver._mf_row_type,
+                                  solver._mf_row_parent, solver._mf_eff_mass_inv, solver._mf_dof_a, solver._mf_dof_b],
+                          outputs=[self.taken, sr.blk_row], device=self.device)  # fmt: skip
+            wp.launch(_restore, dim=self.worlds, inputs=[self.c_gs, self.c_goff, self.c_ng, self.c_n, self.taken],
+                      outputs=[sr.blk_row, sr.blk_gs, sr.blk_goff, sr.blk_ng, sr.blk_n, sr.any_block, self.missing],
+                      device=self.device)  # fmt: skip
+
+        solver._propagation_branch(self.flag, kept, lambda: None)
+        wp.launch(_need_search, dim=1, inputs=[self.flag, self.missing], outputs=[self.need, self.steps],
+                  device=self.device)  # fmt: skip
+
+        def search():
+            self._search(solver, contacts, 0)
+            sr.blk_ng.zero_()
+
+        solver._propagation_branch(self.need, search, lambda: None)
+        wp.launch(_both, dim=1, inputs=[self.need, sr.any_candidate], outputs=[self.need_blocks], device=self.device)
+        solver._propagation_branch(self.need_blocks, lambda: self._form(solver), lambda: None)
+
+        def keep():
+            self.row_contact.fill_(-1)
+            self.mf_row_contact.fill_(-1)
+            if capacity:
+                wp.launch(_row_contacts, dim=capacity,
+                          inputs=[count, solver._contact_world, solver._contact_path, solver._contact_slot],
+                          outputs=[self.row_contact, self.mf_row_contact], device=self.device)  # fmt: skip
+            wp.launch(_keep, dim=self.worlds,
+                      inputs=[self.sig, sr.blk_row, sr.blk_gs, sr.blk_goff, sr.blk_ng, sr.blk_n, self.row_contact,
+                              self.mf_row_contact, shape0 if shape0 is not None else self.no_shape,
+                              shape1 if shape1 is not None else self.no_shape],
+                      outputs=[self.c_sig, self.c_valid, self.c_key, self.c_gs, self.c_goff, self.c_ng, self.c_n],
+                      device=self.device)  # fmt: skip
+
+        solver._propagation_branch(self.need, keep, lambda: None)
+        solver._propagation_branch(sr.any_block, lambda: self._build_blocks(solver, regularize), lambda: None)
+
     def solve(self, solver, rhs, *, friction: bool, regularize: bool) -> None:
         """Solve every block against the current world velocity and move it by the impulse change.
 
@@ -769,7 +1218,7 @@ class ImmediateBlock:
         """
         sr = self.search
         wp.launch_tiled(
-            _solve_kernel(bool(self.attach_free), self.inner_max),
+            _solve_kernel(bool(self.attach_free), self.inner_max, self.reuse),
             dim=[(self.worlds + WARP_WORLDS - 1) // WARP_WORLDS],
             inputs=[self.worlds, *sr.table(), sr.blk_L, solver._row_parent, solver._J_world, solver._Y_world, rhs,
                     solver._world_dof_indices, solver._mf_J_a, solver._mf_J_b, solver._mf_MiJt_a, solver._mf_MiJt_b,

@@ -2708,6 +2708,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     articulated_rolling_friction = _ConstructionOption()
     pinch_blocks = _ConstructionOption()
     pinch_block_iterations = _ConstructionOption()
+    pinch_block_reuse = _ConstructionOption()
     deterministic = _ConstructionOption()
     nesterov_momentum = _ConstructionOption()
     differentiable = _ConstructionOption()
@@ -3024,6 +3025,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         propagation_same_articulation_rows: bool | None = None,
         pinch_blocks: bool | None = None,
         pinch_block_iterations: int | None = None,
+        pinch_block_reuse: bool = False,
         propagation_cached_response: bool = True,
         propagation_cached_response_body_max: int = 8,
         propagation_color_order: Literal["contact", "longest_first", "rotating"] = "contact",
@@ -3773,6 +3775,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                 meets that tolerance, so each solve runs to the cap, and the cost of a step grows with the cap. A
                 lower cap (32) still holds such grasps at about half the cost; too low a cap loses them (16 dropped
                 a 20 g box lifted right after the grasp at 60 Hz). Must be a positive integer. Construction-only.
+            pinch_block_reuse: Make the pinch blocks of the immediate contact response cheaper (see
+                ``pinch_blocks``). Each block solve first gathers its constant row data (the regularization,
+                friction coefficients, patch partners and the normal load of partners outside the block) into
+                shared memory and then iterates on it; the iterates are those of the default solve up to rounding.
+                A step also keeps the blocks of the last full search while every world's contact set (the shape
+                pairs of its contacts) is unchanged: it finds each kept block row again by its contact and takes
+                that contact's row of this step, and searches in full when a contact set changes, when a kept row
+                has no contact with a block's row layout, and at least every 8 steps (the search also reads mass
+                ratios and normals, which change while the contacts stay). Block matrices and step sizes are
+                always built from the step's own rows. ``False`` (default) leaves the solve bit for bit as it
+                was. Has no effect without pinch blocks or under the propagation response. Construction-only.
             propagation_same_articulation_rows: Solve contacts between two links of the same
                 articulation as propagation rows, with the exact cross response of the two
                 links, instead of dense rows. Requires
@@ -4708,6 +4721,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 f"pinch_block_iterations must be a positive integer or None, got {pinch_block_iterations!r}"
             )
         self._pinch_block_iterations = None if pinch_block_iterations is None else int(pinch_block_iterations)
+        if not isinstance(pinch_block_reuse, (bool, np.bool_)):
+            raise ValueError(f"pinch_block_reuse must be a bool, got {pinch_block_reuse!r}")
+        self._pinch_block_reuse = bool(pinch_block_reuse)
         for name, value in (("friction_combine", friction_combine), ("restitution_combine", restitution_combine)):
             if value not in _MATERIAL_COMBINE_MODES:
                 raise ValueError(f"{name} must be one of {tuple(_MATERIAL_COMBINE_MODES)}, got {value!r}")
