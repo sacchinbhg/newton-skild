@@ -82,6 +82,7 @@ from ..geometry.heightfield_recovery import (
     create_heightfield_recovery_prepare,
 )
 from ..geometry.mpr import create_solve_mpr, create_support_map_function
+from ..geometry.multicontact import FACE_CLIP_BOX
 from ..geometry.sdf_contact import (
     MESH_SDF_BLOCK_DIM,
     MESH_SDF_CUDA_BLOCK_DIM,
@@ -3291,6 +3292,7 @@ class NarrowPhase:
         shape_voxel_resolution: wp.array[wp.vec3i] | None = None,
         contact_writer_warp_func: Any | None = None,
         convex_face_clip: bool = False,
+        box_face_clip: bool = False,
         hydroelastic_sdf: HydroelasticSDF | None = None,
         has_meshes: bool = True,
         has_heightfields: bool = False,
@@ -3336,6 +3338,9 @@ class NarrowPhase:
             convex_face_clip: Build box/plane versus convex-mesh manifolds by clipping the hull's incident
                 face against the box or plane reference face. Selected at construction; experimental.
                 Defaults to False.
+            box_face_clip: Build box versus box manifolds by clipping one box's incident face against the
+                other box's reference face, keeping up to 4 points within the contact gap. Selected at
+                construction; experimental. Defaults to False.
             hydroelastic_sdf: Optional SDF hydroelastic instance. Set is_hydroelastic=True on shapes to enable hydroelastic collisions.
             has_meshes: Whether the scene contains any mesh shapes (GeoType.MESH). When False, mesh-related
                 kernel launches are skipped, improving performance for scenes with only primitive shapes.
@@ -3577,7 +3582,7 @@ class NarrowPhase:
                 support_func=support_map_lean_accelerated if convex_support_acceleration else support_map_lean,
                 post_process_contact=post_process_minkowski_only,
                 speculative=speculative,
-                face_clip=convex_face_clip,
+                face_clip=int(convex_face_clip) | (FACE_CLIP_BOX if box_face_clip else 0),
                 _dense_query_packing=(
                     device_obj.is_cuda
                     and has_generic_convex_pairs
@@ -3594,7 +3599,7 @@ class NarrowPhase:
                 contact_func,
                 support_func=support_map_accelerated if convex_support_acceleration else support_map,
                 speculative=speculative,
-                face_clip=convex_face_clip,
+                face_clip=int(convex_face_clip) | (FACE_CLIP_BOX if box_face_clip else 0),
             )
 
         if self.split_gjk_mpr or self._warp_convex_pairs:
@@ -3615,7 +3620,7 @@ class NarrowPhase:
                 support_func=split_support,
                 post_process_contact=split_post_process,
                 speculative=speculative,
-                face_clip=convex_face_clip,
+                face_clip=int(convex_face_clip) | (FACE_CLIP_BOX if box_face_clip else 0),
                 warp_shared=self._warp_shared_pairs,
             )
         else:
