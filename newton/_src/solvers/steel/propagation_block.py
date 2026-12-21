@@ -437,10 +437,11 @@ _SETUP = f"""
 
 
 @cache
-def pblock_warp_solve_kernel():
-    """One warp per world: each block's solve (``pinch.block_solve_snippet``), then the impulse change to the bodies."""
+def pblock_warp_solve_kernel(inner_max: int = INNER_PROPAGATION):
+    """One warp per world: each block's solve (``pinch.block_solve_snippet``, at most ``inner_max`` iterations), then the
+    impulse change to the bodies."""
 
-    @wp.func_native(block_solve_snippet(INNER_PROPAGATION, _RESIDUAL, _APPLY, _SETUP))
+    @wp.func_native(block_solve_snippet(inner_max, _RESIDUAL, _APPLY, _SETUP))
     def pblock_warp_native(
         tile: int,
         world_count: int,
@@ -720,7 +721,7 @@ class PropagationBlock:
         s = self.solver
         sr = self.search
         wp.launch_tiled(
-            pblock_warp_solve_kernel(),
+            pblock_warp_solve_kernel(s._pinch_block_iterations or INNER_PROPAGATION),
             dim=[(s._world_count + WARP_WORLDS - 1) // WARP_WORLDS],
             inputs=[s._world_count, *sr.table(), sr.blk_L, s._propagation_row_parent, self.blk_body, self.blk_nb,
                     self.rowf, self.rowi, self.T, s._body_to_articulation, self.is_free, self.has_free, int(friction)],

@@ -475,11 +475,12 @@ _LAM_REF = "return row >= MF ? mflam[row - MF] : lam[row];"
 
 
 @cache
-def _solve_kernel(free_members: bool):
-    """The block solve; ``free_members`` compiles in the free-body rows ``_attach`` adds (MF_ROW ids)."""
+def _solve_kernel(free_members: bool, inner_max: int = INNER_IMMEDIATE):
+    """The block solve; ``free_members`` compiles in the free-body rows ``_attach`` adds (MF_ROW ids), ``inner_max`` caps
+    the iterations of each solve."""
     flag = f"#define FREE_MEMBERS {1 if free_members else 0}\n"
     lam_ref = _LAM_REF if free_members else "return lam[row];"
-    snippet = block_solve_snippet(INNER_IMMEDIATE, _RESIDUAL, _APPLY, flag + _SETUP, lam_ref)
+    snippet = block_solve_snippet(inner_max, _RESIDUAL, _APPLY, flag + _SETUP, lam_ref)
 
     @wp.func_native(snippet)
     def solve_native(
@@ -671,6 +672,7 @@ class ImmediateBlock:
         self.scratch = wp.zeros((max(self.worlds, 1), 2 * KMAX + 2), dtype=wp.int32, device=self.device)
         self.plain_owner = wp.zeros(max(self.worlds, 1), dtype=wp.int32, device=self.device)
         self.block_owner = wp.zeros(max(self.worlds, 1), dtype=wp.int32, device=self.device)
+        self.inner_max = solver._pinch_block_iterations or INNER_IMMEDIATE
 
     def _search(self, solver, contacts, geometric: int) -> None:
         sr = self.search
@@ -767,7 +769,7 @@ class ImmediateBlock:
         """
         sr = self.search
         wp.launch_tiled(
-            _solve_kernel(bool(self.attach_free)),
+            _solve_kernel(bool(self.attach_free), self.inner_max),
             dim=[(self.worlds + WARP_WORLDS - 1) // WARP_WORLDS],
             inputs=[self.worlds, *sr.table(), sr.blk_L, solver._row_parent, solver._J_world, solver._Y_world, rhs,
                     solver._world_dof_indices, solver._mf_J_a, solver._mf_J_b, solver._mf_MiJt_a, solver._mf_MiJt_b,

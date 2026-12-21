@@ -1,0 +1,1 @@
+Keep small branched articulations on the dense mass-matrix factors in `SolverSteel` when `pinch_blocks=True` is passed, so a two-finger gripper gets its pinch blocks instead of the automatic sparse route, which has none.

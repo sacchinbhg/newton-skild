@@ -636,6 +636,119 @@ def _patch_walk_exceeds_64_normals(test, device):
     test.assertAlmostEqual(float(solved[2]), 0.0, places=5)
 
 
+def _branched_gripper_with_light_part(device, worlds=4):
+    """A palm on x and z slides with two stiff prismatic fingers (a branched 4-DOF tree) around a 20 g box on the
+    ground. The fingers are driven 3 mm past the box faces with ``ke = 1e5`` and a 10 N effort limit."""
+    world = newton.ModelBuilder()
+    half, z = 0.01, 0.0105
+    gx = world.add_link(xform=wp.transform((0.0, 0.0, z), wp.quat_identity()), mass=0.5,
+                        inertia=wp.mat33(np.eye(3) * 1e-3), disable_gravity=True)  # fmt: skip
+    joints = [world.add_joint_prismatic(-1, gx, parent_xform=wp.transform((0.0, 0.0, z), wp.quat_identity()),
+                                        axis=(1.0, 0.0, 0.0), target_ke=3000.0, target_kd=150.0, armature=0.1)]  # fmt: skip
+    palm = world.add_link(xform=wp.transform((0.0, 0.0, z), wp.quat_identity()), mass=0.5,
+                          inertia=wp.mat33(np.eye(3) * 1e-3), disable_gravity=True)  # fmt: skip
+    joints.append(world.add_joint_prismatic(gx, palm, axis=(0.0, 0.0, 1.0), target_ke=3000.0, target_kd=150.0,
+                                            armature=0.1))  # fmt: skip
+    opening = half + 0.012
+    pad = newton.ModelBuilder.ShapeConfig(mu=1.0, density=1000.0)
+    for side in (-1.0, 1.0):
+        finger = world.add_link(xform=wp.transform((0.0, side * opening, z), wp.quat_identity()), mass=0.05,
+                                inertia=wp.mat33(np.eye(3) * 1e-5), disable_gravity=True)  # fmt: skip
+        world.add_shape_box(finger, xform=wp.transform((0.0, side * 0.003, 0.0), wp.quat_identity()), hx=0.008,
+                            hy=0.003, hz=0.008, cfg=pad)  # fmt: skip
+        joints.append(world.add_joint_prismatic(palm, finger,
+                                                parent_xform=wp.transform((0.0, side * opening, 0.0), wp.quat_identity()),
+                                                axis=(0.0, 1.0, 0.0), target_ke=1.0e5, target_kd=200.0,
+                                                effort_limit=10.0, armature=0.001))  # fmt: skip
+    world.add_articulation(joints)
+    box = world.add_body(xform=wp.transform((0.0, 0.0, z), wp.quat_identity()))
+    world.add_shape_box(box, hx=half, hy=half, hz=half,
+                        cfg=newton.ModelBuilder.ShapeConfig(mu=1.0, density=0.02 / (2.0 * half) ** 3))  # fmt: skip
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    builder.replicate(world, worlds)
+    return builder.finalize(device=device)
+
+
+def _branched_gripper_keeps_the_dense_route(test, device):
+    """Asking for pinch blocks keeps a small branched gripper on the dense factors, whose sweep has the blocks."""
+    model = _branched_gripper_with_light_part(device)
+    automatic = newton.solvers.SolverSteel(model)
+    test.assertTrue(automatic._sparse_mass_matrix_active)
+    test.assertIsNone(automatic._immediate_block)
+    blocks = newton.solvers.SolverSteel(model, pinch_blocks=True)
+    test.assertFalse(blocks._sparse_mass_matrix_active)
+    test.assertIsNotNone(blocks._immediate_block)
+    off = newton.solvers.SolverSteel(model, pinch_blocks=False)
+    test.assertTrue(off._sparse_mass_matrix_active)
+
+
+def _light_part_lift(device, rate, deterministic=None, **options):
+    """Close the fingers over 0.3 s, then lift the palm 5 cm over 0.3 s; returns the box's height above its start
+    minus the palm's, per world, at the end. ``deterministic`` goes to the solver and the collision pipeline."""
+    model = _branched_gripper_with_light_part(device)
+    solver = newton.solvers.SolverSteel(model, deterministic=deterministic, **options)
+    pipeline = newton.CollisionPipeline(model, deterministic=deterministic)
+    contacts = pipeline.contacts()
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    targets = np.zeros((4, 4), dtype=np.float32)
+    dt = 1.0 / rate
+    for k in range(int(0.9 * rate)):
+        t = (k + 1) * dt
+        close = 0.015 * min(1.0, t / 0.3)
+        lift = 0.05 * min(1.0, max(0.0, (t - 0.4) / 0.3))
+        targets[:, 1], targets[:, 2], targets[:, 3] = lift, close, -close
+        control.joint_target_q.assign(np.concatenate([np.concatenate([row, [0.0] * 7]) for row in targets]))
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, dt)
+        state_0, state_1 = state_1, state_0
+    q = state_0.joint_q.numpy().reshape(4, -1)
+    return (q[:, 6] - 0.0105) - q[:, 1]
+
+
+def _light_part_is_held_at_60_hz(test, device):
+    """At 60 Hz a finger's implicit drive weighs dt^2 ke = 28 kg against the 20 g box; the sweep alone loses the box,
+    the pinch blocks hold it."""
+    held = _light_part_lift(device, 60, pinch_blocks=True)
+    np.testing.assert_allclose(held, 0.0, atol=2.0e-3)
+
+
+def _light_part_is_held_with_few_block_iterations(test, device):
+    """A cap of 32 on each block solve (a quarter of the built-in 128) still holds the light part at 60 Hz. The cap
+    compiles into the block kernel. (Here 16 is too few: the box stays on the ground.)"""
+    held = _light_part_lift(device, 60, pinch_blocks=True, pinch_block_iterations=32)
+    np.testing.assert_allclose(held, 0.0, atol=2.0e-3)
+    model = _branched_gripper_with_light_part(device)
+    test.assertEqual(
+        newton.solvers.SolverSteel(model, pinch_blocks=True, pinch_block_iterations=8)._immediate_block.inner_max, 8
+    )
+    test.assertEqual(newton.solvers.SolverSteel(model, pinch_blocks=True)._immediate_block.inner_max, 128)
+
+
+def _default_block_iterations_match_the_built_in_cap(test, device):
+    """``pinch_block_iterations=None`` and the built-in cap (128 under the immediate response) give bitwise equal
+    steps; a different cap changes them."""
+    rtr = wp.DeterministicMode.RUN_TO_RUN
+    runs = [
+        _light_part_lift(device, 60, rtr, pinch_blocks=True),
+        _light_part_lift(device, 60, rtr, pinch_blocks=True, pinch_block_iterations=128),
+        _light_part_lift(device, 60, rtr, pinch_blocks=True, pinch_block_iterations=4),
+    ]
+    test.assertEqual(runs[0].tobytes(), runs[1].tobytes())
+    test.assertNotEqual(runs[0].tobytes(), runs[2].tobytes())
+
+
+def _block_iterations_are_validated(test, device):
+    model = _branched_gripper_with_light_part(device, worlds=1)
+    for bad in (0, -3, 2.5, True, "8"):
+        with test.assertRaises(ValueError):
+            newton.solvers.SolverSteel(model, pinch_block_iterations=bad)
+    solver = newton.solvers.SolverSteel(model, pinch_block_iterations=16)
+    test.assertEqual(solver.pinch_block_iterations, 16)
+    with test.assertRaises(AttributeError):
+        solver.pinch_block_iterations = 8
+
+
 class TestSteelPinchBlocks(unittest.TestCase):
     pass
 
@@ -646,6 +759,20 @@ for _name, _fn in (
 ):
     add_function_test(TestSteelPinchBlocks, _name, _fn, devices=get_test_devices())
 
+for _name, _fn in (
+    ("test_branched_gripper_keeps_the_dense_route", _branched_gripper_keeps_the_dense_route),
+    ("test_light_part_is_held_at_60_hz", _light_part_is_held_at_60_hz),
+    ("test_light_part_is_held_with_few_block_iterations", _light_part_is_held_with_few_block_iterations),
+    ("test_default_block_iterations_match_the_built_in_cap", _default_block_iterations_match_the_built_in_cap),
+):
+    add_function_test(TestSteelPinchBlocks, _name, _fn, devices=get_cuda_test_devices())
+
+add_function_test(
+    TestSteelPinchBlocks,
+    "test_block_iterations_are_validated",
+    _block_iterations_are_validated,
+    devices=get_test_devices(),
+)
 add_function_test(
     TestSteelPinchBlocks,
     "test_patch_walk_exceeds_64_normals",

@@ -2707,6 +2707,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     free_rigid_rolling_friction = _ConstructionOption()
     articulated_rolling_friction = _ConstructionOption()
     pinch_blocks = _ConstructionOption()
+    pinch_block_iterations = _ConstructionOption()
     deterministic = _ConstructionOption()
     nesterov_momentum = _ConstructionOption()
     differentiable = _ConstructionOption()
@@ -3022,6 +3023,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         articulated_contact_response: Literal["immediate", "propagation"] = "immediate",
         propagation_same_articulation_rows: bool | None = None,
         pinch_blocks: bool | None = None,
+        pinch_block_iterations: int | None = None,
         propagation_cached_response: bool = True,
         propagation_cached_response_body_max: int = 8,
         propagation_color_order: Literal["contact", "longest_first", "rotating"] = "contact",
@@ -3761,7 +3763,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                 converges a grasp at the jaws' mass ratio, and off otherwise; ``True`` turns them on wherever the
                 solve route supports them (CUDA, and under the immediate response its dense fixed-normal rows), and
                 ``False`` off. Only worlds holding two articulations, at least one of them not a free body, search
-                for grasps, and a step without a candidate contact skips the search on the device.
+                for grasps, and a step without a candidate contact skips the search on the device. ``True`` also keeps
+                small branched articulations, such as a two-finger gripper, on the dense mass-matrix factors instead
+                of the automatic sparse ones, whose sweep has no blocks.
+            pinch_block_iterations: Iteration cap of each pinch-block solve (see ``pinch_blocks``). A solve also stops
+                when no row moves its velocity by more than 1e-7 m/s. ``None`` (default) keeps the built-in caps: 128
+                under the immediate response, which solves the blocks at every sweep boundary, and 32 under the
+                propagation response. A block that holds a light part between stiff jaws at a large time step seldom
+                meets that tolerance, so each solve runs to the cap, and the cost of a step grows with the cap. A
+                lower cap (32) still holds such grasps at about half the cost; too low a cap loses them (16 dropped
+                a 20 g box lifted right after the grasp at 60 Hz). Must be a positive integer. Construction-only.
             propagation_same_articulation_rows: Solve contacts between two links of the same
                 articulation as propagation rows, with the exact cross response of the two
                 links, instead of dense rows. Requires
@@ -4687,6 +4698,16 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._pinch_blocks = (
             bool(getattr(model, "_has_rod_joints", False)) if pinch_blocks is None else bool(pinch_blocks)
         )
+        self._pinch_blocks_requested = pinch_blocks is not None and bool(pinch_blocks)
+        if pinch_block_iterations is not None and (
+            isinstance(pinch_block_iterations, bool)
+            or not isinstance(pinch_block_iterations, (int, np.integer))
+            or pinch_block_iterations < 1
+        ):
+            raise ValueError(
+                f"pinch_block_iterations must be a positive integer or None, got {pinch_block_iterations!r}"
+            )
+        self._pinch_block_iterations = None if pinch_block_iterations is None else int(pinch_block_iterations)
         for name, value in (("friction_combine", friction_combine), ("restitution_combine", restitution_combine)):
             if value not in _MATERIAL_COMBINE_MODES:
                 raise ValueError(f"{name} must be one of {tuple(_MATERIAL_COMBINE_MODES)}, got {value!r}")
@@ -9969,6 +9990,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             or self._mass_solve == "articulated_body"
             or self._sparse_diagonal_contact_solve
         ):
+            return
+        # Pinch blocks run on the dense rows of the immediate response only: keep the dense factors when the
+        # caller asked for them, so a small branched gripper gets its blocks (rod models never take this route).
+        if self._pinch_blocks_requested:
             return
         if self._rod_material is not None or _model_has_bilateral_constraints(model) or self._distance_limit_count:
             return
