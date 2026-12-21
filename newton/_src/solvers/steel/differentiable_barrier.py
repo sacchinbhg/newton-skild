@@ -1155,12 +1155,13 @@ def pgs_barrier_adjoint(
     _sync()
 
     # Exactly repeated or opposed held rows, such as the spin rows of a symmetric grasp, would make the Newton matrix
-    # singular; with consistent right-hand sides the first carries the impulse.
+    # singular; with consistent right-hand sides the first carries the impulse. Decide into perm, then apply.
     for a in range(lane, k, lanes):
+        pin = int(0)
         if kinds[world, a] == SLOT_LIMIT:
             ra = slot_row[world, a]
             for c in range(a):
-                if kinds[world, c] == SLOT_LIMIT or kinds[world, c] == SLOT_PINNED:
+                if kinds[world, c] == SLOT_LIMIT:
                     rc = slot_row[world, c]
                     same = rhs[world, ra] == rhs[world, rc]
                     opposed = rhs[world, ra] == -rhs[world, rc]
@@ -1168,7 +1169,12 @@ def pgs_barrier_adjoint(
                         same = same and C[world, ra, j] == C[world, rc, j]
                         opposed = opposed and C[world, ra, j] == -C[world, rc, j]
                     if same or opposed:
-                        kinds[world, a] = SLOT_PINNED
+                        pin = 1
+        perm[world, a] = pin
+    _sync()
+    for a in range(lane, k, lanes):
+        if perm[world, a] != 0:
+            kinds[world, a] = SLOT_PINNED
     _sync()
 
     for i in range(k):
