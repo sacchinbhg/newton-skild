@@ -16858,10 +16858,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             if size in self._articulated_body_sizes:
                 self._stage3_solve_articulated_body(size, state_aug)
                 continue
-            use_tiled = self._trisolve_kernel == "tiled" or (
-                self._trisolve_kernel == "auto" and size > self._small_dof_threshold
-            )
-            if use_tiled and self._triangular_solve_kernels_by_size[size] is not None:
+            if self._execution_plan.use_tiled_trisolve(size):
                 self._stage3_trisolve_tiled(size, state_aug)
             else:
                 self._stage3_trisolve_loop(size, state_aug)
