@@ -1794,7 +1794,7 @@ def _mfgs_block_shared_bytes(
     Every ``__shared__`` array of :func:`_get_pgs_solve_mf_gs_kernel` is counted here, padded to 4-byte alignment.
     """
     resident_mf_rows = 0 if stream_mf_lambda else free_body_constraint_max
-    total = _MFGS_TILE_SHARED_STORAGE_BYTES + 4 * (max_world_dofs + max_constraints + resident_mf_rows)
+    total = 4 * (max_world_dofs + max_constraints + resident_mf_rows)
     if shared_metadata:
         total += _mfgs_metadata_bytes(max_constraints, max_world_dofs, has_drive_rows, fuse_vel_limits, drive_rows)
     if pair_cache:
@@ -1915,6 +1915,7 @@ class _SteelExecutionPlan:
     hinv_jt_tiled_sizes: frozenset[int]
     hinv_jt_chunk_sizes: tuple[tuple[int, int], ...]
     diagonal_mass_sizes: frozenset[int] = frozenset()
+    trisolve_tiled_sizes: frozenset[int] = frozenset()
 
     @classmethod
     def build(
@@ -1924,18 +1925,20 @@ class _SteelExecutionPlan:
         max_constraints: int,
         max_shared_memory: int,
         cholesky_kernel: str,
+        trisolve_kernel: str,
         hinv_jt_kernel: str,
         small_dof_threshold: int,
         tile_threads: int,
         diagonal_mass_sizes: frozenset[int] = frozenset(),
         compute_diag: bool = False,
     ) -> "_SteelExecutionPlan":
-        """Resolve the factorization and H^-1 J^T implementations from solver shape and device limits.
+        """Resolve the factorization, solve and H^-1 J^T implementations from solver shape and device limits.
 
         Groups in ``diagonal_mass_sizes`` have a structurally diagonal mass matrix and use
         the per-DOF diagonal kernels instead of a factorization, solve or response kernel.
         """
         cholesky_tiled_sizes: set[int] = set()
+        trisolve_tiled_sizes: set[int] = set()
         tiled_sizes: set[int] = set()
         chunk_sizes: list[tuple[int, int]] = []
         diagonal_sizes = frozenset(size for size in size_groups if size in diagonal_mass_sizes)
@@ -1953,6 +1956,19 @@ class _SteelExecutionPlan:
                     raise ValueError(
                         f"cholesky_kernel='tiled' requires {required} bytes of shared memory for DOF size {size}, "
                         f"but the device exposes {max_shared_memory} bytes; use cholesky_kernel='auto' or 'loop'."
+                    )
+
+            trisolve_requested = trisolve_kernel == "tiled" or (
+                trisolve_kernel == "auto" and size > small_dof_threshold
+            )
+            if trisolve_requested:
+                required = _estimate_trisolve_shared_memory(size, tile_threads=tile_threads)
+                if required <= max_shared_memory:
+                    trisolve_tiled_sizes.add(size)
+                elif trisolve_kernel == "tiled":
+                    raise ValueError(
+                        f"trisolve_kernel='tiled' requires {required} bytes of shared memory for DOF size {size}, "
+                        f"but the device exposes {max_shared_memory} bytes; use trisolve_kernel='auto' or 'loop'."
                     )
 
             if max_constraints <= 0:
@@ -1982,11 +1998,16 @@ class _SteelExecutionPlan:
             frozenset(tiled_sizes),
             tuple(chunk_sizes),
             diagonal_sizes,
+            frozenset(trisolve_tiled_sizes),
         )
 
     def use_tiled_cholesky(self, size: int) -> bool:
         """Return whether an articulation group uses tiled Cholesky."""
         return size in self.cholesky_tiled_sizes
+
+    def use_tiled_trisolve(self, size: int) -> bool:
+        """Return whether an articulation group uses the tiled triangular solve."""
+        return size in self.trisolve_tiled_sizes
 
     def hinv_jt_chunk_size(self, size: int) -> int | None:
         """Return the tiled H-inverse chunk size for a response group."""
@@ -5194,6 +5215,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             max_constraints=self._articulation_constraint_max,
             max_shared_memory=int(getattr(model.device, "max_shared_memory_per_block", 0)),
             cholesky_kernel=self._cholesky_kernel,
+            trisolve_kernel=self._trisolve_kernel,
             hinv_jt_kernel=self._hinv_jt_kernel,
             small_dof_threshold=self._small_dof_threshold,
             tile_threads=self._tile_threads,
