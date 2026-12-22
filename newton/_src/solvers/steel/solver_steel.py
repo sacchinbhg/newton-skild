@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import copy
 import functools
 import math
+import operator
 import os
 import re
 import warnings
@@ -3233,7 +3235,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                     ``"matrix_free"`` maps to ``"serial"``, and ``"split"``, whose dense Delassus
                     solve was removed, runs ``"serial"``; each emits a
                     :class:`~newton.NewtonDeprecationWarning`.
-            iterations: Number of projected Gauss-Seidel iterations per step.
+            substeps: Integration steps per collision sample. Multiple substeps require distinct input
+                and output states and differentiable=False. External forces persist across the sample.
+            iterations: Number of projected Gauss-Seidel iterations per substep.
             baumgarte: Baumgarte position-correction factor of contact, joint-limit, mimic and
                 loop-closure rows, as a fraction of the position error removed per step. On a loop
                 closure it sets how much of the closure gap each step removes: with a steady drift per
@@ -4514,9 +4518,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._local_d6_warmstart_decay = local_d6_warmstart_decay
         self._parallel_contact_rows = parallel_contact_rows
         self._propagation_grouped_pairs = propagation_grouped_pairs
-        self._substeps = substeps
+        self._substeps = operator.index(substeps)
+        if self._substeps < 1:
+            raise ValueError("substeps must be positive")
+        if self._substeps > 1 and differentiable:
+            raise ValueError("substeps > 1 does not support differentiable=True")
+        self._substep_state = model.state() if self._substeps > 1 else None
         self._temporal_iterations = temporal_iterations
-        if substeps != 1 or temporal_iterations or contact_hertz is not None or contact_damping_ratio != 1.0:
+        if temporal_iterations or contact_hertz is not None or contact_damping_ratio != 1.0:
             raise ValueError("Steel temporal stepping is unavailable")
         if local_d6 != "off" or local_d6_child_trees is not None or local_d6_warmstart_decay != 0.0:
             raise ValueError("Steel local D6 is unavailable")
@@ -13693,6 +13702,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         Returns:
             ``state_out``.
         """
+        if self._substeps > 1 and (
+            state_in is state_out or (self.model.joint_count and state_in.joint_q.ptr == state_out.joint_q.ptr)
+        ):
+            raise ValueError("substeps > 1 requires distinct input and output states")
         if self._collision_pipeline is not None:
             contacts = self._resolve_step_contacts(contacts)
         if self._contact_compliance:
@@ -13744,7 +13757,37 @@ class SolverSteel(SolverBase, CouplingInterface):
             else None
         )
         try:
-            self._advance(state_in, state_out, control, contacts, dt, body_parent_f)
+            if self._substeps == 1:
+                self._advance(state_in, state_out, control, contacts, dt, body_parent_f)
+            else:
+                dt /= self._substeps
+                target = copy.copy(state_out)
+                scratch = copy.copy(self._substep_state)
+                target.body_f = scratch.body_f = state_in.body_f
+                current = state_in
+                reuse_patches = (
+                    self._propagation_active
+                    and not self._has_dense_contact_candidates
+                    and self._contact_gap_gate is None
+                    and self._friction_every_contact
+                    and not self._contact_compliance
+                    and not self._contact_torsion_enabled
+                    and contacts is not None
+                    and contacts._mesh_recovery_contacts is None
+                )
+                for remaining in range(self._substeps, 0, -1):
+                    output = target if remaining % 2 else scratch
+                    self._advance(
+                        current,
+                        output,
+                        control,
+                        contacts,
+                        dt,
+                        body_parent_f if remaining == 1 else None,
+                        batch_input=state_in if reuse_patches else None,
+                        last_substep=remaining == 1,
+                    )
+                    current = output
         except BaseException:
             if self._double_buffer_selected:
                 self._double_buffer_selected = False
@@ -13808,6 +13851,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         contacts: Contacts | None,
         dt: float,
         body_parent_f: wp.array | None,
+        *,
+        batch_input: State | None = None,
+        last_substep: bool = True,
     ) -> State:
         """Run the stages of :meth:`step` after its input checks."""
         if self._vmm_closed:
@@ -14102,7 +14148,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         provider = self._response_provider
         if provider is not None:
             provider.prepare(self, state_in, state_aug, control, contacts, dt)
-        self._stage4_build_rows(state_in, state_aug, control, contacts, dt)
+        self._stage4_build_rows(state_in, state_aug, control, contacts, dt, batch_input=batch_input)
         if body_parent_f is not None and self._preelim_active and self._connect_count:
             wp.launch(
                 _warn_preeliminated_closure_reactions,
@@ -14205,13 +14251,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._runtime_slots:
             preserve_inactive(self, state_in, state_out)
         if self._sleeping is not None:
-            self._sleeping.finish(state_in, state_out, state_aug, dt)
+            self._sleeping.finish(state_in, state_out, state_aug, dt, last_substep)
         if self._ivt_buffers is not None:
             wp.copy(self._ivt_buffers["qd_published"], state_out.joint_qd)
         if body_parent_f is not None and computed_parent_f is not None and body_parent_f.ptr != computed_parent_f.ptr:
             body_parent_f.assign(computed_parent_f)
 
-        if self._friction_anchors_enabled:
+        if self._friction_anchors_enabled and (batch_input is None or last_substep):
+            patch_input = state_in if batch_input is None else batch_input
             if has_contacts:
                 for route, parents, mu, impulses in self._patch_row_arrays():
                     wp.launch(
@@ -14220,7 +14267,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         inputs=[
                             self._vmm_step_contact_count(contacts),
                             self._friction_patches.current,
-                            state_in.body_q,
+                            patch_input.body_q,
                             state_out.body_q,
                             state_out.body_qd,
                             model.body_com,
@@ -14234,18 +14281,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                             parents,
                             mu,
                             impulses,
-                            dt,
+                            dt * self._substeps if batch_input is not None else dt,
                         ],
                         device=model.device,
                     )
                 self._friction_patches.store(
-                    state_in,
+                    patch_input,
                     contacts,
                     contact_count=self._vmm_step_contact_count(contacts) if contacts is not None else None,
                 )
             else:
                 self._friction_patches.previous.valid.zero_()
-        if self._contact_warmstart:
+        if self._contact_warmstart and (batch_input is None or last_substep):
             self._snapshot_warmstart(contacts, dt)
         if self._double_buffered:
             self._clear_double_buffer()
@@ -17471,7 +17518,8 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _patch_row_arrays(self):
         """Yield ``(route, row_parent, row_mu, impulses)`` of each row family that can hold contact rows."""
-        yield 0, self._row_parent, self._row_mu, self._impulses
+        if not self._propagation_active or self._has_dense_contact_candidates:
+            yield 0, self._row_parent, self._row_mu, self._impulses
         if self._mf_contact_rows_possible:
             yield 1, self._mf_row_parent, self._mf_row_mu, self._mf_impulses
         if self._propagation_active:
@@ -17781,7 +17829,14 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._reserve_rows(self._articulation_world_index, self._slot_counter, launch_drives)
 
     def _stage4_build_rows(
-        self, state_in: State, state_aug: State, control: Control, contacts: Contacts | None, dt: float
+        self,
+        state_in: State,
+        state_aug: State,
+        control: Control,
+        contacts: Contacts | None,
+        dt: float,
+        *,
+        batch_input: State | None = None,
     ):
         """Allocate and fill the drive, bilateral, joint-limit, velocity-limit, contact and friction rows.
 
@@ -18262,7 +18317,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     outputs=[recovery_phi],
                     device=model.device,
                 )
-            if self._friction_anchors_enabled:
+            if self._friction_anchors_enabled and (batch_input is None or state_in is batch_input):
                 self._friction_patches.build(
                     model,
                     state_in,
@@ -18281,7 +18336,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     if self._free_rigid_angular_rows
                     else None,
                     recovery_phi=recovery_phi,
-                    dt=dt,
+                    dt=dt * self._substeps if batch_input is not None else dt,
                     contact_count=self._vmm_step_contact_count(contacts),
                     allow_partial_capture=self._vmm_step_clamped,
                     capturing=self._vmm_step_capturing,
