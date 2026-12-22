@@ -1812,6 +1812,14 @@ def _use_mfgs_pair_cache(
     )
 
 
+def _mfgs_torsion_storage(enabled, shape, metadata, residency):
+    """Select shared lists, global lists for batched worlds, or a single-world row scan."""
+    if not enabled:
+        return False, False
+    shared = _use_mfgs_torsion_links(*shape, **metadata, **residency, pair_cache=False)
+    return shared, not shared and residency["world_count"] > 1
+
+
 def _use_mfgs_torsion_links(
     max_constraints: int,
     free_body_constraint_max: int,
@@ -1828,12 +1836,7 @@ def _use_mfgs_torsion_links(
     world_count: int = 0,
     sm_count: int = 0,
 ) -> bool:
-    """Keep the contact-torsion row lists in shared memory when they fit the static shared-memory bound.
-
-    With ``world_count`` and ``sm_count`` the lists also stay in global memory when they would keep worlds from
-    being resident together: the lists then make the worlds queue for SMs in a second wave, which costs far more
-    than their global loads. Otherwise the lists live in global memory, with identical results.
-    """
+    """Use shared torsion lists when they fit without reducing world residency."""
     shape = {
         "shared_metadata": shared_metadata,
         "has_drive_rows": has_drive_rows,
@@ -12495,11 +12498,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 **mfgs_rows,
             }
             mfgs_residency = {"world_count": self._world_count, "sm_count": int(getattr(model.device, "sm_count", 0))}
-            # Shared lists come first; the pair cache is added only if every world stays resident beside them.
-            self._mfgs_torsion_links = self._contact_torsion_enabled and _use_mfgs_torsion_links(
-                *mfgs_shape, **mfgs_metadata, **mfgs_residency, pair_cache=False
+            self._mfgs_torsion_links, global_torsion_links = _mfgs_torsion_storage(
+                self._contact_torsion_enabled, mfgs_shape, mfgs_metadata, mfgs_residency
             )
-            global_torsion_links = self._contact_torsion_enabled and not self._mfgs_torsion_links
             if global_torsion_links and model.device.is_cuda:
                 self._mfgs_torsion_link_rows = wp.empty(
                     (self._world_count, 2 * self._articulation_constraint_max), dtype=wp.int32, device=model.device
@@ -12537,7 +12538,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 articulated_rolling=self._articulated_rolling,
                 pair_cache=self._mfgs_pair_cache,
                 stream_mf_lambda=self._mfgs_stream_mf_lambda,
-                torsion_links=self._contact_torsion_enabled,
+                torsion_links=self._mfgs_torsion_links or global_torsion_links,
                 global_torsion_links=global_torsion_links,
                 nesterov_momentum=self._nesterov_momentum,
                 symmetric_momentum=self._symmetric_momentum,

@@ -4636,13 +4636,25 @@ class TestTorsionSweepLinks(unittest.TestCase):
         # The solver launches this kernel with one warp per block, which sets its tile storage.
         wp.load_module(kernel.module, device=device, block_dim=32)
 
-    def test_large_capacity_keeps_global_links(self):
-        """Keep the lists in global memory past the static limit; the forced-global test above solves with them."""
+    def test_large_capacity_falls_back(self):
+        """Select the scan when the lists exceed the static limit; the forced-fallback test above solves with it."""
         _, solver, *_ = fixture(0.0075, articulation_constraint_max=8192, free_body_constraint_max=512, step=False)
         self.assertFalse(solver._mfgs_torsion_links)
-        self.assertEqual(solver._mfgs_torsion_link_rows.shape, (1, 2 * 8192))
-        self.assertIn("_torsion_links", solver._pgs_solve_mf_gs_kernel.key)
+        self.assertNotIn("_links", solver._pgs_solve_mf_gs_kernel.key)
+
+    def test_batched_global_links_match_scan(self):
+        """Check oversized torsion lists against a dense scan in uneven worlds."""
+        linked, loss, solver = _pad_rollout([1, 2], 8192, device="cuda:0")
+        self.assertFalse(loss.any())
+        self.assertEqual(solver._mfgs_torsion_link_rows.shape, (2, 2 * 8192))
         self.assertTrue(solver._pgs_solve_mf_gs_kernel.key.endswith("_global"))
+        with _scanning_torsion_sweep():
+            scanned, loss, reference = _pad_rollout([1, 2], 8192, device="cuda:0")
+        self.assertFalse(loss.any())
+        self.assertNotIn("_links", reference._pgs_solve_mf_gs_kernel.key)
+        for actual, expected in zip(linked, scanned, strict=True):
+            np.testing.assert_array_equal(actual, expected)
+        np.testing.assert_array_equal(solver._impulses.numpy(), reference._impulses.numpy())
 
     def test_links_take_precedence_over_pair_cache(self):
         """Keep the lists and drop the pair cache when the two do not fit the static limit together."""
@@ -4677,18 +4689,13 @@ _LINK_SOLVER_OPTIONS = {
 
 
 def _global_torsion_links():
-    """Build solvers whose torsion row lists live in global memory, as past the static shared-memory limit."""
-    return patch.object(solver_steel, "_use_mfgs_torsion_links", return_value=False)
+    """Force global lists for the single-world reference fixture."""
+    return patch.object(solver_steel, "_mfgs_torsion_storage", return_value=(False, True))
 
 
 def _scanning_torsion_sweep():
-    """Build solvers whose torsion sweep scans every dense row instead of walking row lists."""
-    build = solver_steel._get_pgs_solve_mf_gs_kernel
-
-    def scan(*args, **kwargs):
-        return build(*args, **{**kwargs, "torsion_links": False, "global_torsion_links": False})
-
-    return patch.object(solver_steel, "_get_pgs_solve_mf_gs_kernel", scan)
+    """Force a dense row scan for the reference fixture."""
+    return patch.object(solver_steel, "_mfgs_torsion_storage", return_value=(False, False))
 
 
 def _link_layouts():
