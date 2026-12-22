@@ -2131,6 +2131,7 @@ class CollisionPipeline:
         shape_pairs_max: int | None = None,
         deterministic: wp.DeterministicMode | None = None,
         convex_face_clip: bool = False,
+        box_face_clip: bool = False,
         contact_matching: Literal["disabled", "latest", "sticky"] = "disabled",
         contact_matching_pos_threshold: float = 0.0005,
         contact_matching_body_frame: bool = False,
@@ -2283,6 +2284,15 @@ class CollisionPipeline:
                 fixed for the pipeline's lifetime. Experimental: the option and
                 its contacts may change without a deprecation period. Cannot be
                 combined with a prebuilt ``narrow_phase``. Defaults to False.
+            box_face_clip: Build box versus box manifolds by clipping one box's
+                incident face against the other box's reference face, keeping up to
+                4 points within the contact gap. The default manifold of a tilted box
+                often keeps only the corner closest to the other box; at large time
+                steps a spinning or tumbling box then turns about that corner and
+                drives its other corners through a thin box in one step. Selected at
+                construction and fixed for the pipeline's lifetime. Experimental: the
+                option and its contacts may change without a deprecation period.
+                Cannot be combined with a prebuilt ``narrow_phase``. Defaults to False.
             narrow_phase: Optional prebuilt narrow phase instance. Must be
                 provided together with a broad phase instance for expert usage.
                 If its voxel-resolution table is omitted, use the model's table.
@@ -2563,6 +2573,11 @@ class CollisionPipeline:
                 raise ValueError(
                     "convex_face_clip cannot be used when narrow_phase is provided; "
                     "construct the NarrowPhase with convex_face_clip=True instead"
+                )
+            if box_face_clip:
+                raise ValueError(
+                    "box_face_clip cannot be used when narrow_phase is provided; "
+                    "construct the NarrowPhase with box_face_clip=True instead"
                 )
             if contact_reduction_hashtable_size_factor != 0.25:
                 raise ValueError(
@@ -3010,6 +3025,7 @@ class CollisionPipeline:
                 has_heightfields=has_heightfields,
                 use_lean_gjk_mpr=use_lean_gjk_mpr,
                 convex_face_clip=convex_face_clip,
+                box_face_clip=box_face_clip,
                 tetrahedron_separation=tetrahedron_separation,
                 warp_shared_pairs=warp_shared_pairs and (split_gjk_mpr or warp_shared_non_plane_pairs),
                 convex_support_acceleration=model._convex_support_lut.shape[0] > 1,
