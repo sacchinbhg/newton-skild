@@ -14608,6 +14608,154 @@ def compute_propagation_effective_mass_and_rhs(
         propagation_row_w[world, i] = row_w
 
 
+@wp.kernel(enable_backward=False)
+def advance_temporal_contacts(
+    counts: wp.array[int],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    ja: wp.array3d[float],
+    jb: wp.array3d[float],
+    twists: wp.array2d[float],
+    types: wp.array2d[int],
+    targets: wp.array2d[float],
+    bounds: wp.array2d[float],
+    impulses: wp.array2d[float],
+    step: int,
+    dt: float,
+    beta: float,
+    speculative: float,
+    gaps: wp.array2d[float],
+    rebound: wp.array2d[float],
+    rhs: wp.array2d[float],
+    weights: wp.array2d[float],
+    spring: wp.array2d[float],
+    total: wp.array2d[float],
+):
+    """Advance separation with the preceding sweep's motion, before applying the next load."""
+    w, i = wp.tid()
+    if i >= counts[w]:
+        return
+    if step == 0:
+        total[w, i] = 0.0
+    else:
+        total[w, i] += impulses[w, i]
+    if types[w, i] != PGS_CONSTRAINT_TYPE_CONTACT:
+        return
+    target = targets[w, i]
+    gap = gaps[w, i]
+    if step == 0:
+        spring[w, i] = weights[w, i]
+    else:
+        speed = propagation_contact_row_dot(ja, jb, twists, w, i, body_a[w, i], body_b[w, i]) - target
+        gap += dt * speed
+        gaps[w, i] = gap
+    rebound[w, i] = 0.0
+    if gap > 0.0:
+        rhs[w, i] = speculative * gap / dt - target
+        weights[w, i] = 1.0
+    else:
+        rhs[w, i] = wp.max(beta * gap / dt, -bounds[w, i]) - target
+        weights[w, i] = spring[w, i]
+
+
+@wp.kernel(enable_backward=False)
+def apply_temporal_restitution(
+    counts: wp.array[int],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    ja: wp.array3d[float],
+    jb: wp.array3d[float],
+    twists: wp.array2d[float],
+    types: wp.array2d[int],
+    targets: wp.array2d[float],
+    dt: float,
+    gaps: wp.array2d[float],
+    rebound_speed: wp.array2d[float],
+    rebound: wp.array2d[float],
+    rhs: wp.array2d[float],
+    weights: wp.array2d[float],
+):
+    """Test impact after distributing the current load, retaining the step-start rebound speed."""
+    w, i = wp.tid()
+    if i >= counts[w] or types[w, i] != PGS_CONSTRAINT_TYPE_CONTACT:
+        return
+    bounce = rebound_speed[w, i]
+    if bounce > 0.0:
+        target = targets[w, i]
+        speed = propagation_contact_row_dot(ja, jb, twists, w, i, body_a[w, i], body_b[w, i]) - target
+        if contact_restitution_fires(gaps[w, i], speed, dt):
+            rebound_speed[w, i] = 0.0
+            rebound[w, i] = -bounce
+            weights[w, i] = 1.0
+            rhs[w, i] = -bounce - target
+
+
+@wp.kernel(enable_backward=False)
+def distribute_free_load(
+    bodies: wp.array[int],
+    owner: wp.array[int],
+    starts: wp.array[int],
+    singles: int,
+    roots: wp.array[int],
+    children: wp.array[int],
+    anchors: wp.array[wp.transform],
+    active: wp.array[int],
+    offsets: wp.array2d[float],
+    initial: wp.array[float],
+    predicted: wp.array[float],
+    fraction: float,
+    twists: wp.array2d[float],
+    velocity: wp.array[float],
+):
+    """Divide the predicted velocity increment of a free rigid assembly among sweeps."""
+    i = wp.tid()
+    body = bodies[i]
+    art = owner[body]
+    if active[art] == 0:
+        return
+    start = starts[art]
+    delta = wp.spatial_vector()
+    for k in range(6):
+        delta[k] = fraction * (predicted[start + k] - initial[start + k])
+    if i < singles:
+        # Single bodies store their twist in generalized coordinates.
+        for k in range(6):
+            twists[body, k] += delta[k]
+            velocity[start + k] += delta[k]
+        return
+
+    # Fixed links store world-space twists at their own centers of mass.
+    # Only the root writes the shared generalized velocity.
+    root = roots[art]
+    if body == children[root]:
+        for k in range(6):
+            velocity[start + k] += delta[k]
+    linear = wp.transform_vector(anchors[root], wp.spatial_top(delta))
+    angular = wp.transform_vector(anchors[root], wp.spatial_bottom(delta))
+    change = linear + wp.cross(angular, _com_edge(offsets, body, children[root]))
+    for k in range(3):
+        twists[body, k] += change[k]
+        twists[body, k + 3] += angular[k]
+
+
+@wp.kernel(enable_backward=False)
+def accumulate_temporal_velocity(velocity: wp.array[float], fraction: float, first: bool, average: wp.array[float]):
+    i = wp.tid()
+    term = fraction * velocity[i]
+    if first:
+        average[i] = term
+    else:
+        average[i] += term
+
+
+@wp.kernel(enable_backward=False)
+def finish_temporal_impulses(counts: wp.array[int], impulses: wp.array2d[float], total: wp.array2d[float]):
+    """Include the final sweep after any velocity relaxation."""
+    w, i = wp.tid()
+    if i < counts[w]:
+        total[w, i] += impulses[w, i]
+
+
 @wp.kernel
 def compute_propagation_velocity_rhs(
     propagation_constraint_count: wp.array[int],

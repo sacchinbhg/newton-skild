@@ -128,6 +128,9 @@ from .implicit_velocity import (
     store_velocity_derivative_correction,
 )
 from .kernels import (
+    accumulate_temporal_velocity,
+    advance_temporal_contacts,
+    apply_temporal_restitution,
     _OVERFLOW_CAUSE_CONTACT_VIEW,
     _OVERFLOW_CAUSE_CONTACTS,
     _OVERFLOW_CAUSE_COUNT,
@@ -262,6 +265,8 @@ from .kernels import (
     compute_propagation_effective_mass_and_rhs,
     compute_propagation_tree_body_response_for_size,
     compute_propagation_velocity_rhs,
+    distribute_free_load,
+    finish_temporal_impulses,
     compute_spatial_inertia,
     compute_velocity_predictor,
     compute_world_contact_velocity_bias,
@@ -3654,6 +3659,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 Keeps joint bias, rebound and speculative contacts independent. Requires positive iterations
                 and excludes explicit regularization and compliance. None keeps the existing contact law.
                 This is a runtime solver setting.
+            temporal_iterations: Experimental contact stepping for frequency-based propagation.
+                Divide the substep among biased sweeps, advancing contact gaps, distributing free-body
+                loads and integrating the mean velocity. Free bodies include floating trees with
+                only fixed descendants. Articulated dynamics keep their substep rate.
+                Requires all contacts on the propagation path, interleaved rows, friction in every
+                sweep and no torsion.
             contact_damping_ratio: Damping ratio of the frequency-based normal spring.
                 Zero gives an undamped spring and one gives critical damping.
                 Non-default values require contact_hertz. This is a runtime solver setting.
@@ -4605,14 +4616,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._substeps > 1 and differentiable:
             raise ValueError("substeps > 1 does not support differentiable=True")
         self._substep_state = model.state() if self._substeps > 1 else None
-        self._temporal_iterations = temporal_iterations
-        if temporal_iterations:
-            raise ValueError("Steel temporal stepping is unavailable")
+        self._temporal_iterations = bool(temporal_iterations)
         if local_d6 != "off" or local_d6_child_trees is not None or local_d6_warmstart_decay != 0.0:
             raise ValueError("Steel local D6 is unavailable")
         if parallel_contact_rows or propagation_grouped_pairs:
             raise ValueError("Steel grouped and parallel contact options are unavailable")
-        self._temporal_steps = 1
         self._local_joints = None
         self._differentiable = bool(differentiable)
         self._differentiable_options = differentiable_options
@@ -5473,6 +5481,19 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._has_dense_contact_candidates = not self._propagation_same_articulation_rows and any(
             count > 1 for count in self._propagation_max_joints.values()
         )
+        if self._temporal_iterations and (
+            self._row_schedule != "interleaved"
+            or not self._propagation_active
+            or self._has_dense_contact_candidates
+            or self._contact_hertz is None
+            or self._contact_torsion_enabled
+            or self._contact_friction_position_iterations != -1
+        ):
+            raise ValueError(
+                "temporal_iterations requires contact_hertz, interleaved rows, propagation for all contacts "
+                "(set propagation_same_articulation_rows=True for trees), friction in every sweep and no torsion"
+            )
+        self._temporal_steps = self._iterations if self._temporal_iterations else 1
         self._setup_limit_rows(model)
         self._predict_in_tile = (
             bool(self._limit_width)
@@ -11242,7 +11263,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._v_out = wp.zeros_like(model.joint_qd)
             self._qd_work = wp.zeros_like(model.joint_qd)
             # Velocity of the position solve, kept while the velocity-only iterations refine v_out.
-            self._v_out_snap = wp.zeros_like(model.joint_qd) if self._velocity_iterations else None
+            snapshot = self._velocity_iterations or self._temporal_steps > 1
+            self._v_out_snap = wp.zeros_like(model.joint_qd) if snapshot else None
             self._parent_wrench_prescale = wp.empty_like(model.joint_qd) if self._enable_joint_velocity_limits else None
         else:
             self._mass_update_mask = None
@@ -14538,7 +14560,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._pack_mf_meta(self._mf_rhs_unbiased)
             freeze_drive_rows = self._velocity_drive_mode == "freeze"
             if self._propagation_active:
-                self._compute_propagation_velocity_pass_rhs(dt)
+                self._compute_propagation_velocity_pass_rhs(dt / self._temporal_steps)
                 self._launch_propagation_solve(
                     self._rhs_unbiased,
                     self._propagation_rhs_unbiased,
@@ -14554,7 +14576,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                     freeze_drive_rows=freeze_drive_rows,
                     velocity_pass=True,
                 )
+        if self._temporal_steps > 1:
+            wp.launch(
+                finish_temporal_impulses,
+                dim=self._propagation_impulses.shape,
+                inputs=[self._propagation_constraint_count, self._propagation_impulses, self._temporal_impulses],
+                device=model.device,
+            )
+        elif self._velocity_iterations:
             wp.copy(self._qd_work, self._v_out_snap)
+        if self._velocity_iterations or self._temporal_steps > 1:
             # Integration can overwrite the input velocity. Reuse the consumed position-solve
             # snapshot for the final acceleration and free-root transport on in-place steps.
             start_qd = state_in.joint_qd
@@ -15612,7 +15643,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._pack_mf_meta(self._mf_rhs)
                 if not self._contact_compliance:
                     self._propagation_setup(state_in, state_aug, dt)
-                if self._contact_warmstart:
+                if self._contact_warmstart and self._temporal_steps == 1:
                     self._apply_propagation_warmstart_velocity(
                         net_row_impulses(self, 2, self._propagation_impulses)
                         if adhesive
@@ -15624,6 +15655,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._iterations,
                     regularize=self._regularization_enabled,
                     friction_start_iteration=friction_start,
+                    temporal_input=state_in.joint_qd if self._temporal_steps > 1 else None,
+                    contact_dt=dt / self._temporal_steps,
                 )
 
             self._run_propagation(solve_propagation)
@@ -16082,7 +16115,8 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _contact_row_impulse_inputs(self) -> list:
         """Return the row arrays ``contact_row_impulses`` reads a contact's solved net impulses from."""
-        impulses = (self._impulses, self._mf_impulses, self._propagation_impulses)
+        propagation = self._temporal_impulses if self._temporal_steps > 1 else self._propagation_impulses
+        impulses = (self._impulses, self._mf_impulses, propagation)
         if self._adhesion_enabled:
             impulses = tuple(net_row_impulses(self, route, family) for route, family in enumerate(impulses))
         return [
@@ -19858,6 +19892,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         joint_parent = model.joint_parent.numpy()
         joint_child = model.joint_child.numpy()
         joint_qd_start = model.joint_qd_start.numpy()
+        rigid_links = []
+        joint_type = model.joint_type.numpy() if self._temporal_iterations and np.any(responding_non_free) else None
         for size in self._size_groups:
             arts = np.flatnonzero(responding_non_free & (plan.response_dof_count == size))
             if arts.size == 0:
@@ -19874,6 +19910,21 @@ class SolverSteel(SolverBase, CouplingInterface):
                 max_joints = max(max_joints, joint_end - joint_start)
                 dof_counts = np.diff(joint_qd_start[joint_start : joint_end + 1])
                 parents = joint_parent[joint_start:joint_end]
+                # A free root with only fixed descendants moves as a single rigid body.
+                if (
+                    joint_type is not None
+                    and joint_type[joint_start] == JointType.FREE
+                    and parents[0] < 0
+                    and not np.any(dof_counts[1:])
+                ):
+                    # Every link must hang from the root through these fixed joints. A link out of
+                    # parent-first order keeps the tree path.
+                    attached = {int(joint_child[joint_start])}
+                    for parent, child in zip(parents[1:], joint_child[joint_start + 1 : joint_end], strict=True):
+                        if int(parent) in attached:
+                            attached.add(int(child))
+                    if len(attached) == joint_end - joint_start:
+                        rigid_links.extend(joint_child[joint_start:joint_end])
                 if np.any(dof_counts > 1):
                     single_dof = False
                 # Multi-DOF shape: joints of at most 6 DOFs in parent-before-child order, every non-world
@@ -19927,6 +19978,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             # once, where the colored sweep visits it, instead of per row. Kernel override "contact_units" forces them
             # on or off; by default _allocate_propagation_buffers decides.
             self._contact_units_request = self._kernel_overrides.get("contact_units")
+
+        self._temporal_load_bodies = self._free_rigid_body_indices
+        if rigid_links:
+            bodies = np.concatenate((plan.response_free_rigid_body_indices, rigid_links))
+            self._temporal_load_bodies = wp.array(bodies, dtype=int, device=model.device)
 
         # Bodies of responding articulations, per solve world: the capacity of the body list.
         world_body_count = np.zeros(max(self._world_count, 1), dtype=np.int64)
@@ -20105,10 +20161,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_target_velocity = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
         self._propagation_row_rebound_velocity = wp.zeros(scalar_shape, dtype=wp.float32, device=device)
         self._propagation_row_max_depenetration_velocity = wp.zeros(scalar_shape, dtype=wp.float32, device=device)
-        # Rebound bias of each row, kept for the velocity-only iterations.
-        # Only the velocity-only iterations read a contact's frozen rebound target.
+        track_rebound = self._velocity_iterations or self._temporal_steps > 1
         self._propagation_restitution_bias = wp.zeros(
-            (worlds, rows) if self._velocity_iterations else (1, 1), dtype=wp.float32, device=device
+            (worlds, rows) if track_rebound else (1, 1), dtype=wp.float32, device=device
         )
         # Loop closures always read their row weight (a rod closure's softness), so they keep the full buffer.
         self._propagation_row_w = wp.ones(
@@ -20117,8 +20172,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=device,
         )
         self._propagation_rhs_unbiased = wp.zeros(
-            (worlds, rows) if self._velocity_iterations else (1, 1), dtype=wp.float32, device=device
+            (worlds, rows) if track_rebound else (1, 1), dtype=wp.float32, device=device
         )
+        self._temporal_impulses = wp.empty_like(self._propagation_impulses) if self._temporal_steps > 1 else None
         if self._contact_warmstart:
             self._ws_prev_propagation_impulses = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
             self._ws_prev_propagation_row_type = wp.full(layout_shape, -1, dtype=wp.int32, device=device)
@@ -22286,6 +22342,80 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=self.model.device,
         )
 
+    def _begin_temporal_sweep(self, initial: wp.array, dt: float, iteration: int) -> None:
+        """Reuse the prepared Jacobians and the preceding sweep's contact impulses."""
+        model = self.model
+        rows = [
+            self._propagation_constraint_count,
+            self._propagation_body_a,
+            self._propagation_body_b,
+            self._propagation_J_a,
+            self._propagation_J_b,
+            self._propagation_body_qd,
+            self._propagation_row_type,
+            self._propagation_target_velocity,
+        ]
+        wp.launch(
+            advance_temporal_contacts,
+            dim=self._propagation_impulses.shape,
+            inputs=[
+                *rows,
+                self._propagation_row_max_depenetration_velocity,
+                self._propagation_impulses,
+                iteration,
+                dt,
+                self._contact_beta,
+                self._contact_speculative_scale,
+                self._propagation_phi,
+                self._propagation_restitution_bias,
+                self._propagation_rhs,
+                self._propagation_row_w,
+                self._propagation_rhs_unbiased,
+                self._temporal_impulses,
+            ],
+            device=model.device,
+        )
+        if len(self._temporal_load_bodies):
+            # The initial prediction already contains the full substep load.
+            wp.launch(
+                distribute_free_load,
+                dim=len(self._temporal_load_bodies),
+                inputs=[
+                    self._temporal_load_bodies,
+                    self._body_to_articulation,
+                    self._articulation_dof_start,
+                    self._free_rigid_body_count,
+                    model.articulation_start,
+                    model.joint_child,
+                    model.joint_X_p,
+                    self._dynamics_art_active,
+                    self._propagation_body_com_rel,
+                    initial,
+                    self._v_hat,
+                    1.0 / self._temporal_steps - float(iteration == 0),
+                    self._propagation_body_qd,
+                    self._v_out,
+                ],
+                device=model.device,
+            )
+        if self._enable_restitution:
+            wp.launch(
+                apply_temporal_restitution,
+                dim=self._propagation_impulses.shape,
+                inputs=[
+                    *rows,
+                    dt,
+                    self._propagation_phi,
+                    self._propagation_row_rebound_velocity,
+                    self._propagation_restitution_bias,
+                    self._propagation_rhs,
+                    self._propagation_row_w,
+                ],
+                device=model.device,
+            )
+        if iteration or self._contact_warmstart:
+            self._apply_propagation_warmstart_velocity(self._propagation_impulses)
+
     def _launch_propagation_solve(
         self,
         rhs: wp.array,
@@ -22296,6 +22426,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         freeze_drive_rows: bool = False,
         friction_start_iteration: int = 0,
         iteration_offset: int = 0,
+        temporal_input: wp.array | None = None,
+        contact_dt: float = 0.0,
     ) -> None:
         """Run the projected Gauss-Seidel iterations of the propagation response.
 
@@ -22324,6 +22456,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 "freeze_drive_rows": freeze_drive_rows,
                 "friction_start_iteration": friction_start_iteration,
                 "iteration_offset": iteration_offset,
+                "temporal_input": temporal_input,
+                "contact_dt": contact_dt,
             }
 
             def branch(active):
@@ -22355,6 +22489,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             freeze_drive_rows=freeze_drive_rows,
             friction_start_iteration=friction_start_iteration,
             iteration_offset=iteration_offset,
+            temporal_input=temporal_input,
+            contact_dt=contact_dt,
         )
 
     def _propagation_solve_path(
@@ -22367,6 +22503,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         freeze_drive_rows: bool = False,
         friction_start_iteration: int = 0,
         iteration_offset: int = 0,
+        temporal_input: wp.array | None = None,
+        contact_dt: float = 0.0,
     ) -> None:
         """The propagation iterations themselves (see :meth:`_launch_propagation_solve`); with
         ``_propagation_block_branch`` set they run the pinch blocks after each tree pass."""
@@ -22416,6 +22554,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._momentum_t.fill_(1.0)
             wp.copy(self._momentum_prev, self._propagation_impulses)
         for iteration in range(iteration_offset, iteration_offset + iterations):
+            if temporal_input is not None:
+                self._begin_temporal_sweep(temporal_input, contact_dt, iteration)
             local_iter = iteration - iteration_offset
             transition = iteration == friction_start_iteration
             sym_transition = transition or (local_iter > 0 and iteration - 1 == friction_start_iteration)
@@ -22451,7 +22591,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 phase(4, iteration_offset=iteration)
             self._propagation_refresh_twists(force=refresh_forced, first=iteration == iteration_offset)
             self._snapshot_propagation_cache_twists()
-            every = self._propagation_interval
+            every = 1 if temporal_input is not None else self._propagation_interval
             if momentum and (every == 1 or (iteration - iteration_offset) % every == 0):
                 # The impulses a propagation block of sweeps starts from: the momentum's restart test reads them.
                 wp.copy(self._momentum_start, self._propagation_impulses)
@@ -22614,6 +22754,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
             if has_velocity_limits and not contact_then_internal:
                 phase(5, iteration_offset=iteration)
+            if temporal_input is not None:
+                wp.launch(
+                    accumulate_temporal_velocity,
+                    dim=model.joint_dof_count,
+                    inputs=[self._v_out, 1.0 / iterations, iteration == 0, self._qd_work],
+                    device=model.device,
+                )
         if contact_then_internal and (has_internal_rows or has_velocity_limits):
             phase(2, iterations, iteration_offset=iteration_offset)
 
@@ -22795,7 +22942,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         It runs one block per world, so it is on only while the worlds fit one block per SM.
         """
         self._latency_fused = False
-        if self._parallel_limits or self._compact_velocity_limits or self._vmm_mf_enabled:
+        if self._temporal_steps > 1 or self._parallel_limits or self._compact_velocity_limits or self._vmm_mf_enabled:
             return
         if not (
             model.device.is_cuda
