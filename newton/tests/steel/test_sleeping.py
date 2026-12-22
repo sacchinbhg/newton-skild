@@ -2630,7 +2630,7 @@ def test_colored_propagation_overflow_vetoes_sleep(test, device):
         scene = _Heap(device, propagation_constraint_max=240, warn_constraint_overflow=False)
         clean = wp.zeros_like(scene.solver.constraint_overflow)
 
-        def veto_without_overflow(kernel, dim, inputs=None, *args, scene=scene, clean=clean, **kwargs):
+        def veto_without_overflow(kernel, dim, inputs=(), *args, scene=scene, clean=clean, **kwargs):
             if kernel in (module._veto_unsafe_islands, module._quiet_components):
                 inputs = [clean if value is scene.solver.constraint_overflow else value for value in inputs]
             return launch(kernel, dim, inputs, *args, **kwargs)
