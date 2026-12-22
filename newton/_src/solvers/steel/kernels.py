@@ -2431,31 +2431,47 @@ def _tree_warp_sync():
     """Order dependent tree levels within one complete CUDA warp."""
 
 
+@wp.func
+def _tree_band_slot(bands: wp.array[wp.vec4i], block: int, lane: int):
+    """Return a lane's launch row, its lane within the row's articulation, the band's width and
+    level count, and whether the row exists.
+
+    Each band row holds its first warp, the end of its launch rows, its width and its level count.
+    """
+    band = int(0)
+    while band + 1 < bands.shape[0] and block >= bands[band + 1][0]:
+        band += 1
+    first = int(0)
+    if band > 0:
+        first = bands[band - 1][1]
+    entry = bands[band]
+    lanes = entry[2]
+    row = first + (block - entry[0]) * (32 // lanes) + lane // lanes
+    return row, lane % lanes, lanes, entry[3], row < entry[1]
+
+
 @cache
-def _get_tree_fk_kernel(lanes: int, mode: str):
+def _get_tree_fk_kernel(mode: str):
     """Build a cooperative traversal of independent tree branches.
 
-    Each articulation is assigned ``lanes`` threads of a warp. Its branches are
+    Each articulation is assigned its band width in threads of a warp. Its branches are
     grouped into levels; the branches of one level run in parallel and levels are
     separated by a warp barrier. The per-joint mathematics is the serial kernels'.
 
     ``mode`` ``"id"`` evaluates poses and the inverse-dynamics bias with the
-    :func:`eval_rigid_fk_id` signature after the six schedule arguments;
+    :func:`eval_rigid_fk_id` signature after the five schedule arguments;
     ``"public"`` publishes ``body_q`` / ``body_qd`` like :func:`newton.eval_fk`.
     Launch complete 32-thread warps.
     """
-    if lanes not in (1, 2, 4, 8, 16, 32):
-        raise ValueError("Tree traversal lanes must be a power of two between 1 and 32")
     if mode not in ("id", "public"):
         raise ValueError(f"Unknown tree traversal mode: {mode}")
-    module = _steel_module(f"{__name__}.tree_fk_{mode}_{lanes}")
+    module = _steel_module(f"{__name__}.tree_fk_{mode}")
 
     if mode == "public":
 
         @wp.kernel(module=module, enable_backward=False)
         def tree_fk_public(
-            group_count: int,
-            max_levels: int,
+            bands: wp.array[wp.vec4i],
             art_indices: wp.array[int],
             level_offsets: wp.array2d[int],
             segment_offsets: wp.array[int],
@@ -2482,9 +2498,7 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
             body_qd: wp.array[wp.spatial_vector],
         ):
             block, lane = wp.tid()
-            group = block * (32 // lanes) + lane // lanes
-            local = lane % lanes
-            active = group < group_count
+            group, local, lanes, max_levels, active = _tree_band_slot(bands, block, lane)
             if active:
                 active = articulation_active[art_indices[group]] != 0
             for level in range(max_levels):
@@ -2519,15 +2533,14 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
                             )
                         segment += lanes
                 # Inactive groups still participate in every full-warp barrier.
-                if wp.static(lanes > 1):
+                if lanes > 1:
                     _tree_warp_sync()
 
         return tree_fk_public
 
     @wp.kernel(module=module, enable_backward=False)
     def tree_fk_id(
-        group_count: int,
-        max_levels: int,
+        bands: wp.array[wp.vec4i],
         art_indices: wp.array[int],
         level_offsets: wp.array2d[int],
         segment_offsets: wp.array[int],
@@ -2567,9 +2580,7 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
         body_a_s: wp.array[wp.spatial_vector],
     ):
         block, lane = wp.tid()
-        group = block * (32 // lanes) + lane // lanes
-        local = lane % lanes
-        active = group < group_count
+        group, local, lanes, max_levels, active = _tree_band_slot(bands, block, lane)
         articulation = int(0)
         if active:
             articulation = art_indices[group]
@@ -2605,7 +2616,7 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
                     if root_body >= 0:
                         origin = wp.transform_point(body_q[root_body], body_com[root_body])
                 articulation_origin[articulation] = origin
-        if wp.static(lanes > 1):
+        if lanes > 1:
             _tree_warp_sync()
 
         origin = wp.vec3()
@@ -2686,7 +2697,7 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
                         )
                     segment += lanes
             # Inactive groups still participate in every full-warp barrier.
-            if wp.static(lanes > 1):
+            if lanes > 1:
                 _tree_warp_sync()
 
     return tree_fk_id
@@ -2995,20 +3006,17 @@ def eval_rigid_tau(
 
 
 @cache
-def _get_tree_tau_kernel(lanes: int):
+def _get_tree_tau_kernel():
     """Build the cooperative backward pass of :func:`eval_rigid_tau` over independent branches.
 
     Branch wrenches are reduced without atomics; the immediate children of a branch are
     summed in descending joint order, the order of the serial pass.
     """
-    if lanes not in (1, 2, 4, 8, 16, 32):
-        raise ValueError("Tree traversal lanes must be a power of two between 1 and 32")
-    module = _steel_module(f"{__name__}.tree_tau_{lanes}")
+    module = _steel_module(f"{__name__}.tree_tau")
 
     @wp.kernel(module=module, enable_backward=False)
     def tree_tau(
-        group_count: int,
-        max_levels: int,
+        bands: wp.array[wp.vec4i],
         art_indices: wp.array[int],
         level_offsets: wp.array2d[int],
         segment_offsets: wp.array[int],
@@ -3040,9 +3048,7 @@ def _get_tree_tau_kernel(lanes: int):
         segment_net: wp.array[wp.spatial_vector],
     ):
         block, lane = wp.tid()
-        group = block * (32 // lanes) + lane // lanes
-        local = lane % lanes
-        active = group < group_count
+        group, local, lanes, max_levels, active = _tree_band_slot(bands, block, lane)
         if active:
             active = articulation_active[art_indices[group]] != 0
         for reverse_level in range(max_levels):
@@ -3091,7 +3097,7 @@ def _get_tree_tau_kernel(lanes: int):
                     segment_net[segment] = f_s
                     segment += lanes
             # Inactive groups still participate in every full-warp barrier.
-            if wp.static(lanes > 1):
+            if lanes > 1:
                 _tree_warp_sync()
 
     return tree_tau

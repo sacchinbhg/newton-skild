@@ -970,10 +970,7 @@ def _solver(model, *, enabled, velocity_limits=False, **options):
         assert solver._tree_plan is not None
     else:
         assert solver._tree_plan is None
-        if "substeps" in options:
-            assert solver._tree_net_wrench is None
-        else:
-            assert solver._tree_net_wrenches == ()
+        assert solver._tree_net_wrench is None
     solver._prepare_augmented_state(model.state())
     return solver
 

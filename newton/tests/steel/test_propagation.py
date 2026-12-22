@@ -3474,7 +3474,7 @@ def test_serial_selection_skips_tree_setup(test, device):
                 solver = SolverSteel(model, **options)
             build.assert_not_called()
             test.assertIsNone(solver._tree_plan)
-            test.assertEqual(solver._tree_net_wrenches, ())
+            test.assertIsNone(solver._tree_net_wrench)
             test.assertEqual(solver._tree_composite_launches, ())
             state = model.state()
             solver._prepare_augmented_state(state)
@@ -3512,11 +3512,11 @@ def test_explicit_parallel_preserves_eligibility_fallback(test, device):
     build.assert_called_once()
     test.assertIsNotNone(solver._tree_plan)
     test.assertTrue(any(group.lanes > 1 for group in solver._tree_plan.groups))
-    test.assertEqual(len(solver._tree_net_wrenches), len(solver._tree_plan.groups))
+    test.assertEqual(solver._tree_net_wrench.shape[0], solver._tree_plan.segment_offsets.shape[0] - 1)
     model = _build_model(device, chain=True)[0]
     solver = SolverSteel(model, enable_joint_limits=False, parallel_tree=True)
     test.assertIsNone(solver._tree_plan)
-    test.assertEqual(solver._tree_net_wrenches, ())
+    test.assertIsNone(solver._tree_net_wrench)
 
 
 def test_large_world_explicit_parallel_preserves_eligibility_fallback(test, device):
@@ -3561,8 +3561,8 @@ def test_backward_torques_with_live_forces_and_passive_terms(test, device):
                     state.body_f.assign(wrench)
                     controls[index].joint_f.assign(seed * (1.0 + force_phase))
                     solver._joint_tau.fill_(-123.25)
-                    for scratch in solver._tree_net_wrenches:
-                        scratch.fill_(-123.25)
+                    if solver._tree_net_wrench is not None:
+                        solver._tree_net_wrench.fill_(-123.25)
                     solver._stage1_joint_tau(state, solver, following[index], controls[index], 1.0 / 240.0)
                 for name in ("_body_ft_s", "_joint_tau", "_aug_row_counts", "_aug_row_dof_index", "_aug_row_K"):
                     np.testing.assert_allclose(

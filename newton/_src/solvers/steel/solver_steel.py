@@ -1624,16 +1624,59 @@ class _SteelTreeGroup:
     """Child segments in descending joint order, the summation order of the serial backward pass."""
 
 
+def _tree_bands(lanes: np.ndarray, levels: np.ndarray) -> tuple[np.ndarray, int]:
+    """Return the warp bands of plan rows ordered by traversal width, and the launch's warp count.
+
+    ``lanes`` and ``levels`` give each row's traversal width and level count, nondecreasing in
+    width. Each band row holds the first warp of a width, the end of its rows, the width and the
+    band's level count, so every warp serves rows of one width.
+    """
+    bands = []
+    warps = 0
+    for width in np.unique(lanes):
+        rows = np.flatnonzero(lanes == width)
+        bands.append((warps, rows[-1] + 1, width, levels[rows].max()))
+        warps += -(-len(rows) * int(width) // 32)
+    return np.array(bands, dtype=np.int32).reshape(-1, 4), warps
+
+
 @dataclass(frozen=True)
 class _SteelTreePlan:
     """Schedule the independent branches of each articulation tree in parallel.
 
     Unary chains are compressed into single-lane segments when that does not lengthen the
     schedule. Only topology is stored; frames, velocities and inertias stay live inputs.
+    Plan rows are ordered by traversal width; one launch serves every width, warp by warp
+    (see :func:`_tree_bands`).
     """
 
+    articulation_count: int
+    """Number of plan rows, one per articulation."""
+    max_levels: int
+    """Level count of the deepest tree; shorter trees have empty levels."""
+    lanes: np.ndarray
+    """Threads per articulation of each row, a power of two."""
+    levels: np.ndarray
+    """Level count of each row's tree."""
+    bands: wp.array[wp.vec4i]
+    """Warp bands of all rows (see :func:`_tree_bands`)."""
+    warps: int
+    """Warps of a launch over all rows."""
+    articulations: wp.array[int]
+    """Global articulation index of each row."""
+    level_offsets: wp.array2d[int]
+    """Segment offsets per row and level, shape [articulation_count, max_levels + 1]."""
+    segment_offsets: wp.array[int]
+    """Offsets into :attr:`segment_joints` of each segment (a unary chain or a single joint)."""
+    segment_joints: wp.array[int]
+    """Global joint indices, ordered from each segment's parent to its child."""
+    child_offsets: wp.array[int]
+    """Offsets into :attr:`child_segments` of each segment."""
+    child_segments: wp.array[int]
+    """Child segments in descending joint order, the summation order of the serial backward pass."""
+
     groups: tuple[_SteelTreeGroup, ...]
-    """Groups with independent traversal widths and level tables."""
+    """Width-specific views for specialized factor and shared-memory kernels."""
 
     @classmethod
     def build(cls, model: Model, articulation_joint_end: np.ndarray) -> "_SteelTreePlan | None":
@@ -1691,43 +1734,70 @@ class _SteelTreePlan:
         # A non-identity FK order needs the plan even without branches: the serial passes assume it.
         if not has_branches and model._fk_joint_order is None:
             return None
+        trees = [tree for lanes in sorted(grouped) for tree in grouped[lanes]]
+        max_levels = max(len(template["level_counts"]) for _, template in trees)
+        offsets = np.empty((len(trees), max_levels + 1), dtype=np.int32)
+        segment_offsets, joints = [np.zeros(1, dtype=np.int64)], []
+        child_offsets, child_segments = [np.zeros(1, dtype=np.int64)], []
+        segment_base = joint_base = child_base = 0
+        for row, (art, template) in enumerate(trees):
+            level_counts = np.zeros(max_levels, dtype=np.int64)
+            level_counts[: len(template["level_counts"])] = template["level_counts"]
+            offsets[row, 0] = segment_base
+            offsets[row, 1:] = segment_base + np.cumsum(level_counts)
+            joints.append(order[template["segment_joints"] + starts[art]])
+            segment_offsets.append(template["segment_offsets"][1:] + joint_base)
+            child_segments.append(template["child_segments"] + segment_base)
+            child_offsets.append(template["child_offsets"][1:] + child_base)
+            segment_base += len(template["segment_offsets"]) - 1
+            joint_base += len(template["segment_joints"])
+            child_base += len(template["child_segments"])
+
+        def device_array(parts):
+            return wp.array(np.concatenate(parts).astype(np.int32), dtype=wp.int32, device=model.device)
+
+        lanes = np.array([template["lanes"] for _, template in trees], dtype=np.int32)
+        levels = np.array([len(template["level_counts"]) for _, template in trees], dtype=np.int32)
+        bands, warps = _tree_bands(lanes, levels)
+        articulations = wp.array([art for art, _ in trees], dtype=wp.int32, device=model.device)
+        level_offsets = wp.array(offsets, dtype=wp.int32, device=model.device)
+        segments = device_array(segment_offsets)
+        joint_ids = device_array(joints)
+        children_start = device_array(child_offsets)
+        children_ids = device_array(child_segments)
         groups = []
-        for lanes, trees in sorted(grouped.items()):
-            max_levels = max(len(template["level_counts"]) for _, template in trees)
-            offsets = np.empty((len(trees), max_levels + 1), dtype=np.int32)
-            segment_offsets, joints = [np.zeros(1, dtype=np.int64)], []
-            child_offsets, child_segments = [np.zeros(1, dtype=np.int64)], []
-            segment_base = joint_base = child_base = 0
-            for row, (art, template) in enumerate(trees):
-                level_counts = np.zeros(max_levels, dtype=np.int64)
-                level_counts[: len(template["level_counts"])] = template["level_counts"]
-                offsets[row, 0] = segment_base
-                offsets[row, 1:] = segment_base + np.cumsum(level_counts)
-                joints.append(order[template["segment_joints"] + starts[art]])
-                segment_offsets.append(template["segment_offsets"][1:] + joint_base)
-                child_segments.append(template["child_segments"] + segment_base)
-                child_offsets.append(template["child_offsets"][1:] + child_base)
-                segment_base += len(template["segment_offsets"]) - 1
-                joint_base += len(template["segment_joints"])
-                child_base += len(template["child_segments"])
-
-            def device_array(parts):
-                return wp.array(np.concatenate(parts).astype(np.int32), dtype=wp.int32, device=model.device)
-
+        first = 0
+        for _, end, width, depth in bands:
+            stop = int(end)
             groups.append(
                 _SteelTreeGroup(
-                    lanes=lanes,
-                    articulation_count=len(trees),
-                    max_levels=max_levels,
-                    articulations=wp.array([art for art, _ in trees], dtype=wp.int32, device=model.device),
-                    level_offsets=wp.array(offsets, dtype=wp.int32, device=model.device),
-                    segment_offsets=device_array(segment_offsets),
-                    segment_joints=device_array(joints),
-                    child_offsets=device_array(child_offsets),
-                    child_segments=device_array(child_segments),
+                    int(width),
+                    stop - first,
+                    int(depth),
+                    articulations[first:stop],
+                    level_offsets[first:stop],
+                    segments,
+                    joint_ids,
+                    children_start,
+                    children_ids,
                 )
             )
-        return cls(tuple(groups))
+            first = stop
+        return cls(
+            articulation_count=len(trees),
+            max_levels=max_levels,
+            lanes=lanes,
+            levels=levels,
+            bands=wp.array(bands, dtype=wp.vec4i, device=model.device),
+            warps=warps,
+            articulations=articulations,
+            level_offsets=level_offsets,
+            segment_offsets=segments,
+            segment_joints=joint_ids,
+            child_offsets=children_start,
+            child_segments=children_ids,
+            groups=tuple(groups),
+        )
 
     @staticmethod
     def _template(relative_parents: np.ndarray) -> dict:
@@ -5434,13 +5504,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             if (self._parallel_tree or model._fk_joint_order is not None) and model.device.is_cuda
             else None
         )
-        self._tree_net_wrenches = (
-            tuple(
-                wp.empty(group.segment_offsets.shape[0] - 1, dtype=wp.spatial_vector, device=model.device)
-                for group in self._tree_plan.groups
-            )
+        self._tree_net_wrench = (
+            wp.empty(self._tree_plan.segment_offsets.shape[0] - 1, dtype=wp.spatial_vector, device=model.device)
             if self._tree_plan is not None
-            else ()
+            else None
         )
         # The cooperative drive pass splits each articulation's joints into chunks of its lanes.
         self._tree_max_joints = ()
@@ -16635,53 +16702,49 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
 
     def _launch_tree_fk(self, mode: str, inputs: list, outputs: list) -> None:
-        """Run one cooperative tree traversal per traversal width."""
-        for group in self._tree_plan.groups:
-            per_warp = 32 // group.lanes
-            wp.launch(
-                _get_tree_fk_kernel(group.lanes, mode),
-                dim=((group.articulation_count + per_warp - 1) // per_warp, 32),
-                inputs=[
-                    group.articulation_count,
-                    group.max_levels,
-                    group.articulations,
-                    group.level_offsets,
-                    group.segment_offsets,
-                    group.segment_joints,
-                    *inputs,
-                ],
-                outputs=outputs,
-                block_dim=32,
-                device=self.model.device,
-            )
+        """Run the cooperative tree traversal of every articulation in the plan."""
+        plan = self._tree_plan
+        wp.launch(
+            _get_tree_fk_kernel(mode),
+            dim=(plan.warps, 32),
+            inputs=[
+                plan.bands,
+                plan.articulations,
+                plan.level_offsets,
+                plan.segment_offsets,
+                plan.segment_joints,
+                *inputs,
+            ],
+            outputs=outputs,
+            block_dim=32,
+            device=self.model.device,
+        )
 
     def _launch_tree_tau(self, tau_inputs: list, state_aug: State) -> None:
         """Run the inverse-dynamics backward pass over independent branches."""
         # tau_inputs follows the eval_rigid_tau signature after the joint range arrays:
         # joint_type, joint_parent, joint_child, joint_articulation, ...
         joint_type, _joint_parent, *rest = tau_inputs
-        for group, net_wrench in zip(self._tree_plan.groups, self._tree_net_wrenches, strict=True):
-            per_warp = 32 // group.lanes
-            wp.launch(
-                _get_tree_tau_kernel(group.lanes),
-                dim=((group.articulation_count + per_warp - 1) // per_warp, 32),
-                inputs=[
-                    group.articulation_count,
-                    group.max_levels,
-                    group.articulations,
-                    group.level_offsets,
-                    group.segment_offsets,
-                    group.segment_joints,
-                    group.child_offsets,
-                    group.child_segments,
-                    joint_type,
-                    *rest,
-                    self._dynamics_art_active,
-                ],
-                outputs=[state_aug._body_ft_s, state_aug._joint_tau, net_wrench],
-                block_dim=32,
-                device=self.model.device,
-            )
+        plan = self._tree_plan
+        wp.launch(
+            _get_tree_tau_kernel(),
+            dim=(plan.warps, 32),
+            inputs=[
+                plan.bands,
+                plan.articulations,
+                plan.level_offsets,
+                plan.segment_offsets,
+                plan.segment_joints,
+                plan.child_offsets,
+                plan.child_segments,
+                joint_type,
+                *rest,
+                self._dynamics_art_active,
+            ],
+            outputs=[state_aug._body_ft_s, state_aug._joint_tau, self._tree_net_wrench],
+            block_dim=32,
+            device=self.model.device,
+        )
 
     def _serial_block_dim(self, thread_count: int) -> int:
         """Return the block size of a launch of ``thread_count`` serial articulation walks."""
