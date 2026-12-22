@@ -556,8 +556,9 @@ def test_restore_carries_kinematics_into_either_state(test, device):
 
 
 def test_masked_restore_rejects_shared_history(test, device):
-    """A masked restore of contact history, which every world shares, raises instead of mixing worlds."""
-    sim = _Sim(_contact_scene(device), WARM, {"contact_matching": "latest"})
+    """A masked restore of mass factors kept between refreshes, which every world shares, raises."""
+    options, pipeline_options, _scene = CONTACT_CONFIGS["mass_interval"]
+    sim = _Sim(_contact_scene(device), options, pipeline_options)
     sim.run(5)
     history = sim.solver.step_history(sim.pipeline)
     test.assertFalse(history.world_maskable)
@@ -565,6 +566,333 @@ def test_masked_restore_rejects_shared_history(test, device):
     mask = wp.zeros(WORLDS + 1, dtype=wp.bool, device=device)
     with test.assertRaisesRegex(ValueError, "world-local"):
         sim.solver.restore_step_history(history, world_mask=mask)
+    # Contact history alone merges per world.
+    sim = _Sim(_contact_scene(device), WARM, LATEST)
+    sim.run(5)
+    history = sim.solver.step_history(sim.pipeline)
+    test.assertTrue(history.world_maskable)
+    sim.solver.save_step_history(history)
+    mask = wp.array([False, True, False, True], dtype=wp.bool, device=device)
+    with test.assertRaisesRegex(ValueError, "global entry"):
+        sim.solver.restore_step_history(history, world_mask=mask)
+
+
+# Contact configurations whose history splits by world: no mass factors kept between refreshes, matching on
+# sorted contacts, the full friction-patch history.
+BRANCH_CONFIGS = {
+    name: config
+    for name, config in CONTACT_CONFIGS.items()
+    if name in ("warm_start_anchors", "sticky_torsion", "sticky_report", "colored_propagation")
+}
+BRANCH_WORLDS = 4
+# Revolute targets [rad] before and after the branch step, per world; world 2 branches from world 1.
+SOURCE_TARGET, OTHER_TARGET, BRANCH_TARGET = 0.5, 0.1, -0.3
+
+
+def _set_arm_targets(sim, per_world):
+    model = sim.model
+    joint_type = model.joint_type.numpy()
+    starts = model.joint_q_start.numpy()
+    coord_world = np.repeat(model.joint_world.numpy(), np.diff(starts))
+    revolute = np.repeat(joint_type, np.diff(starts)) == newton.JointType.REVOLUTE
+    targets = model.joint_target_q.numpy().copy()
+    for world, value in enumerate(per_world):
+        targets[revolute & (coord_world == world)] = value
+    sim.control.joint_target_q.assign(targets)
+
+
+def _copy_world_rows(state, source, target, rows):
+    """Write the source world's rows of each state array into the target world's rows."""
+    for name, array in _state_arrays(state).items():
+        values = array.numpy()
+        values[rows[name] == target] = values[rows[name] == source]
+        array.assign(values)
+
+
+def _branch_outputs(model, config, branch, steps=8, warmup=24, capture=False):
+    """World 2 runs other actions, then takes world 1's state (and history with ``branch="history"``).
+
+    With ``capture``, the steps after the branch replay two-step CUDA graphs captured before it, and with
+    ``branch="captured"`` the restore replays a graph too.
+    """
+    options, pipeline_options, scene = config
+    sim = _Sim(model, options, pipeline_options, observables=scene.get("observables", False))
+    history = sim.solver.step_history(sim.pipeline)
+    # The reference gives world 2 world 1's actions from the start.
+    prefix = [SOURCE_TARGET, SOURCE_TARGET, SOURCE_TARGET if branch == "replay" else OTHER_TARGET, OTHER_TARGET]
+    _set_arm_targets(sim, prefix)
+    sim.run(warmup)
+    graph = None
+    if capture:
+        with wp.ScopedCapture(device=model.device) as scoped:
+            sim.step()
+            sim.step()
+        graph = scoped.graph
+        sim.tick = warmup
+    if branch != "replay":
+        sim.solver.save_step_history(history, state=sim.state_in)
+        _copy_world_rows(sim.state_in, 1, 2, _state_rows(model))
+        if branch == "history":
+            source = np.array([-1, -1, 1, -1], dtype=np.int32)
+            sim.solver.restore_step_history(history, state=sim.state_in, world_source=source)
+        elif branch == "captured":
+            # A first restore that keeps every world allocates the work buffers outside the capture.
+            keep = wp.full(BRANCH_WORLDS, -1, dtype=wp.int32, device=model.device)
+            sim.solver.restore_step_history(history, state=sim.state_in, world_source=keep)
+            source = wp.array([-1, -1, 1, -1], dtype=wp.int32, device=model.device)
+            with wp.ScopedCapture(device=model.device) as scoped:
+                sim.solver.restore_step_history(history, state=sim.state_in, world_source=source)
+            wp.capture_launch(scoped.graph)
+    _set_arm_targets(sim, [SOURCE_TARGET, SOURCE_TARGET, BRANCH_TARGET, OTHER_TARGET])
+    if graph is None:
+        return _outputs(sim, steps)
+    outputs = []
+    for _ in range(steps // 2):
+        wp.capture_launch(graph)
+        outputs.append(_read_state(sim.state_in))
+    return outputs
+
+
+def test_world_source_branches_like_replay(test, device):
+    """A world given another world's state and history follows the full replay of that world's actions bit for bit.
+
+    The branched world then takes its own actions, and the other worlds keep their trajectories exactly.
+    """
+    model = None
+    for name, config in BRANCH_CONFIGS.items():
+        with test.subTest(name):
+            scene = config[2]
+            if scene.get("torsion") and not wp.get_device(device).is_cuda:
+                continue
+            model = _contact_scene(device, BRANCH_WORLDS, torsion=scene.get("torsion", False))
+            reference = _branch_outputs(model, config, "replay")
+            branched = _branch_outputs(model, config, "history")
+            for expected, actual in zip(reference, branched, strict=True):
+                for array, values in actual.items():
+                    np.testing.assert_array_equal(values, expected[array])
+            # The state alone does not branch: world 2 keeps its own contact history.
+            state_only = _branch_outputs(model, config, "state")
+            rows = _state_rows(model)
+            test.assertFalse(
+                all(
+                    np.array_equal(values[rows[array] == 2], expected[array][rows[array] == 2])
+                    for expected, actual in zip(reference, state_only, strict=True)
+                    for array, values in actual.items()
+                )
+            )
+
+
+def test_world_source_swaps_worlds(test, device):
+    """Two worlds exchange state and history and continue each other's runs bit for bit."""
+    model = _contact_scene(device, BRANCH_WORLDS)
+    rows = _state_rows(model)
+    options, pipeline_options, _scene = CONTACT_CONFIGS["sticky_report"]
+    swapped = [SOURCE_TARGET, OTHER_TARGET, SOURCE_TARGET, OTHER_TARGET]
+    reference = _Sim(model, options, pipeline_options)
+    _set_arm_targets(reference, swapped)
+    reference.run(24)
+    expected = _outputs(reference, 6)
+
+    sim = _Sim(model, options, pipeline_options)
+    _set_arm_targets(sim, [SOURCE_TARGET, SOURCE_TARGET, OTHER_TARGET, OTHER_TARGET])
+    sim.run(24)
+    history = sim.solver.step_history(sim.pipeline)
+    sim.solver.save_step_history(history, state=sim.state_in)
+    for name, array in _state_arrays(sim.state_in).items():
+        values = array.numpy()
+        one, two = values[rows[name] == 1].copy(), values[rows[name] == 2].copy()
+        values[rows[name] == 1], values[rows[name] == 2] = two, one
+        array.assign(values)
+    sim.solver.restore_step_history(history, state=sim.state_in, world_source=np.array([-1, 2, 1, -1]))
+    _set_arm_targets(sim, swapped)
+    for want, got in zip(expected, _outputs(sim, 6), strict=True):
+        for name, values in got.items():
+            np.testing.assert_array_equal(values, want[name])
+
+
+def test_world_source_under_graph_capture(test, device):
+    """A branch replays exactly with the steps, and the restore itself, captured in CUDA graphs.
+
+    Graphs of the steps captured before an eager restore stay valid. A restore from a device ``world_source`` on
+    worlds of one layout can be captured once an eager one has allocated its work buffers.
+    """
+    model = _contact_scene(device, BRANCH_WORLDS)
+    config = BRANCH_CONFIGS["sticky_report"]
+    reference = _branch_outputs(model, config, "replay", capture=True)
+    for branch in ("history", "captured"):
+        with test.subTest(branch):
+            branched = _branch_outputs(model, config, branch, capture=True)
+            for expected, actual in zip(reference, branched, strict=True):
+                for array, values in actual.items():
+                    np.testing.assert_array_equal(values, expected[array])
+    sim = _Sim(model, WARM, LATEST)
+    sim.run(2)
+    history = sim.solver.step_history(sim.pipeline)
+    sim.solver.save_step_history(history)
+    source = np.array([-1, -1, 1, -1], dtype=np.int32)
+    with wp.ScopedCapture(device=device):
+        with test.assertRaisesRegex(RuntimeError, "outside graph capture"):
+            sim.solver.restore_step_history(history, world_source=wp.array(source, dtype=wp.int32, device=device))
+    sim.solver.restore_step_history(history, world_source=source)
+    with wp.ScopedCapture(device=device):
+        with test.assertRaisesRegex(RuntimeError, "device array"):
+            sim.solver.restore_step_history(history, world_source=source)
+
+
+def test_world_source_restores_contact_history_of_selected_worlds(test, device):
+    """Restoring one world's saved history with contacts replays it while the other worlds continue undisturbed."""
+    model = _contact_scene(device, BRANCH_WORLDS)
+    rows = _state_rows(model)
+    options, pipeline_options, _scene = CONTACT_CONFIGS["sticky_report"]
+    targets = [SOURCE_TARGET, OTHER_TARGET, SOURCE_TARGET, OTHER_TARGET]
+    original = _Sim(model, options, pipeline_options)
+    _set_arm_targets(original, targets)
+    original.run(20)
+    replayed = _outputs(original, 6)
+
+    sim = _Sim(model, options, pipeline_options)
+    _set_arm_targets(sim, targets)
+    sim.run(20)
+    history = sim.solver.step_history(sim.pipeline)
+    sim.solver.save_step_history(history, state=sim.state_in)
+    saved = _read_state(sim.state_in)
+    sim.run(5)
+    live = sim.solver.step_history(sim.pipeline)
+    sim.solver.save_step_history(live, state=sim.state_in)
+    continued = sim.save_state()
+    following = _outputs(sim, 6)
+
+    # Back to the continued point, then world 1 alone goes back to the first save.
+    for selection in ("world_source", "world_mask"):
+        with test.subTest(selection):
+            sim.load_state(continued)
+            sim.solver.restore_step_history(live, state=sim.state_in)
+            for name, array in _state_arrays(sim.state_in).items():
+                merged = array.numpy()
+                merged[rows[name] == 1] = saved[name][rows[name] == 1]
+                array.assign(merged)
+            if selection == "world_source":
+                source = wp.array([-1, 1, -1, -1], dtype=wp.int32, device=device)
+                sim.solver.restore_step_history(history, state=sim.state_in, world_source=source)
+            else:
+                mask = wp.array([False, True, False, False, False], dtype=wp.bool, device=device)
+                sim.solver.restore_step_history(history, state=sim.state_in, world_mask=mask)
+            for own, other, current in zip(replayed, following, _outputs(sim, 6), strict=True):
+                for name, values in current.items():
+                    selected = rows[name] == 1
+                    np.testing.assert_array_equal(values[selected], own[name][selected])
+                    np.testing.assert_array_equal(values[~selected], other[name][~selected])
+
+
+def test_world_source_rejects_unsplittable_history(test, device):
+    """World sources that cannot be merged per world raise before writing anything."""
+    model = _contact_scene(device, BRANCH_WORLDS)
+    source = np.array([-1, -1, 1, -1], dtype=np.int32)
+    sim = _Sim(model, WARM, LATEST)
+    sim.run(3)
+    history = sim.solver.step_history(sim.pipeline)
+    sim.solver.save_step_history(history)
+    mask = wp.zeros(BRANCH_WORLDS + 1, dtype=wp.bool, device=device)
+    with test.assertRaisesRegex(ValueError, "not both"):
+        sim.solver.restore_step_history(history, world_mask=mask, world_source=source)
+    with test.assertRaisesRegex(ValueError, "one entry per world"):
+        sim.solver.restore_step_history(history, world_source=source[:3])
+    with test.assertRaisesRegex(ValueError, "past world_count"):
+        sim.solver.restore_step_history(history, world_source=np.array([-1, -1, 4, -1]))
+    unpiped = sim.solver.step_history()
+    sim.solver.save_step_history(unpiped)
+    with test.assertRaisesRegex(ValueError, "collision pipeline"):
+        sim.solver.restore_step_history(unpiped, world_source=source)
+    cases = {
+        "solver-wide": CONTACT_CONFIGS["mass_interval"],
+        "full friction-patch history": CONTACT_CONFIGS["compact_patches"],
+    }
+    for message, (options, pipeline_options, _scene) in cases.items():
+        with test.subTest(message):
+            sim = _Sim(model, options, pipeline_options)
+            sim.run(3)
+            history = sim.solver.step_history(sim.pipeline)
+            sim.solver.save_step_history(history)
+            with test.assertRaisesRegex(ValueError, message):
+                sim.solver.restore_step_history(history, world_source=source)
+    # Matching by keys leaves the contacts unsorted (only without run-to-run determinism).
+    pipeline = newton.CollisionPipeline(model, contact_matching="latest", contact_matching_sort="keys")
+    solver = SolverSteel(model, **WARM)
+    state, contacts = model.state(), pipeline.contacts()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    pipeline.collide(state, contacts)
+    solver.step(state, model.state(), model.control(), contacts, DT)
+    history = solver.step_history(pipeline)
+    solver.save_step_history(history)
+    with test.assertRaisesRegex(ValueError, "contact_matching_sort"):
+        solver.restore_step_history(history, world_source=source)
+    # Worlds with different contents do not pair.
+    builder = newton.ModelBuilder()
+    SolverSteel.register_custom_attributes(builder)
+    for boxes in (1, 2):
+        builder.begin_world()
+        for box in range(boxes):
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.2 * box, 0.1), wp.quat_identity()))
+            builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
+        builder.end_world()
+    builder.add_ground_plane()
+    sim = _Sim(builder.finalize(device=device), WARM, LATEST)
+    sim.run(3)
+    history = sim.solver.step_history(sim.pipeline)
+    sim.solver.save_step_history(history)
+    with test.assertRaisesRegex(ValueError, "different numbers"):
+        sim.solver.restore_step_history(history, world_source=np.array([-1, 0], dtype=np.int32))
+    # Same counts, but the second shape sits on the other body.
+    builder = newton.ModelBuilder()
+    SolverSteel.register_custom_attributes(builder)
+    for extra in (0, 1):
+        builder.begin_world()
+        bodies = [
+            builder.add_body(xform=wp.transform(wp.vec3(0.3 * index, 0.0, 0.1), wp.quat_identity()))
+            for index in range(2)
+        ]
+        for body in bodies:
+            builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
+        builder.add_shape_sphere(bodies[extra], radius=0.03)
+        builder.end_world()
+    builder.add_ground_plane()
+    sim = _Sim(builder.finalize(device=device), WARM, LATEST)
+    sim.run(3)
+    history = sim.solver.step_history(sim.pipeline)
+    sim.solver.save_step_history(history)
+    with test.assertRaisesRegex(ValueError, "other ranks"):
+        sim.solver.restore_step_history(history, world_source=np.array([-1, 0], dtype=np.int32))
+
+
+def test_world_source_rejects_contact_overflow(test, device):
+    """A merged contact frame past the contact capacity raises and leaves the live history as it was."""
+    builder = newton.ModelBuilder()
+    SolverSteel.register_custom_attributes(builder)
+    for height in (0.0, 1.0):
+        # World 1's boxes are still falling, so world 0 holds every contact.
+        builder.begin_world()
+        for level in range(2):
+            body = builder.add_body(
+                xform=wp.transform(wp.vec3(0.0, 0.0, 0.0501 + 0.1 * level + height), wp.quat_identity())
+            )
+            builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
+        builder.end_world()
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    sim = _Sim(model, WARM, LATEST)
+    sim.run(5)
+    count = int(sim.contacts.rigid_contact_count.numpy()[0])
+    # World 0 holds more contacts than world 1 (whose boxes touch only each other), so a copy of world 0's
+    # contacts in world 1 does not fit.
+    model.rigid_contact_max = count
+    sim = _Sim(model, WARM, LATEST)
+    sim.run(5)
+    test.assertEqual(int(sim.contacts.rigid_contact_count.numpy()[0]), count)
+    history = sim.solver.step_history(sim.pipeline)
+    sim.solver.save_step_history(history)
+    with test.assertRaisesRegex(ValueError, "past the capacity"):
+        sim.solver.restore_step_history(history, world_source=np.array([-1, 0], dtype=np.int32))
+    test.assertEqual(sim.solver.step_history_mismatches(history), {})
 
 
 def test_masked_restore_maps_global_closures(test, device):
@@ -886,6 +1214,7 @@ for _fn in (
     test_restore_replays_articulated_scenes,
     test_restore_replays_virtual_memory_patches,
     test_restore_replays_under_graph_capture,
+    test_world_source_under_graph_capture,
     test_restore_carries_kinematics_into_either_state,
     test_capture_rejects_host_buffer_parity,
 ):
@@ -897,6 +1226,11 @@ for _fn in (
     test_masked_restore_selects_worlds,
     test_masked_restore_rejects_shared_history,
     test_masked_restore_maps_global_closures,
+    test_world_source_branches_like_replay,
+    test_world_source_swaps_worlds,
+    test_world_source_restores_contact_history_of_selected_worlds,
+    test_world_source_rejects_unsplittable_history,
+    test_world_source_rejects_contact_overflow,
     test_closed_solver_rejects_history,
     test_restore_undoes_resets,
     test_restore_replays_patch_frames,
