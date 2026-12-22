@@ -1413,6 +1413,30 @@ class TestSteelLocalD6(unittest.TestCase):
 
 
 class TestSteelRuntimeMembership(unittest.TestCase):
+    def test_reinsert_refreshes_only_the_returning_tree(self):
+        """Rebuild the inserted tree at its assigned pose while its neighbor stays on cadence."""
+        for device in ("cpu", "cuda:0") if wp.get_cuda_device_count() else ("cpu",):
+            with self.subTest(device=device):
+                builder = newton.ModelBuilder()
+                for _ in range(2):
+                    body = builder.add_link()
+                    builder.add_shape_sphere(body, radius=0.1)
+                    builder.add_articulation([builder.add_joint_prismatic(-1, body, axis=newton.Axis.X)])
+                model = builder.finalize(device=device)
+                solver = SolverSteel(model, update_mass_matrix_interval=4, reuse_kinematics=True)
+                before, after = model.state(), model.state()
+                solver.step(before, after, None, None, 0.01)
+                active = wp.array([False, True], dtype=bool, device=device)
+                solver.set_articulation_activity(after, active)
+                solver.step(after, before, None, None, 0.01)
+                before.joint_q.assign(np.array([2.0, 0.0], dtype=np.float32))
+                active.fill_(True)
+                solver.set_articulation_activity(before, active)
+                self.assertEqual(before.body_q.numpy()[0, 0], 2.0)
+                solver.step(before, after, None, None, 0.01)
+                np.testing.assert_array_equal(solver._mass_update_mask.numpy(), [1, 0])
+                np.testing.assert_array_equal(solver._mass_update_phase.numpy(), [1, 3])
+
     def test_removed_joint_rows(self):
         """Reserve the only row for the active drive or limit, including after reinsertion."""
         for device in ("cpu", "cuda:0") if wp.get_cuda_device_count() else ("cpu",):
