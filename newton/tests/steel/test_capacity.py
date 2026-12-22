@@ -1304,19 +1304,18 @@ def test_uneven_limit_budgets(test, device):
     velocity = initial.joint_qd.numpy()
     velocity[dofs] = 1.0
     initial.joint_qd.assign(velocity)
+    options = {
+        "solve_mode": "colored" if model.device.is_cuda else "serial",
+        "articulated_contact_response": "propagation",
+        "enable_joint_limits": True,
+        "joint_limit_activation_gap": 0.01,
+        "row_watermark": True,
+        "warn_constraint_overflow": False,
+        "cfm": 0.0,
+    }
     results = []
     for budget in (None, 128, 127):
-        solver = SolverSteel(
-            model,
-            solve_mode="colored" if model.device.is_cuda else "serial",
-            articulated_contact_response="propagation",
-            enable_joint_limits=True,
-            joint_limit_activation_gap=0.01,
-            row_watermark=True,
-            warn_constraint_overflow=False,
-            cfm=0.0,
-            articulation_constraint_max=budget,
-        )
+        solver = SolverSteel(model, articulation_constraint_max=budget, **options)
         out = model.state()
         solver.step(initial, out, None, None, 0.01)
         short = int(budget == 127)
@@ -1330,6 +1329,12 @@ def test_uneven_limit_budgets(test, device):
         results.append((out.joint_q.numpy(), out.joint_qd.numpy()))
     for auto, exact in zip(results[0], results[1], strict=True):
         np.testing.assert_array_equal(auto, exact)
+
+    with kernel_overrides({"mass_solve": "articulated_body"}):
+        solver = SolverSteel(model, **options)
+    solver.step(initial, out, None, None, 0.01)
+    solver.check_constraint_capacity()
+    np.testing.assert_allclose(out.joint_qd.numpy(), results[0][1], atol=2e-5)
 
 
 class TestSteelRowWatermark(unittest.TestCase):

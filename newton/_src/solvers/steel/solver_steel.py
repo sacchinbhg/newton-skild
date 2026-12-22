@@ -9682,6 +9682,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if (
             self._parallel_limits
             and self._propagation_only_sizes
+            and self._mass_solve == "cholesky"
             and not self._has_dense_contact_candidates
             and not self._enable_joint_velocity_limits
             and not model.requires_grad
