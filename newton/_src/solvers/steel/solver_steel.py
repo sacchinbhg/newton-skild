@@ -541,6 +541,57 @@ _SUPPORTED_JOINT_TYPES = (
 )
 
 
+@functools.lru_cache(maxsize=128)
+def _frequency_weights(
+    hertz: float, dt: float, iterations: int, relax: int, damping_ratio: float, substeps: int
+) -> tuple[float, float]:
+    """Limit the bias retained across sweeps using the slow-mode stability bound."""
+    if not math.isfinite(dt) or dt <= 0.0:
+        raise ValueError("contact_hertz requires a finite positive timestep")
+    # All internal steps share the contact sample. Correcting stale geometry
+    # too quickly can inject energy on curved surfaces. Limit the spring to
+    # two cycles per sample, in addition to the per-substep Nyquist bound.
+    lo, hi = 0.0, min(math.pi, 4.0 * math.pi / substeps, 2.0 * math.pi * hertz * dt)
+    damping = 2.0 * damping_ratio
+    x = hi
+    for _ in range(55):
+        a = x * (damping + x)
+        retained = (a / (1.0 + a)) ** iterations
+        # Multiply the slow-mode bound by a to avoid division for zero damping.
+        if x * x * retained <= a * (1.0 - retained) + relax:
+            lo = x
+            if lo == hi:
+                break
+        else:
+            hi = x
+        x = 0.5 * (lo + hi)
+    if lo == 0.0:
+        return 0.0, 0.0
+    a = lo * (damping + lo)
+    return lo / (damping + lo), a / (1.0 + a)
+
+
+@wp.kernel
+def _set_frequency_bias(
+    counts: wp.array[int],
+    capacity: int,
+    gaps: wp.array2d[float],
+    types: wp.array2d[int],
+    targets: wp.array2d[float],
+    bounds: wp.array2d[float],
+    beta: float,
+    dt: float,
+    rhs: wp.array2d[float],
+):
+    """Replace only closed normal biases, leaving joint limits and equalities intact."""
+    tid = wp.tid()
+    world, row = tid // capacity, tid % capacity
+    if row < counts[world] and types[world, row] == PGS_CONSTRAINT_TYPE_CONTACT:
+        gap = gaps[world, row]
+        if gap <= 0.0:
+            rhs[world, row] = wp.max(beta * gap / dt, -bounds[world, row]) - targets[world, row]
+
+
 def _serial_launch_block_dim(thread_count: int, sm_count: int) -> int:
     """Return the block size of a launch whose threads each run a serial articulation walk.
 
@@ -3597,6 +3648,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 table drops the highest keys first: the last worlds lose their history before the
                 first, and the budget is global rather than per world. Requires
                 ``friction_history_compact``.
+            contact_hertz: Experimental upper bound on contact frequency [Hz].
+                Applies to closed fixed-normal contacts. Caps frequency by the timestep,
+                sweep count and twice the outer step rate when sharing contacts across substeps.
+                Keeps joint bias, rebound and speculative contacts independent. Requires positive iterations
+                and excludes explicit regularization and compliance. None keeps the existing contact law.
+                This is a runtime solver setting.
+            contact_damping_ratio: Damping ratio of the frequency-based normal spring.
+                Zero gives an undamped spring and one gives critical damping.
+                Non-default values require contact_hertz. This is a runtime solver setting.
             contact_regularization: Dimensionless regularization ``g`` of penetrating
                 contact rows (``friction_mode="fixed_normal"`` only).
                 Each iteration moves a row's impulse toward the rigid solution
@@ -4533,8 +4593,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._contact_torsion_device = bool(contact_torsion_device)
         self._compliance = None
         super().__init__(model, collision_pipeline=collision_pipeline)
-        self._contact_damping_ratio = contact_damping_ratio
-        self._contact_hertz = contact_hertz
         self._contact_surface_normal_velocity = bool(contact_surface_normal_velocity)
         self._local_d6 = local_d6
         self._local_d6_child_trees = local_d6_child_trees
@@ -4548,7 +4606,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise ValueError("substeps > 1 does not support differentiable=True")
         self._substep_state = model.state() if self._substeps > 1 else None
         self._temporal_iterations = temporal_iterations
-        if temporal_iterations or contact_hertz is not None or contact_damping_ratio != 1.0:
+        if temporal_iterations:
             raise ValueError("Steel temporal stepping is unavailable")
         if local_d6 != "off" or local_d6_child_trees is not None or local_d6_warmstart_decay != 0.0:
             raise ValueError("Steel local D6 is unavailable")
@@ -4784,7 +4842,20 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Kernels use the float32 weight w = 1 / (1 + g). Values too small to change w
         # are the exact rigid update.
         self._contact_w = float(np.float32(1.0 / (1.0 + self._contact_regularization)))
-        self._regularization_enabled = self._contact_w < 1.0
+        self._contact_hertz = _optional_finite_non_negative("contact_hertz", contact_hertz)
+        self._contact_damping_ratio = _finite_non_negative("contact_damping_ratio", contact_damping_ratio)
+        if self._contact_damping_ratio > np.finfo(np.float32).max.item():
+            raise ValueError("contact_damping_ratio must fit in float32")
+        if self._contact_hertz is None and self._contact_damping_ratio != 1.0:
+            raise ValueError("contact_damping_ratio requires contact_hertz")
+        if self._contact_hertz is not None:
+            if not self._contact_hertz or not self._iterations:
+                raise ValueError("contact_hertz and iterations must be positive for frequency-based contacts")
+            if self._contact_regularization or self._contact_compliance or friction_mode != "fixed_normal":
+                raise ValueError(
+                    "contact_hertz requires fixed_normal friction without contact_regularization or contact_compliance"
+                )
+        self._regularization_enabled = self._contact_w < 1.0 or self._contact_hertz is not None
         # The coupled friction modes solve each contact row with its friction pair on the rigid law.
         if self._regularization_enabled and friction_mode != "fixed_normal":
             raise ValueError(f"contact_regularization > 0 requires friction_mode='fixed_normal', got {friction_mode!r}")
@@ -14012,6 +14083,16 @@ class SolverSteel(SolverBase, CouplingInterface):
             else None
         )
         try:
+            if self._contact_hertz is not None:
+                self._contact_beta, self._contact_w = _frequency_weights(
+                    self._contact_hertz,
+                    dt / self._substeps / self._temporal_steps,
+                    self._iterations // self._temporal_steps,
+                    # Intermediate temporal sweeps see no velocity-only relaxation.
+                    self._velocity_iterations if self._temporal_steps == 1 else 0,
+                    self._contact_damping_ratio,
+                    self._substeps * self._temporal_steps,
+                )
             if self._substeps == 1:
                 self._advance(state_in, state_out, control, contacts, dt, body_parent_f)
             else:
@@ -15282,6 +15363,23 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._diag, self._rhs, self._row_w, self._impulses],
             device=model.device,
         )
+        if self._contact_hertz is not None:
+            wp.launch(
+                _set_frequency_bias,
+                dim=self._world_count * self._articulation_constraint_max,
+                inputs=[
+                    self._constraint_count,
+                    self._articulation_constraint_max,
+                    self._phi,
+                    self._row_type,
+                    self._target_velocity,
+                    self._row_max_depenetration_velocity,
+                    self._contact_beta,
+                    dt,
+                ],
+                outputs=[self._rhs],
+                device=model.device,
+            )
         if self._has_drive_rows and not (self._closure_ds_active and self._closure_ds_sweep):
             # "sweep": the drive rows' unit responses include the mechanism's J K^-1 J^T, which the direct solve
             # adds to the diagonal later; the descriptors are formed there (_launch_ds_regular_sweep).
@@ -19520,7 +19618,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._v_hat,
                 self._mf_row_max_depenetration_velocity,
                 self._cfm,
-                self._baumgarte,
+                self._baumgarte if self._contact_hertz is None else self._contact_beta,
                 self._contact_w,
                 dt,
                 self._contact_speculative_scale,
@@ -21479,7 +21577,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._propagation_body_qd,
                 self._propagation_row_max_depenetration_velocity,
                 self._cfm,
-                self._baumgarte,
+                self._baumgarte if self._contact_hertz is None else self._contact_beta,
                 self._contact_w,
                 dt,
                 self._contact_speculative_scale,
