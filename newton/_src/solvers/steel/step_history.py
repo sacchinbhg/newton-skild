@@ -344,6 +344,8 @@ def _history_buffers(solver: SolverSteel):
         yield "mass_update_phase", attrgetter("_mass_update_phase"), _ROWS_ARTICULATION, None
         yield "mass_update_requested", attrgetter("_mass_update_requested"), _ROWS_ARTICULATION, None
     if solver._contact_warmstart and solver._world_count:
+        if solver._support_warmstart_active:
+            yield "warm_start.prev_support_impulses", attrgetter("_ws_prev_support_impulses"), _ROWS_CONTACT, None
         families = [""]
         if solver._mf_rows_possible:
             families.append("mf_")
