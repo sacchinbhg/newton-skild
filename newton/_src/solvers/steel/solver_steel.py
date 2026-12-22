@@ -20954,6 +20954,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._contact_unit_response,
                     recovery_phi,
                     self._rigid_body_max_depenetration_velocity,
+                    reuse_rows,
                 ],
                 outputs=[
                     self._propagation_body_a,

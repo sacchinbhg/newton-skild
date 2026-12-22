@@ -13082,6 +13082,7 @@ def build_propagation_contact_rows(
     contact_unit_response: wp.array[int],
     recovery_phi: wp.array[float],
     rigid_body_max_depenetration_velocity: wp.array[float],
+    reuse_rows: bool,
     # outputs
     propagation_body_a: wp.array2d[int],
     propagation_body_b: wp.array2d[int],
@@ -13236,12 +13237,12 @@ def build_propagation_contact_rows(
                     propagation_J_b[world, row, 3 + k] = -ang_b[k]
             propagation_body_a[world, row] = response_body_a
             propagation_body_b[world, row] = response_body_b
-            if propagation_row_mu.shape[1] > 1:
+            if not reuse_rows and propagation_row_mu.shape[1] > 1:
                 propagation_row_mu[world, row] = mu
             # Without per-row gaps (every row a contact unit's) the unit keeps its normal row's.
             per_row = propagation_phi.shape[1] > 1
             # Without per-row layouts (every row a contact unit's) the types and parents are implied.
-            per_layout = propagation_row_type.shape[1] > 1
+            per_layout = not reuse_rows and propagation_row_type.shape[1] > 1
             if row_offset == 0:
                 if per_layout:
                     propagation_row_type[world, row] = PGS_CONSTRAINT_TYPE_CONTACT
