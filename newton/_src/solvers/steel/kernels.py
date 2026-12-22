@@ -4756,7 +4756,7 @@ def _gyro_skew(v: wp.vec3):
 
 
 @wp.func
-def _gyroscopic_velocity(inertia: wp.mat33, effective_inertia: wp.mat33, omega: wp.vec3, predicted: wp.vec3, dt: float):
+def _gyroscopic_step(inertia: wp.mat33, effective_inertia: wp.mat33, omega: wp.vec3, predicted: wp.vec3, dt: float):
     """Replace the explicit gyroscopic kick with energy-preserving Cayley updates.
 
     Every solve has the form ``(A-S) w = (A+S) u``, with symmetric positive
@@ -4764,6 +4764,12 @@ def _gyroscopic_velocity(inertia: wp.mat33, effective_inertia: wp.mat33, omega: 
     of fixed-point convergence. Updating S from the midpoint approximates
     implicit midpoint without an unconverged Newton step injecting energy.
     External torque remains in u; only the gyroscopic kick is replaced.
+
+    Also returns the body-frame rotation of the step: the product of each
+    microstep's Cayley rotation ``(0.5 * h * w_mid, 1)`` at its midpoint
+    angular velocity, unnormalized. Turning the body by it carries the
+    end-of-step angular momentum back onto the start-of-step one (see
+    ``free_rigid_rotation="midpoint"``).
     """
     scale = wp.max(effective_inertia[0, 0], wp.max(effective_inertia[1, 1], effective_inertia[2, 2]))
     a = effective_inertia / scale
@@ -4777,6 +4783,7 @@ def _gyroscopic_velocity(inertia: wp.mat33, effective_inertia: wp.mat33, omega: 
     microsteps = wp.int32(wp.clamp(wp.ceil(2.0 * wp.abs(dt) * speed_bound), 1.0, 32.0))
     h = dt / float(microsteps)
     w = u
+    turn = wp.quat_identity()
     for _ in range(microsteps):
         u = w
         energy = wp.dot(u, a * u)
@@ -4787,6 +4794,15 @@ def _gyroscopic_velocity(inertia: wp.mat33, effective_inertia: wp.mat33, omega: 
             w = candidate
             if wp.dot(delta, a * delta) <= 1.0e-12 * energy:
                 break
+        half = (0.25 * h) * (u + w)
+        turn = turn * wp.quat(half[0], half[1], half[2], 1.0)
+    return w, turn
+
+
+@wp.func
+def _gyroscopic_velocity(inertia: wp.mat33, effective_inertia: wp.mat33, omega: wp.vec3, predicted: wp.vec3, dt: float):
+    """The end-of-step angular velocity of :func:`_gyroscopic_step`."""
+    w, _turn = _gyroscopic_step(inertia, effective_inertia, omega, predicted, dt)
     return w
 
 
@@ -4830,10 +4846,26 @@ def apply_free_root_velocity_corrections(
     joint_qd: wp.array[float],
     dt: float,
     joint_active: wp.array[int],
+    midpoint_rotation: int,
     v_hat: wp.array[float],
+    midpoint_offset: wp.array[wp.vec3],
+    midpoint_frame: wp.array[wp.quat],
+    midpoint_inertia: wp.array[wp.mat33],
+    midpoint_velocity: wp.array[wp.vec3],
 ):
-    """Fuse free-root transport with the isolated rigid-body gyroscopic update."""
+    """Fuse free-root transport with the isolated rigid-body gyroscopic update.
+
+    With ``midpoint_rotation`` nonzero the body turns by the step's midpoint rotation instead of
+    its end-of-step angular velocity (``free_rigid_rotation="midpoint"``). The predicted velocity
+    is then expressed in the turned frame, and the root records what
+    :func:`apply_free_root_midpoint_rotation` needs after the solve: the angular velocity to add to
+    the solved one in the orientation update, the turned frame (zero when the body takes the
+    end-of-step update), its body-frame inertia and the predicted angular velocity.
+    """
     root_index = wp.tid()
+    if midpoint_rotation != 0:
+        midpoint_offset[root_index] = wp.vec3(0.0)
+        midpoint_frame[root_index] = wp.quat(0.0, 0.0, 0.0, 0.0)
     if joint_active[free_root_joint_indices[root_index]] == 0:
         return
     d = _active_free_root_dof_start(free_root_joint_indices, joint_qd_start, kinematic_joint_mask, root_index)
@@ -4886,9 +4918,149 @@ def apply_free_root_velocity_corrections(
     effective = wp.transpose(basis) * (lower * wp.transpose(lower)) * basis
     omega = wp.quat_rotate_inv(rotation, w)
     predicted = wp.quat_rotate_inv(rotation, predicted_world)
-    corrected = wp.quat_rotate(rotation, _gyroscopic_velocity(inertia, effective, omega, predicted, dt))
+    if midpoint_rotation == 0:
+        corrected = wp.quat_rotate(rotation, _gyroscopic_velocity(inertia, effective, omega, predicted, dt))
+        for k in range(3):
+            v_hat[d + 3 + k] = corrected[k]
+        return
+    body_velocity, turn = _gyroscopic_step(inertia, effective, omega, predicted, dt)
+    # q and -q are one rotation; the integrator's Cayley quaternion (0.5 * dt * w, 1) needs a
+    # positive scalar part. Near a half turn per step it cannot represent the turn: keep the
+    # end-of-step update.
+    if turn[3] < 0.0:
+        turn = -turn
+    if turn[3] <= 1.0e-3 * wp.length(turn):
+        corrected = wp.quat_rotate(rotation, body_velocity)
+        for k in range(3):
+            v_hat[d + 3 + k] = corrected[k]
+        return
+    # The turn carries the end-of-step body angular momentum back onto the start-of-step one, so
+    # the world angular momentum is unchanged. The end-of-step velocity lives in the turned frame,
+    # and the integrator's update with dt * w_turn reproduces the turn exactly.
+    turned = rotation * wp.normalize(turn)
+    corrected = wp.quat_rotate(turned, body_velocity)
+    w_turn = (2.0 / dt) * wp.quat_rotate(rotation, wp.vec3(turn[0], turn[1], turn[2]) / turn[3])
     for k in range(3):
         v_hat[d + 3 + k] = corrected[k]
+    midpoint_offset[root_index] = w_turn - corrected
+    midpoint_frame[root_index] = turned
+    midpoint_inertia[root_index] = effective
+    midpoint_velocity[root_index] = corrected
+
+
+@wp.kernel
+def apply_free_root_midpoint_rotation(
+    free_root_joint_indices: wp.array[int],
+    joint_q_start: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_child: wp.array[int],
+    kinematic_joint_mask: wp.array[int],
+    body_com: wp.array[wp.vec3],
+    joint_X_c: wp.array[wp.transform],
+    free_root_rotation: wp.array[wp.quat],
+    midpoint_offset: wp.array[wp.vec3],
+    midpoint_frame: wp.array[wp.quat],
+    midpoint_inertia: wp.array[wp.mat33],
+    midpoint_velocity: wp.array[wp.vec3],
+    joint_q: wp.array[float],
+    joint_qd: wp.array[float],
+    joint_qdd: wp.array[float],
+    velocity: wp.array[float],
+    dt: float,
+    joint_active: wp.array[int],
+    joint_q_new: wp.array[float],
+    joint_qd_new: wp.array[float],
+    published_correction: wp.array[wp.vec3],
+):
+    """Turn a free root by its midpoint rotation and publish the angular velocity of its momentum.
+
+    The orientation is re-integrated with the solved angular velocity plus the turn's offset; the
+    center of mass keeps the position the integrator gave it. The constraint impulses change the
+    world angular momentum by ``H dw`` (``H`` the start-of-step angular mass matrix and ``dw`` the
+    solved minus the predicted angular velocity), and the gyroscopic turn keeps the predicted one.
+    The published angular velocity is the one that carries this momentum in the end-of-step pose,
+    so the contact moment does not also turn the body's spin (which tips a fast top over), capped
+    so that it carries no more kinetic energy than the prediction plus the impulses' work. The
+    correction added to ``joint_qd_new`` is stored in ``published_correction``. Without a constraint
+    velocity change (``velocity`` equal to the prediction) there is nothing to publish: the
+    predicted velocity already lives in the turned frame.
+    """
+    root_index = wp.tid()
+    published_correction[root_index] = wp.vec3(0.0)
+    joint = free_root_joint_indices[root_index]
+    if joint_active[joint] == 0 or kinematic_joint_mask[joint] != 0:
+        return
+    turned = midpoint_frame[root_index]
+    if turned[3] == 0.0 and turned[0] == 0.0 and turned[1] == 0.0 and turned[2] == 0.0:
+        return
+    c = joint_q_start[joint]
+    d = joint_qd_start[joint]
+    solved = wp.vec3(
+        joint_qd[d + 3] + joint_qdd[d + 3] * dt,
+        joint_qd[d + 4] + joint_qdd[d + 4] * dt,
+        joint_qd[d + 5] + joint_qdd[d + 5] * dt,
+    )
+    w = solved + midpoint_offset[root_index]
+    r = wp.quat(joint_q[c + 3], joint_q[c + 4], joint_q[c + 5], joint_q[c + 6])
+    r_new = wp.normalize(r + wp.quat(w, 0.0) * r * (0.5 * dt))
+    r_old = wp.quat(joint_q_new[c + 3], joint_q_new[c + 4], joint_q_new[c + 5], joint_q_new[c + 6])
+    child_rotation = wp.transform_get_rotation(joint_X_c[joint])
+    r_ac = wp.transform_point(wp.transform_inverse(joint_X_c[joint]), body_com[joint_child[joint]])
+    p_old = wp.vec3(joint_q_new[c + 0], joint_q_new[c + 1], joint_q_new[c + 2])
+    p_new = p_old + wp.quat_rotate(r_old, r_ac) - wp.quat_rotate(r_new, r_ac)
+    for k in range(3):
+        joint_q_new[c + k] = p_new[k]
+    for k in range(4):
+        joint_q_new[c + 3 + k] = r_new[k]
+
+    predicted = midpoint_velocity[root_index]
+    change = wp.vec3(velocity[d + 3], velocity[d + 4], velocity[d + 5]) - predicted
+    if change[0] == 0.0 and change[1] == 0.0 and change[2] == 0.0:
+        return
+    inertia = midpoint_inertia[root_index]
+    start = free_root_rotation[root_index]
+    momentum = wp.quat_rotate(turned, inertia * wp.quat_rotate_inv(turned, predicted))
+    momentum = momentum + wp.quat_rotate(start, inertia * wp.quat_rotate_inv(start, change))
+    end = r_new * wp.quat_inverse(child_rotation)
+    published = wp.quat_rotate(end, wp.inverse(inertia) * wp.quat_rotate_inv(end, momentum))
+    # Energy guard: turning the body by the constraint velocity change moves its inertia under the
+    # fixed momentum, which can add kinetic energy at first order in dt. Never publish more than the
+    # predicted energy plus the impulses' work, dL . (w_pred + dw / 2) with the start-of-step angular
+    # mass matrix (as the solve measures it): scale the published velocity down to that budget.
+    solved_body = wp.quat_rotate_inv(start, predicted + change)
+    predicted_start = wp.quat_rotate_inv(start, predicted)
+    predicted_turned = wp.quat_rotate_inv(turned, predicted)
+    budget = wp.dot(predicted_turned, inertia * predicted_turned) + (
+        wp.dot(solved_body, inertia * solved_body) - wp.dot(predicted_start, inertia * predicted_start)
+    )
+    published_body = wp.quat_rotate_inv(end, published)
+    energy = wp.dot(published_body, inertia * published_body)
+    if energy > budget and budget > 0.0:
+        published = published * wp.sqrt(budget / energy)
+    correction = published - (predicted + change)
+    for k in range(3):
+        joint_qd_new[d + 3 + k] = joint_qd_new[d + 3 + k] + correction[k]
+    published_correction[root_index] = correction
+
+
+@wp.kernel
+def add_free_root_angular_velocity_offset(
+    free_root_joint_indices: wp.array[int],
+    joint_qd_start: wp.array[int],
+    kinematic_joint_mask: wp.array[int],
+    joint_active: wp.array[int],
+    offset: wp.array[wp.vec3],
+    joint_qd: wp.array[float],
+):
+    """Add a free root's angular ``offset`` to its published angular velocity."""
+    root_index = wp.tid()
+    joint = free_root_joint_indices[root_index]
+    if joint_active[joint] == 0 or kinematic_joint_mask[joint] != 0:
+        return
+    o = offset[root_index]
+    d = joint_qd_start[joint]
+    for k in range(3):
+        joint_qd[d + 3 + k] = joint_qd[d + 3 + k] + o[k]
 
 
 @wp.kernel
