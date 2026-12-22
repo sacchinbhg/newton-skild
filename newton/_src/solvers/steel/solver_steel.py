@@ -10,6 +10,7 @@ import weakref
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from functools import cache
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -48,6 +49,7 @@ from ..solver import SolverBase
 from . import blocked_cholesky, closure_direct_compact, closure_direct_sparse, closure_direct_sweep, latency_fused
 from . import contact_compliance as _contact_compliance
 from . import dense_trisolve as _dense_trisolve
+from . import impact_timing as _impact_timing
 from . import rod_chain_fk as _rod_chain_fk
 from . import rod_tree as _rod_tree
 from . import serial_units as _serial_units
@@ -2734,6 +2736,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     contact_warmstart_decay = _StepOption(_finite_non_negative)
     enable_restitution = _ConstructionOption()
     restitution_velocity_threshold = _StepOption(_finite_non_negative)
+    restitution_time_of_impact = _ConstructionOption()
     contact_speculative_scale = _StepOption(_finite_non_negative)
     contact_gap_gate = _StepOption(_optional_finite_non_negative)
     contact_friction_scale = _ConstructionOption()
@@ -3058,6 +3061,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         contact_warmstart_decay: float = 1.0,
         enable_restitution: bool = True,
         restitution_velocity_threshold: float = 0.5,
+        restitution_time_of_impact: bool = False,
         contact_speculative_scale: float = 1.0,
         contact_gap_gate: float | None = None,
         contact_friction_scale: float = 1.0,
@@ -3600,6 +3604,21 @@ class SolverSteel(SolverBase, CouplingInterface):
                 step. Slower contacts keep the ordinary contact law, so a resting contact pressed
                 by gravity, a drive or an applied force does not bounce, and this step's forces
                 do not enlarge a rebound. Finite and non-negative.
+            restitution_time_of_impact: Time isolated free-body impacts within the step. By default
+                an impacting contact rebounds at ``-e * u_start`` and the step moves positions with that
+                velocity over the whole step, so an impact from gap ``phi`` ends ``(1 + e) * phi``
+                farther from the surface than a body that flies to the surface and rebounds there, whatever
+                part of the step's force impulse acts before the impact. With
+                ``True``, a free rigid body whose only contacts this step are separated restitution impacts
+                with one partner (the ground, a shape without response DOFs or one other such free body),
+                all on the free-body rows, is split at its time of impact: it drifts freely to the surface,
+                rebounds its impact-time closing velocity and takes the rest of the step's force impulse
+                after the impact. Velocities are read at half steps, as the integrator moves positions, so a
+                ball bouncing under gravity stays on the integrator's own free-flight parabola. Without
+                forces the rebound velocity is unchanged. The position shift conserves a pair's momentum.
+                Resting, pressed, sliding, articulated and multi-partner contacts keep the default law.
+                This is not continuous collision detection: it times the step's contacts and finds no
+                contact of its own. Default ``False``.
             contact_speculative_scale: Fraction of a positive contact gap that the contact
                 may close during the step (``rhs = scale * phi / dt``). ``0`` removes the
                 speculative allowance; penetration correction is unchanged.
@@ -4670,6 +4689,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self.contact_warmstart_decay = contact_warmstart_decay
         self._enable_restitution = bool(enable_restitution)
         self.restitution_velocity_threshold = restitution_velocity_threshold
+        self._restitution_time_of_impact = bool(restitution_time_of_impact)
         self.contact_speculative_scale = contact_speculative_scale
         self.contact_gap_gate = contact_gap_gate
         self._contact_friction_gap_max = None if contact_friction_gap_max is None else float(contact_friction_gap_max)
@@ -5865,6 +5885,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._status_readback_stream = None
         if self._adhesion_enabled:
             allocate_contact_adhesion(self)
+        self._allocate_time_of_impact(model)
         if self._closure_ds_compact:
             self._check_ds_compact_support()
         self._differentiable_step = None
@@ -13795,6 +13816,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._contact_torsion_enabled:
             prepare_torsion_rows(self, state_in, state_aug, contacts)
         has_contacts = contacts is not None and contacts.rigid_contact_max > 0
+        if self._impact_timing_buffers is not None and has_contacts:
+            self._time_of_impact_rebound(state_in, state_aug, contacts, dt)
         self._profile_stage("solve")
         self._solve_matrix_free(state_in, state_aug, contacts, dt)
         if provider is not None:
@@ -13836,7 +13859,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             if start_qd.ptr == state_out.joint_qd.ptr:
                 wp.copy(self._v_out_snap, start_qd)
                 start_qd = self._v_out_snap
+            time_of_impact = self._impact_timing_buffers is not None and has_contacts
+            if time_of_impact:
+                self._integrate_time_of_impact(state_in, state_aug, contacts, dt, self._qd_work)
             self._integrate(state_in, state_aug, state_out, dt, self._qd_work)
+            if time_of_impact:
+                self._apply_time_of_impact(state_out)
             wp.launch(
                 update_qdd_from_velocity,
                 dim=model.joint_dof_count,
@@ -13866,7 +13894,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
             wp.copy(state_out.joint_qd, self._v_out)
         else:
+            time_of_impact = self._impact_timing_buffers is not None and has_contacts
+            if time_of_impact:
+                self._integrate_time_of_impact(state_in, state_aug, contacts, dt, self._v_out)
             self._integrate(state_in, state_aug, state_out, dt, self._v_out)
+            if time_of_impact:
+                self._apply_time_of_impact(state_out)
         if self._rod_material is not None and self._rod_material.carried:
             # Before stage 7 replaces the start-of-step motion subspaces.
             self._rod_material.carry(self, state_in, state_aug, state_out)
@@ -14081,6 +14114,184 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._row_watermarks],
                 device=self.model.device,
             )
+
+    def _allocate_time_of_impact(self, model) -> None:
+        """Allocate the time-of-impact buffers of ``restitution_time_of_impact``; ``None`` when it is off."""
+        self._impact_timing_buffers = None
+        if not self._restitution_time_of_impact:
+            return
+        if self._differentiable:
+            raise NotImplementedError("restitution_time_of_impact=True does not support differentiable=True")
+        if self._rod_material is not None:
+            raise NotImplementedError("restitution_time_of_impact=True does not support rod materials")
+        if self._has_rigid_body_velocity_limits:
+            # The position blend could move a body faster than its velocity-limit rows allow.
+            raise NotImplementedError("restitution_time_of_impact=True does not support rigid-body velocity limits")
+        if self._ivt_buffers is not None:
+            raise NotImplementedError("restitution_time_of_impact=True does not support velocity_terms_theta")
+        if not model.joint_count or not model.articulation_count or self._model_plan is None:
+            return
+        eligible, root_joint = _impact_timing.eligible_free_articulations(model, self._model_plan)
+        if not np.any(eligible):
+            return
+        plan = self._model_plan
+        dof_art = np.full(max(model.joint_dof_count, 1), -1, dtype=np.int32)
+        for art in np.flatnonzero(eligible):
+            start = int(plan.articulation_dof_start[art])
+            dof_art[start : start + int(plan.articulation_dof_count[art])] = art
+        device = model.device
+        count = model.articulation_count
+        self._impact_timing_buffers = {
+            "eligible": wp.array(eligible, dtype=wp.int32, device=device),
+            "root_joint": wp.array(root_joint, dtype=wp.int32, device=device),
+            "dof_art": wp.array(dof_art, dtype=wp.int32, device=device),
+            "events": wp.zeros(count, dtype=wp.int32, device=device),
+            "blocked": wp.zeros(count, dtype=wp.int32, device=device),
+            "alpha_min": wp.zeros(count, dtype=wp.float32, device=device),
+            "alpha_max": wp.zeros(count, dtype=wp.float32, device=device),
+            "partner_min": wp.zeros(count, dtype=wp.int32, device=device),
+            "partner_max": wp.zeros(count, dtype=wp.int32, device=device),
+            "fraction": wp.zeros(count, dtype=wp.float32, device=device),
+            "contact_split": wp.zeros(max(self._max_contacts_alloc, 1), dtype=wp.int32, device=device),
+            "contact_rebound": wp.zeros(max(self._max_contacts_alloc, 1), dtype=wp.float32, device=device),
+            "velocity": wp.zeros_like(model.joint_qd),
+            # The time-of-impact integration's own output, so the published state keeps the ordinary one.
+            "state": SimpleNamespace(joint_q=wp.zeros_like(model.joint_q), joint_qd=wp.zeros_like(model.joint_qd)),
+        }
+
+    def _time_of_impact_structs(self, state_in: State, contacts: Contacts):
+        model = self.model
+        buffers = self._impact_timing_buffers
+        geo = _impact_timing.ContactGeometry()
+        geo.count = self._vmm_step_contact_count(contacts)
+        geo.point0 = contacts.rigid_contact_point0
+        geo.point1 = contacts.rigid_contact_point1
+        geo.normal = contacts.rigid_contact_normal
+        geo.shape0 = contacts.rigid_contact_shape0
+        geo.shape1 = contacts.rigid_contact_shape1
+        geo.thickness0 = contacts.rigid_contact_margin0
+        geo.thickness1 = contacts.rigid_contact_margin1
+        geo.path = self._contact_path
+        geo.art_a = self._contact_art_a
+        geo.art_b = self._contact_art_b
+        bodies = _impact_timing.FreeBodies()
+        bodies.eligible = buffers["eligible"]
+        bodies.response_dof_count = self._articulation_response_dof_count
+        bodies.origin = self._articulation_origin
+        bodies.dof_start = self._articulation_dof_start
+        bodies.anchor = self._free_root_anchor
+        return geo, bodies, model.shape_body, state_in.body_q
+
+    def _time_of_impact_rebound(self, state_in: State, state_aug: State, contacts: Contacts, dt: float) -> None:
+        """Time this step's isolated impacts and give their free-body rows the time-of-impact rebound target.
+
+        Runs after the rows are built and before the solve; see :mod:`.impact_timing`.
+        """
+        model = self.model
+        buffers = self._impact_timing_buffers
+        split = [buffers[k] for k in ("events", "blocked", "alpha_min", "alpha_max", "partner_min", "partner_max")]
+        wp.launch(
+            _impact_timing.reset_time_of_impact,
+            dim=model.articulation_count,
+            inputs=[],
+            outputs=[*split, buffers["fraction"]],
+            device=model.device,
+        )
+        geo, bodies, shape_body, body_q = self._time_of_impact_structs(state_in, contacts)
+        recovery_phi = self._contact_recovery_phi if contacts._mesh_recovery_contacts is not None else None
+        wp.launch(
+            _impact_timing.classify_time_of_impact_contacts,
+            dim=contacts.rigid_contact_max,
+            inputs=[
+                geo,
+                bodies,
+                shape_body,
+                body_q,
+                state_aug._body_v_s,
+                self._shape_restitution,
+                self._restitution_combine_id,
+                self._rebound_velocity_threshold,
+                recovery_phi,
+                self._friction_patches.view,
+                *self._contact_anchor_args,
+                self._v_hat,
+                dt,
+            ],
+            outputs=[*split, buffers["contact_split"], buffers["contact_rebound"]],
+            device=model.device,
+        )
+        wp.launch(
+            _impact_timing.finalize_time_of_impact,
+            dim=model.articulation_count,
+            inputs=[buffers["eligible"], *split, _impact_timing.TIME_OF_IMPACT_SPREAD],
+            outputs=[buffers["fraction"]],
+            device=model.device,
+        )
+        if self._mf_rows_possible:
+            wp.launch(
+                _impact_timing.apply_time_of_impact_rebound,
+                dim=contacts.rigid_contact_max,
+                inputs=[
+                    geo,
+                    self._contact_world,
+                    self._contact_slot,
+                    buffers["contact_split"],
+                    buffers["contact_rebound"],
+                    buffers["fraction"],
+                ],
+                outputs=[self._mf_row_rebound_velocity],
+                device=model.device,
+            )
+
+    def _integrate_time_of_impact(
+        self, state_in: State, state_aug: State, contacts: Contacts, dt: float, velocity: wp.array
+    ) -> None:
+        """Integrate the timed bodies' positions into the scratch state.
+
+        ``velocity`` is the velocity the positions follow. Runs before the ordinary integration, which
+        then overwrites the shared acceleration buffer; :meth:`_apply_time_of_impact` publishes the result.
+        """
+        model = self.model
+        buffers = self._impact_timing_buffers
+        geo, bodies, shape_body, body_q = self._time_of_impact_structs(state_in, contacts)
+        wp.launch(
+            _impact_timing.block_time_of_impact_after_solve,
+            dim=contacts.rigid_contact_max,
+            inputs=[
+                geo,
+                bodies,
+                shape_body,
+                body_q,
+                self._friction_patches.view,
+                *self._contact_anchor_args,
+                buffers["contact_split"],
+                buffers["partner_min"],
+                velocity,
+                dt,
+            ],
+            outputs=[buffers["fraction"]],
+            device=model.device,
+        )
+        wp.launch(
+            _impact_timing.time_of_impact_position_velocity,
+            dim=model.joint_dof_count,
+            inputs=[buffers["dof_art"], self._kinematic_dof_mask, buffers["fraction"], self._v_hat, velocity],
+            outputs=[buffers["velocity"]],
+            device=model.device,
+        )
+        self._integrate(state_in, state_aug, buffers["state"], dt, buffers["velocity"])
+
+    def _apply_time_of_impact(self, state_out: State) -> None:
+        """Replace the integrated root coordinates of the timed bodies by their time-of-impact ones."""
+        model = self.model
+        buffers = self._impact_timing_buffers
+        wp.launch(
+            _impact_timing.apply_time_of_impact_positions,
+            dim=model.articulation_count,
+            inputs=[buffers["root_joint"], model.joint_q_start, buffers["fraction"], buffers["state"].joint_q],
+            outputs=[state_out.joint_q],
+            device=model.device,
+        )
 
     def _integrate(self, state_in: State, state_aug: State, state_out: State, dt: float, velocity: wp.array) -> None:
         """Integrate the joint state from a solved generalized velocity (which is updated in place)."""
