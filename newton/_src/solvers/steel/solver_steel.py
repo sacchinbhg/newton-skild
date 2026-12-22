@@ -3430,7 +3430,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 every row family and of the contact count on the device in every step,
                 including captured ones; read them with :meth:`constraint_row_watermarks`.
             drive_mode: Joint drive formulation. ``"augmented"`` integrates drives
-                implicitly in the mass matrix. ``"rows"`` adds one dense PGS row per driven DOF (positive ``joint_target_ke`` or
+                implicitly in the mass matrix. ``"scaled"`` also scales the drive diagonal by
+                the ratio of clamped to requested force at saturation. It requires
+                ``update_mass_matrix_interval=1`` and ``differentiable=False``.
+                ``"rows"`` adds one dense PGS row per driven DOF (positive ``joint_target_ke`` or
                 ``joint_target_kd``) whose impulse
                 follows the PhysX articulation force-drive update in every iteration, so
                 drives are solved together with contacts and limits instead of before them.
@@ -4588,8 +4591,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._row_watermark
             else None
         )
-        if drive_mode not in ("augmented", "rows"):
-            raise ValueError(f"drive_mode must be 'augmented' or 'rows', got {drive_mode!r}")
+        if drive_mode not in ("augmented", "scaled", "rows"):
+            raise ValueError(f"drive_mode must be 'augmented', 'scaled' or 'rows', got {drive_mode!r}")
+        if drive_mode == "scaled" and self._update_mass_matrix_interval != 1:
+            raise ValueError("drive_mode='scaled' requires update_mass_matrix_interval=1")
+        if drive_mode == "scaled" and self._differentiable:
+            raise ValueError("drive_mode='scaled' does not support differentiable=True")
         self._drive_mode = drive_mode
         drive_effort_saturation = self._kernel_overrides.get("drive_effort_saturation", "explicit")
         if drive_effort_saturation not in ("explicit", "total"):
@@ -16042,7 +16049,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                             state_in.joint_q,
                             state_in.joint_qd,
                             self._passive_joint_damping,
-                            self._drive_mode == "augmented",
+                            self._drive_mode != "rows",
+                            self._drive_mode == "scaled",
                             model.joint_target_ke,
                             model.joint_target_kd,
                             control.joint_target_q,
@@ -16080,7 +16088,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._articulation_H_rows,
                     *tau_inputs,
                     state_in.joint_qd,
-                    self._drive_mode == "augmented",
+                    self._drive_mode != "rows",
+                    self._drive_mode == "scaled",
                     model.joint_target_ke,
                     model.joint_target_kd,
                     control.joint_target_q,
