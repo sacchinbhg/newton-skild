@@ -14365,7 +14365,20 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._double_buffered:
             self._select_double_buffer()
         state_aug = self._prepare_augmented_state(state_in)
-        self._begin_dense_rows()
+        reuse_rows = (
+            batch_input is not None
+            and state_in is not batch_input
+            and contacts.rigid_contact_max > 0
+            and not self._propagation_cached_kernels
+            and not self._double_buffered
+            and not self._connect_count
+            and not self._contact_units_on
+            and not self._free_rigid_angular_rows
+            and not self._virtual_memory_buffers
+            and not contacts._vmm_enabled
+            and self._sleeping is None
+        )
+        self._begin_dense_rows(reuse_rows)
         distance_limit_joint_q_prev = state_in.joint_q
         if self._distance_limit_count and state_in.joint_q.ptr == state_out.joint_q.ptr:
             # Integration overwrites aliased start-of-step coordinates, which the DISTANCE projection reads.
@@ -14399,11 +14412,20 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
                 parent_wrench_prescale = self._parent_wrench_prescale
         state_aug._joint_qdd.zero_()
-        self._stage1_crba(state_aug, dt)
+        shared_mass = (
+            batch_input is not None
+            and self._world_count == 1
+            and self._update_mass_matrix_interval == self._substeps
+            and self._rod_material is None
+            and self._sleeping is None
+            and not self._double_buffered
+        )
+        if not shared_mass or state_in is batch_input:
+            self._stage1_crba(state_aug, dt, shared_mass=shared_mass)
 
         # Stage 2: factor the augmented mass matrix of every articulation group.
         self._profile_stage("factor")
-        for size in self._for_sizes():
+        for size in (() if shared_mass and state_in is not batch_input else self._for_sizes()):
             if size in self._sparse_mass_matrix_sizes or size == self._sparse_diagonal_response_size:
                 continue
             if size in self._tree_dynamics_sizes:
@@ -14485,7 +14507,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         provider = self._response_provider
         if provider is not None:
             provider.prepare(self, state_in, state_aug, control, contacts, dt)
-        self._stage4_build_rows(state_in, state_aug, control, contacts, dt, batch_input=batch_input)
+        self._stage4_build_rows(
+            state_in, state_aug, control, contacts, dt, batch_input=batch_input, reuse_rows=reuse_rows
+        )
         if body_parent_f is not None and self._preelim_active and self._connect_count:
             wp.launch(
                 _warn_preeliminated_closure_reactions,
@@ -16974,7 +16998,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             block_dim=32,
         )
 
-    def _stage1_crba(self, state_aug: State, dt: float):
+    def _stage1_crba(self, state_aug: State, dt: float, *, shared_mass=False):
         """Build the joint-space mass matrix of articulations due for a refresh and add drive terms."""
         model = self.model
         # Only the every-step case can select unmasked assembly on the host. Longer intervals
@@ -16986,7 +17010,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             build_mass_update_mask,
             dim=model.articulation_count,
             inputs=[
-                self._update_mass_matrix_interval,
+                1 if shared_mass else self._update_mass_matrix_interval,
                 dt,
                 self._mass_update_phase,
                 self._mass_update_requested,
@@ -18137,7 +18161,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=device,
         )
 
-    def _begin_dense_rows(self) -> None:
+    def _begin_dense_rows(self, reuse_rows=False) -> None:
         """Start the step's dense row allocation and reserve the drive rows first.
 
         Drive slots are reserved before the pre-solve velocity scaling, which skips the
@@ -18160,7 +18184,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             ],
             device=model.device,
         )
-        self._propagation_clear_rows()
+        if reuse_rows:
+            self._propagation_impulses.zero_()
+            self._propagation_body_impulses.zero_()
+        else:
+            self._propagation_clear_rows()
         if self._has_drive_rows:
 
             def launch_drives(mode):
@@ -18198,6 +18226,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         dt: float,
         *,
         batch_input: State | None = None,
+        reuse_rows: bool = False,
     ):
         """Allocate and fill the drive, bilateral, joint-limit, velocity-limit, contact and friction rows.
 
@@ -18653,7 +18682,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             if (self._vmm_prop_enabled and self._vmm_step_clamped)
             else self._propagation_max_constraints
         )
-        if contacts is not None and contacts.rigid_contact_max > 0:
+        if reuse_rows:
+            threads = min(contacts.rigid_contact_max, _CONTACT_BUILD_THREAD_CAP)
+            self._propagation_build_rows(state_in, state_aug, contacts, threads, dt, None, prop_cap=prop_cap, reuse_rows=True)
+        elif contacts is not None and contacts.rigid_contact_max > 0:
             recovery = contacts._mesh_recovery_contacts
             recovery_phi = self._contact_recovery_phi if recovery is not None else None
             contact_build_threads = min(contacts.rigid_contact_max, _CONTACT_BUILD_THREAD_CAP)
@@ -20668,6 +20700,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         dt: float,
         recovery_phi: wp.array[float] | None,
         prop_cap: int | None = None,
+        reuse_rows: bool = False,
     ):
         """Fill the propagation rows of the allocated contacts and count them per world."""
         model = self.model
@@ -20718,7 +20751,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ],
                 device=model.device,
             )
-        if self._propagation_colored:
+        if self._propagation_colored and not reuse_rows:
             # Color the contacts and move their slots into color order before the rows are built.
             self._color_world_unit_cursor.zero_()
             if self._ordered_rows:
@@ -20942,6 +20975,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ],
                 device=model.device,
             )
+        if reuse_rows:
+            return
         if self._free_rigid_angular_rows and contacts is not None:
             launch_propagation_free_rigid_angular_friction_rows(self, state_aug, contacts, contact_build_threads)
         if self._connect_count:
