@@ -13702,17 +13702,16 @@ class SolverSteel(SolverBase, CouplingInterface):
         Returns:
             ``state_out``.
         """
+        if self._contact_compliance:
+            _contact_compliance.validate_step(self)
         if self._substeps > 1 and (
             state_in is state_out or (self.model.joint_count and state_in.joint_q.ptr == state_out.joint_q.ptr)
         ):
             raise ValueError("substeps > 1 requires distinct input and output states")
         if self._collision_pipeline is not None:
             contacts = self._resolve_step_contacts(contacts)
-        if self._contact_compliance:
-            # Reject unsupported state before any stage can launch work.
-            _contact_compliance.validate_step(self)
-            if contacts is not None and not self._warned_constant_speculative:
-                self._warn_constant_speculative(contacts)
+        if self._contact_compliance and contacts is not None and not self._warned_constant_speculative:
+            self._warn_constant_speculative(contacts)
         self.validate_observables(observables, contacts)
         if contacts is not None and contacts.rigid_contact_max > self._max_contacts_alloc:
             raise ValueError(
