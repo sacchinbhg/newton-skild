@@ -23,8 +23,9 @@ from ...geometry.flags import ShapeFlags
 from ...geometry.utils import scan_with_total
 from ...sim import Contacts, Control, Model, State
 from ...sim.articulation import eval_fk
-from ...sim.enums import FRICTION_ROLLING_BIT, BodyFlags, JointType
+from ...sim.enums import FRICTION_ROLLING_BIT, BodyFlags, JointType, ShapeFrictionMode
 from ..featherstone.kernels import spatial_cross
+from ..solver import contact_friction_mode
 from . import differentiable_implicit_mf as implicit_mf
 from . import differentiable_rows_adjoint as rows_adjoint
 from .contact_angular_friction import free_rigid_friction_modes
@@ -54,6 +55,9 @@ from .friction_patches import (
     link_patch_rows,
 )
 from .kernels import (
+    MATERIAL_COMBINE_MAX,
+    MATERIAL_COMBINE_MIN,
+    MATERIAL_COMBINE_MULTIPLY,
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
@@ -82,6 +86,7 @@ from .kernels import (
     allocate_world_contact_slots,
     apply_free_root_transport_to_predictor,
     assign_world_contact_slots,
+    combine_coefficient_pair,
     compute_contact_spatial_force_from_impulses,
     compute_link_transform,
     compute_physx_pgs_drive_desc,
@@ -370,6 +375,15 @@ class DifferentiableOptions:
     match differences of the forward more closely."""
     forward_refine_sweeps: int = 16
     """Plain sweeps of ``forward_residual_policy="refine"``."""
+    friction_gradients: bool = False
+    """Differentiate the Coulomb friction coefficients: the backward accumulates the gradient of each contact row's
+    coefficient into ``model.shape_material_mu.grad``, through ``contact_friction_scale`` and the solver's
+    ``friction_combine``. The unrolled and truncated adjoints differentiate the cone bound of every taped sweep. The
+    implicit adjoint adds ``load * u_i`` for each sliding pair, whose radial equation ``d^T lambda_t = mu * load``
+    moves with ``mu`` (sticking pairs do not depend on it). A sliding pair's adjoint is exact on its active set; a pair
+    at the stick-slip boundary takes the one-sided derivative of the side the solve ended on. Contact torsion's spin
+    budget ``r mu L`` is differentiated too; free-body torsional and rolling coefficients stay constant. Requires
+    ``pgs_adjoint`` other than ``"barrier"``. With ``False``, friction coefficients are constant, as before."""
     retain_y_per_step: bool = False
     """Retain per-step ``Y = H^-1 J^T`` buffers to skip backward recomputation (~11 KiB/world/step at 184 rows x 15 DOFs; 4 * rows * sum_dof bytes/world/step)."""
 
@@ -401,6 +415,8 @@ class DifferentiableOptions:
             raise ValueError(f"barrier_band_rows must be >= 0, got {self.barrier_band_rows}")
         if self.zero_nonfinite_adjoints and not self.world_diagnostics:
             raise ValueError("zero_nonfinite_adjoints requires world_diagnostics=True")
+        if self.friction_gradients and self.pgs_adjoint == "barrier":
+            raise ValueError("friction_gradients requires pgs_adjoint other than 'barrier'")
         if self.forward is None:
             # Frozen: resolve the default in place.
             production = self.pgs_adjoint in ("implicit", "barrier")
@@ -485,6 +501,9 @@ class DifferentiableDiagnostics:
 
 class DifferentiableStep:
     """Fixed-selection Steel step whose intermediates are owned by the output state."""
+
+    # Set from DifferentiableOptions in __init__; the class default keeps friction coefficients constant.
+    friction_gradients = False
 
     def __init__(self, solver: SolverSteel, options: DifferentiableOptions | None = None):
         options = DifferentiableOptions() if options is None else options
@@ -664,6 +683,7 @@ class DifferentiableStep:
             model
         )
         self.zero_nonfinite_adjoints = options.zero_nonfinite_adjoints
+        self.friction_gradients = options.friction_gradients
         self.production_forward = options.forward == "production"
         # The production forward gathers the default step's final impulses and differentiates no sweep.
         self.stored_sweeps = 0 if self.production_forward else solver._iterations
@@ -3230,6 +3250,29 @@ class DifferentiableStep:
                 device=device,
             )
 
+            if self.friction_gradients:
+                wp.launch(
+                    implicit_mf.mf_row_mu_bar,
+                    dim=(worlds, rows),
+                    inputs=[
+                        all_rows,
+                        c.row_type,
+                        c.row_parent,
+                        patches,
+                        c.ring,
+                        torsion,
+                        c.torsion_group,
+                        c.torsion_radius,
+                        lam,
+                        scratch["row_class"],
+                        scratch["u_full"],
+                        scratch["unsupported_flag"],
+                        scratch["singular_flag"],
+                    ],
+                    outputs=[c.row_mu.grad],
+                    device=device,
+                )
+
             # 5. Rank-1 C_bar = b_bar lam^T scatter directly into J.grad and Y.grad.
             for size in solver._size_groups:
                 n_arts = solver._n_arts_by_size[size]
@@ -4908,6 +4951,39 @@ class DifferentiableStep:
             device=device,
             record_tape=False,
         )
+        tape = wp._src.context.runtime.tape
+        mu_grad = model.shape_material_mu.grad if model.shape_material_mu is not None else None
+        if self.friction_gradients and tape is not None and mu_grad is not None:
+            scatter_inputs = [
+                c.count,
+                c.normal,
+                c.shape0,
+                c.shape1,
+                route.world,
+                route.slot,
+                route.path,
+                route.slots_needed,
+                solver._shape_mu,
+                model.shape_material_friction_mode,
+                solver._friction_combine_id,
+                float(solver._contact_friction_scale),
+                c.row_mu,
+                c.row_mu.grad,
+                int(solver._contact_torsion_enabled),
+                c.torsion_group,
+                c.row_parent,
+            ]
+
+            def scatter_row_mu_grad():
+                wp.launch(
+                    _scatter_contact_row_mu_grad,
+                    dim=c.capacity,
+                    inputs=scatter_inputs,
+                    outputs=[mu_grad],
+                    device=device,
+                )
+
+            tape.record_func(scatter_row_mu_grad, [model.shape_material_mu])
         wp.launch(
             self._ordered(_dense_contact_rows),
             dim=c.capacity,
@@ -7042,6 +7118,98 @@ def _dense_contact_row_kinds(
         row_type[world, slot + row_offset] = angular_type
         row_parent[world, slot + row_offset] = slot
         row_mu[world, slot + row_offset] = angular_mu
+
+
+@wp.func
+def _combine_partial(value: float, other: float, has_other: bool, combine: int) -> float:
+    """d/d value of ``combine_coefficient_pair(value, True, other, has_other, combine)``; ties split evenly."""
+    if not has_other:
+        return 1.0
+    if combine == MATERIAL_COMBINE_MIN or combine == MATERIAL_COMBINE_MAX:
+        if value == other:
+            return 0.5
+        if (value < other) == (combine == MATERIAL_COMBINE_MIN):
+            return 1.0
+        return 0.0
+    if combine == MATERIAL_COMBINE_MULTIPLY:
+        return other
+    return 0.5
+
+
+@wp.kernel
+def _scatter_contact_row_mu_grad(
+    contact_count: wp.array[int],
+    contact_normal: wp.array[wp.vec3],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    contact_world: wp.array[int],
+    contact_slot: wp.array[int],
+    contact_path: wp.array[int],
+    slots_needed: wp.array[int],
+    shape_mu: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
+    friction_combine: int,
+    friction_scale: float,
+    row_mu: wp.array2d[float],
+    row_mu_grad: wp.array2d[float],
+    torsion: int,
+    torsion_group: wp.array2d[int],
+    row_parent: wp.array2d[int],
+    # outputs, accumulated
+    shape_material_mu_grad: wp.array[float],
+):
+    """Chain each contact's row coefficient adjoints to its shapes' ``shape_material_mu`` (_dense_contact_row_kinds).
+
+    A contact's normal and two tangent rows hold its pair coefficient ``mu`` times a constant: one, or a friction
+    patch anchor's share of the region's budget (link_patch_rows), so ``d row_mu / d mu = row_mu / mu``. A pair with
+    ``mu = 0`` takes a factor of one. ``shape_mu`` is the solver's scaled copy, ``friction_scale *
+    shape_material_mu``; a shape whose scaled coefficient was not finite holds zero there and gets no gradient.
+    A contact-torsion spin row carries its group's coefficient; the group's lead contact (the row's parent) adds it.
+    """
+    c = wp.tid()
+    if c >= wp.min(contact_count[0], contact_normal.shape[0]):
+        return
+    slot = contact_slot[c]
+    if contact_path[c] < 0 or contact_path[c] > 1 or slot < 0:
+        return
+    a = shape0[c]
+    b = shape1[c]
+    if contact_friction_mode(shape_material_friction_mode, a, b) == int(ShapeFrictionMode.NONE):
+        return
+    world = contact_world[c]
+    value_a = float(0.0)
+    value_b = float(0.0)
+    if a >= 0:
+        value_a = shape_mu[a]
+    if b >= 0:
+        value_b = shape_mu[b]
+    mu = combine_coefficient_pair(value_a, a >= 0, value_b, b >= 0, friction_combine)
+    rows = int(1)
+    if slots_needed[c] >= 3:
+        rows = 3
+    g = float(0.0)
+    for t in range(rows):
+        if mu > 0.0:
+            g += row_mu_grad[world, slot + t] * (row_mu[world, slot + t] / mu)
+        else:
+            g += row_mu_grad[world, slot + t]
+    if torsion != 0:
+        spin = torsion_group[world, slot]
+        if spin >= 0 and row_parent[world, spin] == slot:
+            if mu > 0.0:
+                g += row_mu_grad[world, spin] * (row_mu[world, spin] / mu)
+            else:
+                g += row_mu_grad[world, spin]
+    if g == 0.0:
+        return
+    if a >= 0:
+        wp.atomic_add(
+            shape_material_mu_grad, a, g * friction_scale * _combine_partial(value_a, value_b, b >= 0, friction_combine)
+        )
+    if b >= 0:
+        wp.atomic_add(
+            shape_material_mu_grad, b, g * friction_scale * _combine_partial(value_b, value_a, a >= 0, friction_combine)
+        )
 
 
 # The taped row kernels stay apart: one kernel's adjoint would pass more than the 4 KB of launch parameters that a
