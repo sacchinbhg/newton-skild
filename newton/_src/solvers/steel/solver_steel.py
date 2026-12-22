@@ -10,7 +10,7 @@ import weakref
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from functools import cache
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import warp as wp
@@ -369,6 +369,10 @@ from .sparse_mass_matrix import (
     solve_sparse_mass_matrix,
 )
 from .sparse_pgs import _get_pgs_solve_sparse_kernel
+from .step_history import StepHistory
+
+if TYPE_CHECKING:
+    from ...sim.collide import CollisionPipeline
 
 # Only the differentiable step needs adjoints, and it rebuilds the kernels it records with them.
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
@@ -2273,20 +2277,6 @@ class _FrictionGapOption(_StepOption):
         super().__set__(instance, value)
 
 
-class SteelStepHistory:
-    """Buffers of :meth:`SolverSteel.save_step_history`: the carried patch anchors and warm-start impulses."""
-
-    def __init__(self, solver: "SolverSteel"):
-        self.solver = solver
-        self.warmstart = {
-            name: wp.empty_like(value)
-            for name, value in vars(solver).items()
-            if name.startswith("_ws_") and isinstance(value, wp.array)
-        }
-        patches = solver._friction_patches
-        self.patches = patches.history_buffers() if solver._friction_anchors_enabled and patches.view.enabled else None
-
-
 class SolverSteel(SolverBase, CouplingInterface):
     """Reduced-coordinate articulated dynamics with a projected Gauss-Seidel constraint solve.
 
@@ -2689,6 +2679,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             frequency=Model.AttributeFrequency.BODY,
         )
         """Per-body awake flags, shape ``(body_count,)``; see :ref:`steel_sleep_observable`."""
+
+    StepHistory = StepHistory
 
     SUPPORTED_OBSERVABLES = frozenset(
         {
@@ -6895,6 +6887,135 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._friction_patches.reset(world_mask, int(self.model.world_count))
         self._clear_warmstart_history(world_mask)
         self._retake_status_snapshot()
+
+    def step_history(self, collision_pipeline: "CollisionPipeline | None" = None) -> StepHistory:
+        """Allocate a :class:`~newton.solvers.SolverSteel.StepHistory` that holds this solver's cross-step state.
+
+        The history covers everything a step carries into the next one: warm-start impulses and the
+        contact slots they map to, friction-patch anchors, sleep state and latched contact forces,
+        mass-matrix factors kept between refreshes, carried kinematics and delayed velocity terms,
+        loop-closure anchors and rod material history. With ``collision_pipeline``, it also covers the
+        previous frame of the pipeline's contact matcher. Constraint status flags, row watermarks and
+        virtual-memory demand are reports of past steps and are not part of it.
+
+        Allocate outside CUDA graph capture. A virtual-memory friction-patch buffer is saved at its full
+        capacity, so the history stays valid as the buffer grows.
+
+        Args:
+            collision_pipeline: The pipeline whose contacts this solver steps, to also save its
+                contact matching history. Pass it whenever the pipeline matches contacts.
+
+        Returns:
+            A history to fill with :meth:`save_step_history`.
+
+        .. experimental::
+        """
+        if self._vmm_closed:
+            raise RuntimeError("Cannot allocate a step history for a closed SolverSteel.")
+        return StepHistory(self, collision_pipeline)
+
+    def save_step_history(self, history: StepHistory, state: State | None = None) -> None:
+        """Copy this solver's cross-step state into ``history``.
+
+        Call it between steps, at the point the history should be restored to. The copies are launched
+        on the device without host synchronization and can be captured in a CUDA graph, except with
+        ``double_buffer`` and ``update_mass_matrix_interval > 1``, where the host chooses the buffer set.
+
+        Args:
+            history: A history allocated by :meth:`step_history` of this solver.
+            state: The ``State`` the next step reads, whose contents the caller saves with the history.
+                Required with ``reuse_kinematics``: the history carries the kinematics published into
+                that ``State``. Ignored otherwise.
+
+        .. experimental::
+        """
+        if self._vmm_closed:
+            raise RuntimeError("Cannot save the step history of a closed SolverSteel.")
+        history._save(self, state)
+
+    def restore_step_history(
+        self,
+        history: StepHistory,
+        world_mask: wp.array[wp.bool] | None = None,
+        contacts: Contacts | None = None,
+        state: State | None = None,
+    ) -> None:
+        """Write the cross-step state saved in ``history`` back into this solver.
+
+        Together with the simulation state, written by the caller into the ``State`` the next step
+        reads, a restore makes the following steps repeat the steps that followed the save bit for bit
+        under ``deterministic=RUN_TO_RUN``. Solver observables are not part of the history. A
+        virtual-memory step that dropped rows for lack of mapped capacity between the save and the
+        restore does not repeat; map the capacity first (see :meth:`prepare_for_capture`). The restore
+        also brings back the saved mass factors and pending mass refreshes, so call
+        :meth:`notify_model_changed` again after it for a model change made since the save.
+
+        With ``reuse_kinematics``, pass ``state`` to both the save and the restore. The saved contents
+        may be written into either ping-pong ``State``: the restored worlds carry the saved kinematics
+        into the ``State`` given here, and the other worlds keep theirs when it is the ``State`` the last
+        step wrote. Any other world recomputes its kinematics on the next step. A full restore and a
+        restore whose mask selects every world do the same.
+
+        The tags in :attr:`StepHistory.tag_names <newton.solvers.SolverSteel.StepHistory.tag_names>` are
+        restored as saved and compared for equality only; contact generations only grow until they wrap
+        after 2**31 collisions, so before that a restored tag cannot alias a later frame. The solver uses the restored contact history on the saved contact
+        set itself or on a new set the contact matcher matched against it, so collide into the
+        ``Contacts`` the history was saved with before the next step. A step on any other contact set,
+        such as a later frame of the same buffer or another ``Contacts`` buffer, starts that history cold
+        without an error. Pass ``contacts`` to check the buffer.
+
+        A restore copies into the solver's existing arrays and never replaces them, so CUDA graphs
+        captured before it stay valid. The copies are launched on the device without host
+        synchronization and can be captured, with the same exception as :meth:`save_step_history`.
+        With ``differentiable=True``, a recomputed forward can restore the history before it replays its
+        steps under a :class:`warp.Tape`; the restored friction-patch history is a constant of the tape,
+        as after an untaped step. With friction anchors, that restore runs eagerly, outside graph capture.
+
+        Args:
+            history: A history filled by :meth:`save_step_history` of this solver.
+            world_mask: Optional boolean mask of shape ``(world_count + 1,)`` in the :meth:`reset`
+                layout. Only the selected worlds take the saved state; the others keep theirs. Contact
+                history, sleep state, mass factors kept between refreshes and solver-wide counters are
+                shared by every world, so a scene with contact history restores all worlds or none: a
+                masked restore requires a history without them (see
+                :attr:`StepHistory.world_maskable <newton.solvers.SolverSteel.StepHistory.world_maskable>`).
+            contacts: The contact buffer the next steps will use. When given, raise :class:`ValueError`
+                if the saved warm-start, sleep or matching history refers to another buffer; a history
+                saved before any contact pass refers to none. Reads the history back from the device, so
+                leave it ``None`` under CUDA graph capture.
+            state: The ``State`` the next step reads, into which the caller wrote the saved contents.
+                Required with ``reuse_kinematics``; ignored otherwise.
+
+        .. experimental::
+        """
+        if self._vmm_closed:
+            raise RuntimeError("Cannot restore a closed SolverSteel.")
+        if contacts is not None:
+            history._check_contacts(self, contacts)
+        history._restore(self, self._normalize_reset_world_mask(world_mask), state)
+
+    def step_history_mismatches(self, history: StepHistory) -> dict[str, StepHistory.Mismatch]:
+        """Compare the live buffers with ``history`` and return how each differing buffer differs.
+
+        Synchronizes with the device; call it outside CUDA graph capture. Right after
+        :meth:`save_step_history` or a full :meth:`restore_step_history` the result is empty, except
+        that with ``reuse_kinematics`` a restore tags the carried kinematics for the ``State`` it was
+        given (``kinematics.published_token``) and clears ``kinematics.valid`` where it drops them. Tags
+        (:attr:`StepHistory.tag_names <newton.solvers.SolverSteel.StepHistory.tag_names>`) are compared
+        like every other buffer.
+
+        Args:
+            history: A history filled by :meth:`save_step_history` of this solver.
+
+        Returns:
+            The differing buffers by name, each with its differing component count and largest
+            absolute difference.
+
+        .. experimental::
+        """
+        if self._vmm_closed:
+            raise RuntimeError("Cannot read the step history of a closed SolverSteel.")
+        return history._mismatches(self)
 
     def _retake_status_snapshot(self) -> None:
         """Replace a checked status snapshot taken before a reset, so it does not report what the reset cleared."""
@@ -14856,45 +14977,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._status_snapshot_event = wp.Event(device)
             wp.get_stream(device).record_event(self._status_snapshot_event)
         self._status_snapshot_checked = False
-
-    def save_step_history(self, history: SteelStepHistory | None = None) -> SteelStepHistory:
-        """Copy the history a step carries into the next (friction-patch anchors, contact warm start).
-
-        Pass a previous result of this solver to reuse its buffers, as inside a captured graph. Restore it with
-        :meth:`restore_step_history` before replaying a step, e.g. a recomputed forward inside a backward pass.
-        Requires ``update_mass_matrix_interval=1``: the mass-matrix refresh cadence and cached factors are not saved.
-
-        .. experimental::
-
-            The carried state covered may change without prior notice.
-        """
-        self._check_step_history(history)
-        if history is None:
-            history = SteelStepHistory(self)
-        for name, copy in history.warmstart.items():
-            wp.copy(copy, getattr(self, name))
-        if history.patches is not None:
-            self._friction_patches.copy_history(history.patches)
-        return history
-
-    def restore_step_history(self, history: SteelStepHistory) -> None:
-        """Restore the history saved by :meth:`save_step_history` into this solver.
-
-        .. experimental::
-
-            The carried state covered may change without prior notice.
-        """
-        self._check_step_history(history)
-        for name, copy in history.warmstart.items():
-            wp.copy(getattr(self, name), copy)
-        if history.patches is not None:
-            self._friction_patches.copy_history(history.patches, restore=True)
-
-    def _check_step_history(self, history: SteelStepHistory | None) -> None:
-        if self._update_mass_matrix_interval != 1:
-            raise ValueError("step history requires update_mass_matrix_interval=1")
-        if history is not None and history.solver is not self:
-            raise ValueError("history belongs to another solver")
 
     def differentiable_diagnostics(self, state_out: State) -> DifferentiableDiagnostics:
         """Return the per-world backward diagnostics of the step that wrote ``state_out``.
