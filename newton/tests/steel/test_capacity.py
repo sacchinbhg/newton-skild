@@ -1284,6 +1284,54 @@ def test_watermarks_accumulate_in_captured_steps(test, device):
     test.assertGreater(results[1]["articulation_high_water"], 0)
 
 
+def test_uneven_limit_budgets(test, device):
+    """Compare automatic, exact and one-short budgets across unequal worlds."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for count in (128, 3):
+        world = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        for _ in range(count):
+            body = world.add_link()
+            world.add_shape_sphere(body, radius=0.1)
+            joint = world.add_joint_prismatic(-1, body, axis=newton.Axis.X, limit_lower=-1.0, limit_upper=0.0)
+            world.add_articulation([joint])
+        for _ in range(64):
+            world.add_shape_sphere(world.add_body(), radius=0.1)
+        builder.add_world(world)
+    model = builder.finalize(device=device)
+    rows = np.flatnonzero(model.joint_type.numpy() == int(newton.JointType.PRISMATIC))
+    dofs = model.joint_qd_start.numpy()[rows]
+    initial = model.state()
+    velocity = initial.joint_qd.numpy()
+    velocity[dofs] = 1.0
+    initial.joint_qd.assign(velocity)
+    results = []
+    for budget in (None, 128, 127):
+        solver = SolverSteel(
+            model,
+            solve_mode="colored" if model.device.is_cuda else "serial",
+            articulated_contact_response="propagation",
+            enable_joint_limits=True,
+            joint_limit_activation_gap=0.01,
+            row_watermark=True,
+            warn_constraint_overflow=False,
+            cfm=0.0,
+            articulation_constraint_max=budget,
+        )
+        out = model.state()
+        solver.step(initial, out, None, None, 0.01)
+        short = int(budget == 127)
+        marks = solver.constraint_row_watermarks()
+        test.assertEqual(marks["articulation_raw_high_water"], 128)
+        test.assertEqual(marks["articulation_high_water"], 128 - short)
+        test.assertEqual(marks["articulation_overflow_excess_high_water"], short)
+        test.assertEqual(marks["articulation_overflow_world_steps"], short)
+        np.testing.assert_array_equal(solver.constraint_overflow.numpy()[:2], [bool(short), False])
+        np.testing.assert_allclose(out.joint_qd.numpy()[dofs[128:]], 0.0, atol=2e-5)
+        results.append((out.joint_q.numpy(), out.joint_qd.numpy()))
+    for auto, exact in zip(results[0], results[1], strict=True):
+        np.testing.assert_array_equal(auto, exact)
+
+
 class TestSteelRowWatermark(unittest.TestCase):
     pass
 
@@ -1292,6 +1340,7 @@ cuda_devices = get_cuda_test_devices()
 
 
 for _fn in (
+    test_uneven_limit_budgets,
     test_watermarks_are_zero_when_disabled,
     test_watermarks_track_the_largest_row_counts,
     test_watermarks_record_capacity_overflow,
