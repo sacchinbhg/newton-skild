@@ -42,6 +42,7 @@ from ...sim.articulation import (
 )
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
 from ...utils.deprecation import warn_deprecation
+from ..constraint_schedule import WorldRowSchedule
 from ..contact_gather import _find_body_ranges, gather_contact_side_wrenches
 from ..coupled.interface import CouplingInterface
 from ..coupled.model_view import ModelView
@@ -345,8 +346,6 @@ from .kernels import (
     remove_free_root_transport_from_qdd,
     reserve_propagation_connect_rows,
     reserve_propagation_connect_rows_ordered,
-    reserve_world_row_slots,
-    reserve_world_row_slots_serial,
     reset_row_warmstart,
     restore_body_velocities,
     rotate_mf_rows_to_free_root_anchor,
@@ -5347,7 +5346,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         # the group response, the separate world gather and the separate diagonal pass.
         # The sparse-diagonal solve reads the dense articulation's grouped response directly.
         self._hinv_jt_writes_world = (
-            not self._jy_world_aliased and not self._preelim_active and not self._sparse_diagonal_contact_solve
+            not self._jy_world_aliased
+            and not self._preelim_active
+            and not self._sparse_diagonal_contact_solve
+            and not self._compact_mixed
         )
         self._hinv_jt_tiled_writes_group = not self._hinv_jt_writes_world
         compute_diag = self._hinv_jt_writes_world and not self._sparse_mass_matrix_active
@@ -5459,7 +5461,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 arts = np.flatnonzero(resp_np == 6)
                 if arts.size > 0 and bool(np.all(is_free_np[arts] != 0)):
                     dead_dense_sizes.add(6)
-        self._dead_dense_sizes = frozenset(dead_dense_sizes)
+        self._dead_dense_sizes = frozenset(dead_dense_sizes) | self._propagation_only_sizes
         self._hinv_jt_diag_sizes -= self._dead_dense_sizes
         # Write directly to world buffers without touching _Y_by_size[size] whenever no downstream consumer reads it.
         if (
@@ -10882,6 +10884,21 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Rod trees of the propagation response carry no generalized rows: their contacts and closures are body
         # rows and their dynamics come from the tree factorization, so the dense world solve leaves them out.
         tree_only = self._propagation_rod_trees()
+        self._compact_free = (
+            self._articulated_contact_response == "propagation"
+            and self._max_free_rigid_bodies_per_world >= 64
+            and not self._has_rigid_body_velocity_limits
+            and not self._connect_count
+            and not self._mimic_count
+            and not self._virtual_memory_buffers
+            and not self._differentiable
+            and self._response_provider is None
+            and self._rod_material is None
+        )
+        self._propagation_only_sizes = self._free_body_inertia_sizes if self._compact_free else frozenset()
+        self._compact_mixed = self._compact_free and not self._propagation_only_sizes
+        if self._compact_free:
+            tree_only = tree_only | (self._model_plan.is_free_rigid != 0)
         arts = np.flatnonzero(
             (response_dof_count > 0) & ~tree_only & (articulation_world >= 0) & (articulation_world < world_count)
         )
@@ -10894,6 +10911,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         articulation_world_dof_offset[arts] = offsets
         self._max_world_dofs = int(np.max(world_dof_count)) if len(world_dof_count) else 0
         _check_int32_index_range(worlds=world_count, dense_rows=0, world_dofs=self._max_world_dofs)
+        if self._compact_free:
+            self._max_world_dofs = max(1, self._max_world_dofs)
         padded_indices = np.full((world_count, self._max_world_dofs), -1, dtype=np.int32)
         starts = articulation_dof_start[arts].astype(np.int64)
         dofs, owner = _concatenated_ranges(starts, starts + counts)
@@ -17406,25 +17425,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._art_to_world is None:
             return
 
-        def world_index(element_world):
-            element_world = np.asarray(element_world, dtype=np.int64)
-            listed = np.flatnonzero(element_world >= 0)
-            elements = listed[np.argsort(element_world[listed], kind="stable")]
-            counts = np.bincount(element_world[listed], minlength=self._world_count)
-            start = np.concatenate(([0], np.cumsum(counts))).astype(np.int32)
-            # CUDA reservation launches: the worlds with elements, grouped by the power of two of 32 to 1024
-            # threads that covers each world's element count.
-            listed_worlds = np.flatnonzero(counts).astype(np.int32)
-            block_dims = np.clip(1 << np.ceil(np.log2(counts[listed_worlds])).astype(np.int64), 32, 1024)
-            launches = [
-                (int(block_dim), wp.array(listed_worlds[block_dims == block_dim], dtype=wp.int32, device=device))
-                for block_dim in np.unique(block_dims)
-            ]
-            return (
-                wp.array(start, dtype=wp.int32, device=device),
-                wp.array(elements.astype(np.int32), dtype=wp.int32, device=device),
-                launches,
-            )
+        world_index = functools.partial(WorldRowSchedule, world_count=self._world_count, device=device)
 
         # A serial sweep visits a world's rows in slot order, and the mimic and closure rows of one
         # articulation are coupled, so an atomic reservation would reorder their sweep every step.
@@ -17467,28 +17468,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         if not (self._ordered_rows or ordered):
             launch(ROW_SLOTS_ATOMIC)
             return
-        device = self.model.device
-        world_element_start, world_elements, launches = world_index
         self._row_cursor.zero_()
         launch(ROW_SLOTS_COUNT)
-        if device.is_cuda:
-            for block_dim, worlds in launches:
-                wp.launch_tiled(
-                    reserve_world_row_slots,
-                    dim=[worlds.shape[0]],
-                    inputs=[worlds, world_element_start, world_elements],
-                    outputs=[world_slot_counter, self._row_cursor],
-                    block_dim=block_dim,
-                    device=device,
-                )
-        else:
-            wp.launch(
-                reserve_world_row_slots_serial,
-                dim=self._world_count,
-                inputs=[world_element_start, world_elements],
-                outputs=[world_slot_counter, self._row_cursor],
-                device=device,
-            )
+        world_index.reserve(world_slot_counter, self._row_cursor)
         launch(ROW_SLOTS_WRITE)
 
     def _assign_contact_slots_by_world(
@@ -19464,7 +19446,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._ws_prev_propagation_row_type = wp.full(layout_shape, -1, dtype=wp.int32, device=device)
             self._ws_prev_propagation_row_parent = wp.full(layout_shape, -1, dtype=wp.int32, device=device)
         # Per body: exact and split 6x6 center-of-mass responses, live twist and the impulse accumulated in a sweep.
-        self._propagation_body_response = wp.zeros((bodies, 6, 6), dtype=wp.float32, device=device)
+        # Free bodies and tree links own disjoint entries in the response array.
+        self._propagation_body_response = (
+            self._mf_body_Hinv.view(wp.float32).reshape((bodies, 6, 6))
+            if self._compact_free
+            else wp.zeros((bodies, 6, 6), dtype=wp.float32, device=device)
+        )
         self._propagation_body_response_split = wp.zeros((bodies, 6, 6), dtype=wp.float32, device=device)
         # Contact units (allocated with the colored sweep's units): none.
         self._contact_units = wp.zeros((PROPAGATION_CONTACT_UNIT_BLOCKS * 4,), dtype=wp.float32, device=device)
@@ -19529,11 +19516,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._momentum_dot = wp.zeros((worlds if self._propagation_momentum else 1, 2), dtype=wp.float32, device=device)
         # Articulated-body factorization and scratch of the tree passes.
         self._propagation_joint_S_flat = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
-        self._propagation_tree_Ia = wp.zeros((bodies, 6, 6), dtype=wp.float32, device=device)
+        reuse_inertia = self._compact_free and all(self._propagation_native_tree.values())
+        self._propagation_tree_Ia = (
+            self._propagation_body_response if reuse_inertia else wp.zeros_like(self._propagation_body_response)
+        )
         self._propagation_tree_U = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
         self._propagation_tree_D_chol = wp.zeros((joints, 6, 6), dtype=wp.float32, device=device)
         self._propagation_tree_D_inv = wp.zeros((joints, 6, 6), dtype=wp.float32, device=device)
-        self._propagation_tree_pA = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
+        if not reuse_inertia or self._propagation_same_articulation_any:
+            self._propagation_tree_pA = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
         self._propagation_tree_u = wp.zeros((dofs,), dtype=wp.float32, device=device)
         self._propagation_tree_u_basis = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
         self._propagation_tree_qdd = wp.zeros((dofs,), dtype=wp.float32, device=device)
