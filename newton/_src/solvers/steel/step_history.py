@@ -240,7 +240,8 @@ class StepHistory:
             if patches._vmm_enabled:
                 _clear_grown_patch_rows(patches, self._field("friction_patches.previous.valid").saved_rows)
             # Rows mapped after the save hold the discarded steps' bytes; the next build resets their keys and flags.
-            patches._clean_from.fill_(patches._active_capacity)
+            patches._current_extent.fill_(patches._active_capacity)
+            patches._previous_extent.fill_(patches._active_capacity)
 
     def _restore_kinematics(self, solver: SolverSteel, world_mask: wp.array[wp.bool], target: int) -> None:
         """Carry the selected worlds' saved kinematics and the others' live ones into the ``target`` State token."""

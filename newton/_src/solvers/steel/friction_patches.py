@@ -237,13 +237,12 @@ def _prepare(
     angular_friction_mode: wp.array[wp.int32],
     recovery_phi: wp.array[float],
     key_shift: int,
-    clean_from: wp.array[int],
+    extent: wp.array[int],
     frame: _PatchFrame,
     patches: FrictionPatches,
 ):
     c = wp.tid()
-    # Rows from clean_from on still hold the reset values below: only rows under a contact count are written.
-    if c >= count[0] and c >= clean_from[0]:
+    if c >= wp.max(count[0], extent[0]):
         return
     frame.indices[c] = c
     frame.keys[c] = wp.int64(0x7FFFFFFFFFFFFFFF)
@@ -347,11 +346,6 @@ def _prepare(
     if b >= 0:
         r = wp.min(r, body_radius[b])
     frame.radius[c] = wp.max(r, 1.0e-4)
-
-
-@wp.kernel
-def _mark_clean_from(count: wp.array[int], clean_from: wp.array[int]):
-    clean_from[0] = count[0]
 
 
 @wp.func
@@ -1960,8 +1954,6 @@ class _FrictionPatchState:
         pair_capacity = capacity // (_FLOOD_MIN_CONTACTS + 1) + 1
         self._flood_pair_list = wp.zeros(pair_capacity, dtype=int, device=device)
         self._flood_tiles = min(pair_capacity, 1024)
-        # Every row is reset by the first build; later builds reset only rows a contact count reached.
-        self._clean_from = wp.full(1, capacity, dtype=int, device=device)
 
     def _init_common_state(self, model, capacity, device, pack_pairs=False):
         self.body_world = model.body_world
@@ -1974,6 +1966,7 @@ class _FrictionPatchState:
         self._history_status = wp.zeros(2, dtype=int, device=device)
         self.previous_q = wp.zeros(model.body_count, dtype=wp.transform, device=device)
         # How far each frame's per-contact entries may differ from their cleared values.
+        self._current_extent = wp.full(1, capacity, dtype=int, device=device)
         self._previous_extent = wp.full(1, capacity, dtype=int, device=device)
         self._flood_pair_count = wp.zeros(1, dtype=int, device=device)
         self._pack_pairs = pack_pairs
@@ -2106,7 +2099,6 @@ class _FrictionPatchState:
             raw_init = max(block, min(capacity // 2, 128 * self._vmm_world_count))
         init_cap = min(capacity, ((raw_init + block - 1) // block) * block)
         self.ensure_capacity(init_cap)
-        self._clean_from = wp.full(1, self._active_capacity, dtype=int, device=device)
 
     def ensure_capacity(self, needed: int, *, consumer_streams=()) -> int:
         if not self._vmm_enabled or self._vmm_group is None:
@@ -2147,6 +2139,8 @@ class _FrictionPatchState:
             inputs=[self.current.keys, 0, target * 2],
             device=self._device,
         )
+        self._current_extent.fill_(target)
+        self._previous_extent.fill_(target)
         self._active_capacity = target
         self._flood_tiles = min(target // (_FLOOD_MIN_CONTACTS + 1) + 1, 1024)
         self._vmm_generation = getattr(self, "_vmm_generation", 0) + 1
@@ -2351,14 +2345,14 @@ class _FrictionPatchState:
                 else model.shape_material_friction_mode,
                 recovery_phi,
                 self._key_shift,
-                self._clean_from,
+                self._current_extent,
                 self.current,
                 self.view,
             ],
             device=model.device,
             record_tape=record_tape,
         )
-        wp.launch(_mark_clean_from, dim=1, inputs=[cc, self._clean_from], device=model.device)
+        wp.launch(_record_extent, dim=1, inputs=[cc, cap, self._current_extent], device=model.device)
         wp.utils.radix_sort_pairs(self.current.keys, self.current.indices, cap, 0, self._sort_end_bit)
         if frozen_bodies is not None:
             wp.launch(
@@ -2583,13 +2577,12 @@ class _FrictionPatchState:
             inputs=[count, state.body_q, self.current, self.previous, self.previous_q, self._previous_extent],
             device=state.body_q.device,
         )
-        if self._pack_pairs:
-            wp.launch(
-                _record_extent,
-                dim=1,
-                inputs=[count, self._active_capacity, self._previous_extent],
-                device=state.body_q.device,
-            )
+        wp.launch(
+            _record_extent,
+            dim=1,
+            inputs=[count, self._active_capacity, self._previous_extent],
+            device=state.body_q.device,
+        )
 
     def reset(self, world_mask, world_count):
         """Discard the carried anchors of the worlds selected by a ``(world_count + 1,)`` mask."""
