@@ -1310,7 +1310,7 @@ class DifferentiableStep:
         from .solver_steel import (  # noqa: PLC0415
             _CONTACT_BUILD_THREAD_CAP,
             _ROW_SLOT_UNBOUNDED,
-            _clear_dense_row_state,
+            _clear_row_allocation,
             _finalize_constraint_status,
         )
 
@@ -1341,24 +1341,28 @@ class DifferentiableStep:
         ):
             wp.copy(dst, src)
         threads = min(c.capacity, _CONTACT_BUILD_THREAD_CAP)
-        self.status.cross_world_contacts.zero_()
 
         # Topology: integer bookkeeping, frozen for the derivative and kept off the tape.
         wp.launch(
-            _clear_dense_row_state,
+            _clear_row_allocation,
             dim=solver._world_count,
-            inputs=[c.slot_counter, c.dense_world_flag, self.status.row_dropped_all],
+            outputs=[
+                c.slot_counter,
+                c.dense_world_flag,
+                self.status.row_dropped_all,
+                self.status.dense_first_rejected_slot,
+                c.mf_slot_counter,
+                c.mf_first_rejected,
+                c.propagation_slot_counter,
+                c.propagation_first_rejected,
+                self.status.cross_world_contacts,
+            ],
             device=device,
             record_tape=False,
         )
-        self.status.dense_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
         # Free-body contacts reserve matrix-free slots first and take dense rows after the articulated ones,
         # the order in which the matrix-free kernel sweeps the two families.
         free_rows = int(solver._has_free_rigid_bodies)
-        c.mf_slot_counter.zero_()
-        c.mf_first_rejected.fill_(_ROW_SLOT_UNBOUNDED)
-        c.propagation_slot_counter.zero_()
-        c.propagation_first_rejected.fill_(_ROW_SLOT_UNBOUNDED)
         ordered = int(solver._ordered_rows)
         rows = c.rows
         for size in solver._size_groups:

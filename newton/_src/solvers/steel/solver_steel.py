@@ -906,13 +906,29 @@ def _zero_disabled_gravity_acceleration(disable_gravity: wp.array[wp.bool], acce
 
 
 @wp.kernel
-def _clear_dense_row_state(
-    slot_counter: wp.array[int], dense_contact_world_flag: wp.array[int], dropped: wp.array2d[int]
+def _clear_row_allocation(
+    slot_counter: wp.array[int],
+    dense_contact_world_flag: wp.array[int],
+    dropped: wp.array2d[int],
+    dense_first_rejected: wp.array[int],
+    mf_counter: wp.array[int],
+    mf_first_rejected: wp.array[int],
+    propagation_counter: wp.array[int],
+    propagation_first_rejected: wp.array[int],
+    cross_world_contacts: wp.array[int],
 ):
     """Clear allocation state and row-loss counters together."""
     world = wp.tid()
     slot_counter[world] = 0
     dense_contact_world_flag[world] = 0
+    dense_first_rejected[world] = _ROW_SLOT_UNBOUNDED
+    mf_counter[world] = 0
+    mf_first_rejected[world] = _ROW_SLOT_UNBOUNDED
+    propagation_counter[world] = 0
+    propagation_first_rejected[world] = _ROW_SLOT_UNBOUNDED
+    cross_world_contacts[world] = 0
+    if world == 0:
+        cross_world_contacts[cross_world_contacts.shape[0] - 1] = 0
     for family in range(dropped.shape[0]):
         dropped[family, world] = 0
 
@@ -17574,13 +17590,22 @@ class SolverSteel(SolverBase, CouplingInterface):
         """
         model = self.model
         wp.launch(
-            _clear_dense_row_state,
+            _clear_row_allocation,
             dim=self._world_count,
-            inputs=[self._slot_counter, self._dense_contact_world_flag, self._row_dropped_all],
+            outputs=[
+                self._slot_counter,
+                self._dense_contact_world_flag,
+                self._row_dropped_all,
+                self._dense_first_rejected_slot,
+                self._mf_slot_counter,
+                self._mf_first_rejected_slot,
+                self._propagation_slot_counter,
+                self._propagation_first_rejected_slot,
+                self._cross_world_contacts,
+            ],
             device=model.device,
         )
         self._propagation_clear_rows()
-        self._dense_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
         if self._has_drive_rows:
 
             def launch_drives(mode):
@@ -17635,10 +17660,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._has_contact_target_velocity and mf_contact_active:
             self._mf_target_velocity.zero_()
 
-        self._cross_world_contacts.zero_()
         if mf_active:
-            self._mf_slot_counter.zero_()
-            self._mf_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
             # The finalize kernels only run when contacts exist.
             self._mf_constraint_count.zero_()
             self._mf_impulses.zero_()
@@ -19975,10 +19997,8 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _propagation_clear_rows(self) -> None:
         """Reset the per-step propagation row and body state before the rows are allocated."""
-        self._propagation_slot_counter.zero_()
         if self._contact_units_on:
             self._contact_response_count.zero_()
-        self._propagation_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
         if self._propagation_active:
             # Only the previous step's rows can hold values: zero those instead of the whole capacity.
             wp.launch(
