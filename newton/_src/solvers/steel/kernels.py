@@ -11147,6 +11147,81 @@ def add_free_rigid_angular_torques_to_contact_f(
 
 
 @wp.kernel
+def sweep_free_velocity_limits(
+    bodies: wp.array[int],
+    owner: wp.array[int],
+    starts: wp.array[int],
+    flags: wp.array[int],
+    active: wp.array[int],
+    linear: wp.array[float],
+    angular: wp.array[float],
+    anchors: wp.array[wp.quat],
+    predicted: wp.array[float],
+    mobility: wp.array[wp.spatial_matrix],
+    fraction: float,
+    iterations: int,
+    worlds: wp.array[int],
+    offsets: wp.array[int],
+    cfm: float,
+    stateless: bool,
+    impulses: wp.array2d[float],
+    twist: wp.array2d[float],
+    velocity: wp.array[float],
+):
+    """Project the signed world-axis speed bounds in the free root's anchor frame."""
+    candidate = wp.tid()
+    body = bodies[candidate]
+    art = owner[body]
+    if active[art] == 0 or (flags[body] & BodyFlags.KINEMATIC) != 0:
+        return
+    if not (0.0 < linear[body] and wp.isfinite(linear[body])) and not (
+        0.0 < angular[body] and wp.isfinite(angular[body])
+    ):
+        return
+    world = worlds[art]
+    base = offsets[candidate]
+    first = starts[art]
+    anchor = anchors[art]
+    v = wp.spatial_vector()
+    for k in range(6):
+        v[k] = twist[body, k]
+    for _iteration in range(iterations):
+        for axis in range(6):
+            limit = wp.where(axis < 3, linear[body], angular[body])
+            if limit <= 0.0 or not wp.isfinite(limit):
+                continue
+            if fraction > 0.0:
+                d = first + 3 * (axis // 3)
+                initial = wp.vec3(predicted[d], predicted[d + 1], predicted[d + 2])
+                if wp.abs(_anchor_to_world(anchor, initial)[axis % 3]) < fraction * limit:
+                    continue
+            unit = wp.vec3()
+            unit[axis % 3] = 1.0
+            direction = wp.quat_rotate_inv(anchor, unit)
+            row = wp.spatial_vector()
+            for k in range(3):
+                row[3 * (axis // 3) + k] = direction[k]
+            response = mobility[body] * row
+            diagonal = cfm + wp.dot(row, response)
+            if diagonal <= 0.0:
+                continue
+            # Contacts can release a bound from an earlier sweep. Visit lower then upper.
+            for side in range(2):
+                sign = 1.0 - 2.0 * float(side)
+                slot = base + 2 * axis + side
+                old = float(0.0)
+                if not stateless:
+                    old = impulses[world, slot]
+                residual = limit + sign * wp.dot(row, v)
+                updated = wp.max(0.0, old - residual * (1.0 / diagonal))
+                impulses[world, slot] = updated
+                v += response * (sign * (updated - old))
+    for k in range(6):
+        twist[body, k] = v[k]
+        velocity[first + k] = v[k]
+
+
+@wp.kernel
 def allocate_rigid_velocity_limit_slots(
     free_rigid_body_indices: wp.array[int],
     body_to_articulation: wp.array[int],

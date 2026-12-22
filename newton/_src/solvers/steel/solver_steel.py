@@ -370,6 +370,7 @@ from .kernels import (
     store_mimic_coupling_inputs,
     store_propagation_connect_impulses,
     subtract_arrays,
+    sweep_free_velocity_limits,
     trisolve_loop,
     update_body_qd_from_featherstone,
     update_qdd_from_velocity,
@@ -5320,7 +5321,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._setup_propagation(model)
         self._mf_contact_rows_possible = bool(self._has_free_rigid_bodies and not self._propagation_active)
         self._mf_rows_possible = bool(
-            self._has_free_rigid_bodies and (not self._propagation_active or self._has_rigid_body_velocity_limits)
+            self._has_free_rigid_bodies
+            and (not self._propagation_active or (self._has_rigid_body_velocity_limits and not self._compact_free))
         )
         # The propagation response leaves the free-body rows to velocity limits, at most two per axis of a free body.
         self._mf_row_capacity = self._free_body_constraint_max
@@ -10959,13 +10961,17 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._compact_free = (
             self._articulated_contact_response == "propagation"
             and self._max_free_rigid_bodies_per_world >= 64
-            and not self._has_rigid_body_velocity_limits
             and not self._connect_count
             and not self._mimic_count
             and not self._virtual_memory_buffers
             and not self._differentiable
             and self._response_provider is None
             and self._rod_material is None
+        )
+        self._compact_velocity_limits = (
+            self._compact_free
+            and self._has_rigid_body_velocity_limits
+            and not np.isinf(self._velocity_limit_activation_fraction)
         )
         self._propagation_only_sizes = self._free_body_inertia_sizes if self._compact_free else frozenset()
         self._compact_mixed = self._compact_free and not self._propagation_only_sizes
@@ -11825,7 +11831,27 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._rigid_velocity_limit_sign = None
             return
         self._mf_body_Hinv = wp.zeros((model.body_count,), dtype=wp.spatial_matrix, device=device)
-        if self._has_rigid_body_velocity_limits:
+        if self._compact_velocity_limits:
+            arts = self._body_to_articulation.numpy()[self._model_plan.response_free_rigid_body_indices]
+            worlds = self._model_plan.articulation_world[arts]
+            counts = np.bincount(worlds, minlength=self._world_count).astype(np.int32)
+            order = np.argsort(worlds, kind="stable")
+            local = np.empty(len(arts), dtype=np.int32)
+            local[order] = np.arange(len(arts)) - np.repeat(np.cumsum(counts) - counts, counts)
+            self._free_limit_offsets = wp.array(local * 12, dtype=int, device=device)
+            self._free_limit_counts = wp.array(counts * 12, dtype=int, device=device)
+            self._free_limit_impulses = wp.zeros(
+                (self._world_count, 12 * self._max_free_rigid_bodies_per_world), dtype=float, device=device
+            )
+            if self._nesterov_momentum:
+                dofs = np.full((self._world_count, 6 * self._max_free_rigid_bodies_per_world), -1, dtype=np.int32)
+                start = self._model_plan.articulation_dof_start[arts]
+                axes = np.arange(6)
+                dofs[worlds[:, None], 6 * local[:, None] + axes] = start[:, None] + axes
+                self._momentum_dofs = wp.array(
+                    np.concatenate((self._world_dof_indices.numpy(), dofs), axis=1), dtype=int, device=device
+                )
+        if self._has_rigid_body_velocity_limits and not self._compact_free:
             # Lower/upper rows for the three linear and three angular velocity components.
             count = 12 * self._free_rigid_body_count
             self._rigid_velocity_limit_slot = wp.full((count,), -1, dtype=wp.int32, device=device)
@@ -12762,9 +12788,19 @@ class SolverSteel(SolverBase, CouplingInterface):
         h.dense = rows(self._constraint_count, self._impulses, self._row_type, self._row_parent)
         h.free = rows(self._mf_constraint_count, self._mf_impulses, self._mf_row_type, self._mf_row_parent)
         h.dofs, h.velocity = self._world_dof_indices, self._v_out
+        if self._compact_velocity_limits:
+            h.dofs = self._momentum_dofs
+            kinds = wp.full(
+                self._free_limit_impulses.shape,
+                int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT),
+                dtype=int,
+                device=model.device,
+            )
+            h.free = rows(self._free_limit_counts, self._free_limit_impulses, kinds, None)
+            self._free_limit_kinds = kinds
         h.prev_velocity = wp.empty_like(h.velocity)
         worlds, device = self._world_count, model.device
-        width = self._impulses.shape[1] + self._mf_impulses.shape[1]
+        width = self._impulses.shape[1] + h.free.impulses.shape[1]
         if propagation:
             h.prop = rows(
                 self._propagation_constraint_count,
@@ -13467,7 +13503,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             (
                 self._enable_joint_velocity_limits
                 or self._velocity_limits_fused
-                or (self._has_rigid_body_velocity_limits and self._has_free_rigid_bodies)
+                or self._rigid_velocity_limit_slot is not None
             )
             and not np.isinf(self._velocity_limit_activation_fraction)
         ) or bool(self._joint_friction_warp_kernels)
@@ -17774,6 +17810,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             # The finalize kernels only run when contacts exist.
             self._mf_constraint_count.zero_()
             self._mf_impulses.zero_()
+        if self._compact_velocity_limits:
+            self._free_limit_impulses.zero_()
 
         is_free_rigid = self._is_free_rigid if self._is_free_rigid is not None else self._dummy_is_free_rigid
         mf_slot_counter = self._mf_slot_counter if mf_active else self._dummy_mf_slot_counter
@@ -22039,6 +22077,33 @@ class SolverSteel(SolverBase, CouplingInterface):
             elif self._propagation_partial_pass:
                 # Only the rod trees wait for the block's end: every other articulation propagates each sweep.
                 self._propagation_propagate_impulses(rods=False)
+            if self._compact_velocity_limits and (not contact_then_internal or last):
+                # In the split schedule all speed projections follow the contact
+                # sweeps. Independent bodies can do these iterations in one launch.
+                wp.launch(
+                    sweep_free_velocity_limits,
+                    dim=self._free_rigid_body_count,
+                    inputs=[
+                        self._free_rigid_body_indices,
+                        self._body_to_articulation,
+                        self._articulation_dof_start,
+                        model.body_flags,
+                        self._constraint_art_active,
+                        self._rigid_body_max_linear_velocity,
+                        self._rigid_body_max_angular_velocity,
+                        self._free_root_anchor,
+                        self._v_hat,
+                        self._mf_body_Hinv,
+                        self._velocity_limit_activation_fraction,
+                        iterations if contact_then_internal else 1,
+                        self._art_to_world,
+                        self._free_limit_offsets,
+                        self._cfm,
+                        self._stateless_velocity_limits,
+                    ],
+                    outputs=[self._free_limit_impulses, self._propagation_body_qd, self._v_out],
+                    device=model.device,
+                )
             if has_velocity_limits and not contact_then_internal:
                 phase(5, iteration_offset=iteration)
         if contact_then_internal and (has_internal_rows or has_velocity_limits):
@@ -22222,7 +22287,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         It runs one block per world, so it is on only while the worlds fit one block per SM.
         """
         self._latency_fused = False
-        if self._parallel_limits or self._vmm_mf_enabled:
+        if self._parallel_limits or self._compact_velocity_limits or self._vmm_mf_enabled:
             return
         if not (
             model.device.is_cuda

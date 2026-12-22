@@ -319,6 +319,13 @@ class TestSteelSubsteps(unittest.TestCase):
     def test_compact_velocity_limits(self):
         """Match signed rows on an asymmetric box with a rotated parent anchor."""
 
+        self._check_free_velocity_limits("cuda:0", "colored", 32)
+
+    def test_wide_free_velocity_limits(self):
+        """Interleaved contacts can release a signed bound even with ample row capacity."""
+        self._check_free_velocity_limits("cpu", "serial", 1024)
+
+    def _check_free_velocity_limits(self, device, mode, capacity):
         def run(count, schedule, fraction):
             b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
             SolverSteel.register_custom_attributes(b)
@@ -335,13 +342,13 @@ class TestSteelSubsteps(unittest.TestCase):
                 anchor = wp.transform(wp.vec3(float(i), 0.0, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.6))
                 b.add_articulation([b.add_joint_free(child=body, parent_xform=anchor)])
             b.add_ground_plane()
-            m = b.finalize(device="cuda:0")
+            m = b.finalize(device=device)
             m.joint_qd.assign(np.tile(np.array([4.0, -1.0, -0.2, 1.0, -2.0, 3.0], dtype=np.float32), count))
             solver = SolverSteel(
                 m,
                 articulated_contact_response="propagation",
-                solve_mode="colored",
-                free_body_constraint_max=32,
+                solve_mode=mode,
+                free_body_constraint_max=capacity,
                 articulation_constraint_max=32,
                 propagation_constraint_max=512,
                 iterations=4,
