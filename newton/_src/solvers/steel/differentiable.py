@@ -4055,6 +4055,7 @@ class DifferentiableStep:
                     model.joint_target_ke,
                     model.joint_target_kd,
                     solver._art_to_world,
+                    solver._constraint_art_active,
                     c.max_rows,
                 ],
                 outputs=[c.drive_slot, c.slot_counter, mode, solver._row_cursor],

@@ -7,7 +7,7 @@ import os
 import re
 import warnings
 import weakref
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import cache
 from typing import TYPE_CHECKING, Literal
@@ -22,6 +22,7 @@ from ...geometry.flags import MeshProperties, ShapeFlags
 from ...geometry.utils import _scan_scratch_size, scan_with_total
 from ...sim import (
     BodyFlags,
+    CollisionPipeline,
     Contacts,
     Control,
     JointTargetMode,
@@ -45,7 +46,13 @@ from ..contact_gather import _find_body_ranges, gather_contact_side_wrenches
 from ..coupled.interface import CouplingInterface
 from ..coupled.model_view import ModelView
 from ..solver import SolverBase
-from . import blocked_cholesky, closure_direct_compact, closure_direct_sparse, closure_direct_sweep, latency_fused
+from . import (
+    blocked_cholesky,
+    closure_direct_compact,
+    closure_direct_sparse,
+    closure_direct_sweep,
+    latency_fused,
+)
 from . import contact_compliance as _contact_compliance
 from . import dense_trisolve as _dense_trisolve
 from . import rod_chain_fk as _rod_chain_fk
@@ -85,7 +92,11 @@ from .contact_torsion import (
     validate_torsion_step,
 )
 from .contact_unit_sweep import ContactUnitSweep
-from .cpu_fallback import pgs_solve_mf_gs_cpu, pgs_solve_propagation_contact_cpu, reject_cpu_unsupported_features
+from .cpu_fallback import (
+    pgs_solve_mf_gs_cpu,
+    pgs_solve_propagation_contact_cpu,
+    reject_cpu_unsupported_features,
+)
 from .differentiable import (
     DifferentiableDiagnostics,
     DifferentiableOptions,
@@ -94,7 +105,12 @@ from .differentiable import (
     validate_differentiable_options,
 )
 from .friction import FRICTION_PAIR_CUDA, PATCH_ELLIPSOID_CUDA, coupled_contact_cuda
-from .friction_patches import _FrictionPatchState, finish_patch_impulses, link_patch_rows, seed_patch_impulses
+from .friction_patches import (
+    _FrictionPatchState,
+    finish_patch_impulses,
+    link_patch_rows,
+    seed_patch_impulses,
+)
 from .immediate_block import ImmediateBlock
 from .immediate_coloring import ImmediateColoring, packed_responses, packed_restitution
 from .implicit_velocity import (
@@ -366,6 +382,7 @@ from .kernels import (
 from .propagation_block import PropagationBlock
 from .provider_response import ProviderPropagation
 from .rod import RodMaterial, build_propagation_rod_loop_rows
+from .runtime_slots import apply_membership, preserve_inactive
 from .sleeping import _publish_body_awake, _SleepState
 from .sparse_contact import (
     _get_build_sparse_joint_limit_rows_kernel,
@@ -2651,6 +2668,32 @@ class SolverSteel(SolverBase, CouplingInterface):
     """
 
     supports_body_disable_gravity = True
+    supports_collision_pipeline = True
+
+    @property
+    def collision_pipeline(self) -> CollisionPipeline | None:
+        """Pipeline bound to the solver's contact buffers at construction, or None for external detection."""
+        return self._collision_pipeline
+
+    @collision_pipeline.setter
+    def collision_pipeline(self, pipeline: CollisionPipeline | None) -> None:
+        # SolverBase initializes the public attribute alongside its contact buffers.
+        if hasattr(self, "_collision_pipeline"):
+            raise AttributeError("collision_pipeline is set at construction; construct a new solver to change it")
+        self._collision_pipeline = pipeline
+
+    contact_damping_ratio = _ConstructionOption()
+    contact_hertz = _ConstructionOption()
+    contact_surface_normal_velocity = _ConstructionOption()
+    local_d6 = _ConstructionOption()
+    local_d6_child_trees = _ConstructionOption()
+    local_d6_warmstart_decay = _ConstructionOption()
+    parallel_contact_rows = _ConstructionOption()
+    propagation_grouped_pairs = _ConstructionOption()
+    sleep_motion_threshold = _ConstructionOption()
+    substeps = _ConstructionOption()
+    temporal_iterations = _ConstructionOption()
+
 
     class ObservableKind(SolverBase.ObservableKind):
         """Standard and Steel-specific observable kinds.
@@ -3017,6 +3060,18 @@ class SolverSteel(SolverBase, CouplingInterface):
         self,
         model: Model,
         *,
+        collision_pipeline: CollisionPipeline | None = None,
+        substeps: int = 1,
+        local_d6: Literal['off', 'ordered', 'islands'] = 'off',
+        local_d6_warmstart_decay: float = 0.0,
+        local_d6_child_trees: Mapping[int, Iterable[int]] | None = None,
+        contact_hertz: float | None = None,
+        temporal_iterations: bool = False,
+        contact_damping_ratio: float = 1.0,
+        contact_surface_normal_velocity: bool = False,
+        sleep_motion_threshold: float = 0.0,
+        propagation_grouped_pairs: bool = False,
+        parallel_contact_rows: bool = False,
         solve_mode: Literal["serial", "colored"] = "serial",
         iterations: int = 12,
         baumgarte: float = 0.2,
@@ -3036,7 +3091,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         propagation_same_articulation_contact_max: int | None = None,
         warn_constraint_overflow: bool = True,
         row_watermark: bool = False,
-        drive_mode: Literal["augmented", "rows"] = "augmented",
+        drive_mode: Literal["augmented", "scaled", "rows"] = "augmented",
         fuse_joint_velocity_limits: bool = True,
         enable_bilateral_preelimination: bool = False,
         bilateral_preelimination_include_mimics: bool = True,
@@ -3077,7 +3132,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         pinch_blocks: bool | None = None,
         propagation_cached_response: bool = True,
         propagation_cached_response_body_max: int = 8,
-        propagation_color_order: Literal["contact", "longest_first", "rotating"] = "contact",
+        propagation_color_order: Literal["contact", "longest_first", "rotating", "compact", "split"] = "contact",
         propagation_interval: int = 1,
         friction_combine: Literal["average", "min", "multiply", "max"] = "average",
         restitution_combine: Literal["average", "min", "multiply", "max"] = "average",
@@ -4430,7 +4485,25 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._warned_constant_speculative = False
         self._contact_torsion_device = bool(contact_torsion_device)
         self._compliance = None
-        super().__init__(model)
+        super().__init__(model, collision_pipeline=collision_pipeline)
+        self._contact_damping_ratio = contact_damping_ratio
+        self._contact_hertz = contact_hertz
+        self._contact_surface_normal_velocity = contact_surface_normal_velocity
+        self._local_d6 = local_d6
+        self._local_d6_child_trees = local_d6_child_trees
+        self._local_d6_warmstart_decay = local_d6_warmstart_decay
+        self._parallel_contact_rows = parallel_contact_rows
+        self._propagation_grouped_pairs = propagation_grouped_pairs
+        self._substeps = substeps
+        self._temporal_iterations = temporal_iterations
+        if substeps != 1 or temporal_iterations or contact_hertz is not None or contact_damping_ratio != 1.0:
+            raise ValueError("Steel temporal stepping is unavailable")
+        if local_d6 != "off" or local_d6_child_trees is not None or local_d6_warmstart_decay != 0.0:
+            raise ValueError("Steel local D6 is unavailable")
+        if parallel_contact_rows or propagation_grouped_pairs or contact_surface_normal_velocity:
+            raise ValueError("Steel grouped and parallel contact options are unavailable")
+        self._temporal_steps = 1
+        self._local_joints = None
         self._differentiable = bool(differentiable)
         self._differentiable_options = differentiable_options
         response_provider = self._kernel_overrides.get("response_provider")
@@ -4620,6 +4693,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise ValueError(
                 f"friction_patch_limit_surface must be 'anchors' or 'ellipsoid', got {friction_patch_limit_surface!r}"
             )
+        self._friction_patch_limit_surface = friction_patch_limit_surface
         self._friction_patch_ellipsoid = friction_patch_limit_surface == "ellipsoid" and self._friction_anchors_enabled
         if friction_patch_limit_surface == "ellipsoid" and not self._friction_anchors_enabled:
             warnings.warn(
@@ -5782,8 +5856,23 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._enable_sleeping = bool(enable_sleeping)
         self._sleep_linear_threshold = float(sleep_linear_threshold)
         self._sleep_angular_threshold = float(sleep_angular_threshold)
+        self._sleep_motion_threshold = _finite_non_negative("sleep_motion_threshold", sleep_motion_threshold)
+        with np.errstate(over="ignore", under="ignore"):
+            squared = np.float32(self._sleep_motion_threshold * self._sleep_motion_threshold)
+        if self._sleep_motion_threshold and not 0.0 < squared < np.inf:
+            raise ValueError("sleep_motion_threshold squared must be finite and positive in float32")
+        self._sleep_motion_threshold_sq = float(squared)
+        if self._sleep_motion_threshold and not self._enable_sleeping:
+            raise ValueError("sleep_motion_threshold requires enable_sleeping")
         self._sleep_quiet_time = float(sleep_quiet_time)
         self._sleep_skip_constraints = bool(sleep_skip_constraints)
+        self._slot_arts = wp.ones_like(self._dynamics_art_active) if enable_sleeping else self._dynamics_art_active
+        self._slot_bodies = wp.ones_like(self._dynamics_body_active) if enable_sleeping else self._dynamics_body_active
+        self._runtime_slots = False
+        self._slot_inserted = wp.empty(model.articulation_count, dtype=bool, device=model.device)
+        self._slot_limit_q_index = None
+        if self._enable_joint_limits and self._joint_limit_sizes and not (enable_sleeping and sleep_skip_constraints):
+            self._slot_limit_q_index = wp.clone(self._joint_limit_q_index)
         self._sleeping = (
             _SleepState(
                 self,
@@ -6768,6 +6857,70 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=self.model.device,
         )
 
+    def set_local_joint_endpoints(self, state: State, endpoints: wp.array[wp.vec2i]) -> wp.array[wp.bool]:
+        """Reassign standalone D6 and revolute endpoints on the model device.
+
+        Call after applying membership and before collision. Each free endpoint
+        may move to another active free body in the same world. A link may move
+        within its own tree. A child link may also move to a tree reserved
+        with ``local_d6_child_trees``. World anchors stay fixed. The original joint frames,
+        drives, limits and collision exclusions remain in effect. Author movable
+        attachments with ``collision_filter_parent=False``.
+
+        Kinematic bodies are not valid endpoints.
+
+        Call once before capturing the solve or include the edits in the graph.
+        Invalid requests disable the joint and leave its previous endpoints in
+        place. Successful changes reset joint coordinates, speeds and reactions.
+        A valid request reattaches a detached joint if its authored
+        ``model.joint_enabled`` flag is true. Edits are local to this solver.
+
+        Args:
+            state: Next input state.
+            endpoints: Parent and child body IDs per model joint. Only standalone
+                rows are read. Use -1 for a world anchor.
+
+        Returns:
+            Solver-owned attachment mask per model joint, updated by endpoint
+            and membership edits. Entries for tree joints are false.
+        """
+        if self._local_joints is None:
+            raise ValueError("Endpoint edits require standalone joints and local_d6 enabled")
+        if (
+            endpoints.dtype != wp.vec2i
+            or endpoints.shape != (self.model.joint_count,)
+            or endpoints.device != self.model.device
+        ):
+            raise ValueError("Expected one parent-child pair per joint on the model device")
+        return self._local_joints.rebind(self, state, endpoints)
+
+    def set_articulation_activity(self, state: State, active: wp.array[wp.bool]) -> wp.array[wp.int32]:
+        """Activate or remove prebuilt free bodies and complete articulation templates.
+
+        Call before the next collision pass. Populate the incoming
+        joint coordinates and velocities for reused slots first. Forward kinematics
+        publishes them for collision. Rebuild contacts after edits. With external
+        collision detection, pass the returned mask to
+        :meth:`~newton.CollisionPipeline.collide` as ``body_active``.
+        A solver-owned pipeline uses the mask automatically.
+        Newly activated slots publish poses and restart their mass update interval.
+        Other articulations keep their refresh schedule. Removed bodies lose
+        their anchors and warm starts. Reattach detached local joints with
+        :meth:`set_local_joint_endpoints`. Call before capturing the step, or include this operation
+        in the captured graph.
+        This experimental operation excludes connect and mimic constraints.
+
+        Args:
+            state: Next input state, including initialized coordinates for newly active slots.
+            active: Boolean membership per articulation on the model device.
+
+        Returns:
+            Solver-owned integer mask per body, updated in place on subsequent
+            calls. A zero entry excludes the body's shapes from collision.
+        """
+        apply_membership(self, state, active)
+        return self._slot_bodies
+
     @override
     def reset(
         self,
@@ -6817,6 +6970,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         del flags
         if self._vmm_closed:
             raise RuntimeError("Cannot reset a closed SolverSteel.")
+        if self._collision_pipeline is not None:
+            self._collision_pipeline.reset_contact_matching(world_mask)
         # A reset distribution is not a repeated solve: unselected worlds keep their live history.
         self._coupling_history_snapshot_pending = False
         self._coupling_history_restore_pending = False
@@ -7689,7 +7844,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Free-body contacts use the propagation rows, or there are none.
             return min(max(rows, _AUTO_FREE_BODY_CONSTRAINT_MIN), _AUTO_FREE_BODY_CONSTRAINT_MAX)
         # Shared with the collision pipeline's capacity estimate and articulation_constraint_max.
-        from ...sim.collide import _estimate_rigid_contact_max, _estimate_rigid_contacts_per_pair_world  # noqa: PLC0415
+        from ...sim.collide import (  # noqa: PLC0415
+            _estimate_rigid_contact_max,
+            _estimate_rigid_contacts_per_pair_world,
+        )
         from .contact_angular_friction import _free_rigid_route_body_mask  # noqa: PLC0415
 
         # A contact takes free-body rows when each of its bodies is free, static or without response DOFs.
@@ -11231,7 +11389,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._H_bufs = (self._H_by_size, {size: wp.zeros_like(h) for size, h in self._H_by_size.items()})
             self._J_bufs = (self._J_by_size, {size: wp.zeros_like(j) for size, j in self._J_by_size.items()})
 
-        max_contacts = model.rigid_contact_max
+        max_contacts = model.rigid_contact_max if self.contacts is None else self.contacts.rigid_contact_max
         if max_contacts is None:
             # No collision pipeline has published a capacity yet; use the pipeline's estimator.
             from ...sim.collide import _estimate_rigid_contact_max  # noqa: PLC0415
@@ -13388,6 +13546,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         Returns:
             ``state_out``.
         """
+        if self._collision_pipeline is not None:
+            contacts = self._resolve_step_contacts(contacts)
         if self._contact_compliance:
             # Reject unsupported state before any stage can launch work.
             _contact_compliance.validate_step(self)
@@ -13400,6 +13560,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 f"{contacts.rigid_contact_max} slots, but solver scratch was allocated for "
                 f"{self._max_contacts_alloc}. Set model.rigid_contact_max before constructing the solver."
             )
+        if self._collision_pipeline is not None:
+            frequency = self._resolved_collision_frequency_type(SolverBase.CollisionSlot.RIGID)
+            if frequency == SolverBase.CollisionFrequencyType.PRE_INIT:
+                if self.model.articulation_count:
+                    eval_fk(self.model, state_in.joint_q, state_in.joint_qd, state_in)
+                mask = self._slot_bodies if self._runtime_slots else None
+                self._collision_pipeline.collide(state_in, contacts, dt=dt, body_active=mask)
+            elif frequency != SolverBase.CollisionFrequencyType.NONE:
+                raise ValueError("Steel supports only AUTO, PRE_INIT and NONE for rigid collision detection")
         if self._differentiable_step is not None:
             if self._differentiable_rejection is not None:
                 raise ValueError(self._differentiable_rejection)
@@ -13884,6 +14053,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._distance_limit_count:
             self._project_distance_limits(distance_limit_joint_q_prev, state_out)
         self._stage7_update_kinematics(state_out)
+        if self._runtime_slots:
+            preserve_inactive(self, state_in, state_out)
         if self._sleeping is not None:
             self._sleeping.finish(state_in, state_out, state_aug, dt)
         if self._ivt_buffers is not None:
@@ -17427,6 +17598,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         model.joint_target_ke,
                         model.joint_target_kd,
                         self._art_to_world,
+                        self._constraint_art_active,
                         self._vmm_mapped_dense_rows
                         if (self._vmm_dense_enabled and self._vmm_step_clamped)
                         else self._articulation_constraint_max,
@@ -17480,6 +17652,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Sleeping islands get no joint-limit or contact rows (their limit coordinates and
         # contact response are masked) when they skip constraints.
         limit_q_index = self._joint_limit_q_index
+        if self._slot_limit_q_index is not None:
+            limit_q_index = self._slot_limit_q_index
         contact_response = self._body_has_response_dofs
         frozen_bodies = None
         if sleeping is not None:
@@ -17653,7 +17827,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                             self._articulation_dof_start,
                             self._art_to_world,
                             self._group_to_art[size],
-                            self._joint_limit_q_index,
+                            limit_q_index,
                             model.joint_limit_lower,
                             model.joint_limit_upper,
                             state_in.joint_q,

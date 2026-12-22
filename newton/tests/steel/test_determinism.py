@@ -118,12 +118,13 @@ def test_crba_fill_par_dof_is_batch_invariant(test, device):
         wp.array(np.tile(inertia, (n, 1, 1)), dtype=wp.spatial_matrix, device=device),
         wp.array(np.arange(n, dtype=np.int32), dtype=wp.int32, device=device),
         dof_count,
+        wp.zeros(n * dof_count, dtype=float, device=device),
     ]
 
     reference = None
     for _launch in range(CRBA_LAUNCHES):
         H = wp.zeros((n, dof_count, dof_count), dtype=wp.float32, device=device)
-        wp.launch(crba_fill_par_dof, dim=n * dof_count, inputs=inputs, outputs=[H], device=device, block_dim=128)
+        wp.launch(crba_fill_par_dof, dim=n * dof_count, inputs=inputs[:-1], outputs=[H], device=device, block_dim=128)
         H = H.numpy()
         np.testing.assert_array_equal(H, np.swapaxes(H, 1, 2), err_msg="H is not exactly symmetric")
         np.testing.assert_array_equal(H, np.broadcast_to(H[0], H.shape), err_msg="identical articulations differ")

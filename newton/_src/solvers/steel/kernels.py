@@ -5219,6 +5219,45 @@ def _point_wrench(
     return wp.spatial_vector(force, wp.cross(point - origin, force))
 
 
+@wp.func
+def _response_body(body: int, art: int, response_dof_count: wp.array[int]):
+    """Keep geometry on zero-DOF bodies but omit their solver response."""
+    if body >= 0 and art >= 0 and response_dof_count[art] > 0:
+        return body
+    return -1
+
+
+@wp.func
+def contact_normal_bias(
+    phi: float,
+    beta: float,
+    speculative_scale: float,
+    dt: float,
+    bounds: wp.array2d[float],
+    world: int,
+    row: int,
+):
+    """Limit separation speed for penetrating rows and allow closing across a positive gap."""
+    if phi < 0.0:
+        bias = beta * phi / dt
+        bound = bounds[world, row]
+        if wp.isfinite(bound):
+            bias = wp.max(bias, -bound)
+        return bias
+    return speculative_scale * phi / dt
+
+
+@wp.func
+def _contact_bodies(shape_a: int, shape_b: int, shape_body: wp.array[int]):
+    body_a = -1
+    body_b = -1
+    if shape_a >= 0:
+        body_a = shape_body[shape_a]
+    if shape_b >= 0:
+        body_b = shape_body[shape_b]
+    return body_a, body_b
+
+
 @wp.kernel
 def accumulate_contact_wrenches_from_impulses(
     contact_count: wp.array[wp.int32],
@@ -5290,12 +5329,7 @@ def accumulate_contact_wrenches_from_impulses(
         return
     shape_a = contact_shape0[c]
     shape_b = contact_shape1[c]
-    body_a = -1
-    body_b = -1
-    if shape_a >= 0:
-        body_a = shape_body[shape_a]
-    if shape_b >= 0:
-        body_b = shape_body[shape_b]
+    body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
     # The rows act along the B-to-A normal at the points the row builders use.
     normal = -contact_normal[c]
     point_a, point_b = _contact_points_world(
@@ -7621,6 +7655,7 @@ def allocate_physx_drive_slots(
     joint_target_ke: wp.array[float],
     joint_target_kd: wp.array[float],
     art_to_world: wp.array[int],
+    articulation_active: wp.array[int],
     max_constraints: int,
     # outputs
     drive_slot: wp.array[int],
@@ -7640,6 +7675,8 @@ def allocate_physx_drive_slots(
     dof_base = articulation_dof_start[art]
     for d in range(articulation_H_rows[art]):
         drive_slot[dof_base + d] = -1
+    if articulation_active[art] == 0:
+        return
 
     for j in range(articulation_start[art], articulation_joint_end[art]):
         jtype = joint_type[j]
@@ -8088,12 +8125,7 @@ def _allocate_world_contact_slot(
     shape_a = contact_shape0[c]
     shape_b = contact_shape1[c]
 
-    body_a = -1
-    body_b = -1
-    if shape_a >= 0:
-        body_a = shape_body[shape_a]
-    if shape_b >= 0:
-        body_b = shape_body[shape_b]
+    body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
 
     art_a = -1
     art_b = -1
@@ -8185,9 +8217,11 @@ def _allocate_world_contact_slot(
         if (a_non_free or b_non_free) and not dense_same:
             is_propagation = True
 
-    # Every normal row survives; only the selected patch anchors receive friction rows.
+    # Only the selected patch anchors receive friction rows.
     slots_needed = 1
-    add_friction = phi <= contact_friction_gap_limit
+    # Unbounded point friction selects kernels that index fixed triples.
+    # A NaN gap must not shorten a triple and shift every later contact.
+    add_friction = contact_friction_gap_limit == wp.inf or phi <= contact_friction_gap_limit
     if friction_patches.enabled != 0:
         add_friction = add_friction and friction_patches.weight[c] > 0.0
     if add_friction:
@@ -9009,12 +9043,7 @@ def populate_world_J_for_compact_size(
 
         shape_a = contact_shape0[c]
         shape_b = contact_shape1[c]
-        body_a = -1
-        body_b = -1
-        if shape_a >= 0:
-            body_a = shape_body[shape_a]
-        if shape_b >= 0:
-            body_b = shape_body[shape_b]
+        body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
 
         normal = -contact_normal[c]
         point_a_world, point_b_world = _contact_points_world(
@@ -9125,12 +9154,7 @@ def _populate_world_J_for_size_contact(
     normal = -contact_normal[c]
     shape_a = contact_shape0[c]
     shape_b = contact_shape1[c]
-    body_a = -1
-    body_b = -1
-    if shape_a >= 0:
-        body_a = shape_body[shape_a]
-    if shape_b >= 0:
-        body_b = shape_body[shape_b]
+    body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
     point_a_world, point_b_world = _contact_points_world(
         c, body_a, body_b, normal, contact_point0, contact_point1, contact_thickness0, contact_thickness1, body_q
     )
@@ -10274,6 +10298,9 @@ def gather_JY_to_world(
     world = art_to_world[art]
     if c >= world_constraint_count[world]:
         return
+    # A six-DOF group may contain both trees and propagation-only free bodies.
+    if articulation_world_dof_offset[art] < 0:
+        return
     local_d = articulation_world_dof_offset[art] + d
     # Write unconditionally (including zeros) so J_world/Y_world don't need pre-zeroing
     J_world[world, c, local_d] = J_group[idx, c, d]
@@ -10776,18 +10803,9 @@ def build_mf_angular_friction_rows(
         torsional, rolling = free_rigid_angular_friction_coefficients(
             shape_a, shape_b, shape_material_friction_mode, free_rigid_mu_torsional, free_rigid_mu_rolling
         )
-        body_a = -1
-        body_b = -1
-        if shape_a >= 0:
-            body_a = shape_body[shape_a]
-        if shape_b >= 0:
-            body_b = shape_body[shape_b]
-        response_body_a = -1
-        response_body_b = -1
-        if body_a >= 0 and contact_art_a[c] >= 0 and articulation_response_dof_count[contact_art_a[c]] > 0:
-            response_body_a = body_a
-        if body_b >= 0 and contact_art_b[c] >= 0 and articulation_response_dof_count[contact_art_b[c]] > 0:
-            response_body_b = body_b
+        body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
+        response_body_a = _response_body(body_a, contact_art_a[c], articulation_response_dof_count)
+        response_body_b = _response_body(body_b, contact_art_b[c], articulation_response_dof_count)
         normal = -contact_normal[c]
         t0, t1 = contact_tangent_basis(normal)
         for row_offset in range(3, slots):
@@ -11543,13 +11561,9 @@ def compute_mf_effective_mass_and_rhs(
             # Speculative rows stay rigid so a closing contact reaches the surface
             # instead of leaking closing speed into penetration.
             row_w = contact_w
-        if phi_val < 0.0:
-            bias = pgs_beta * phi_val / dt
-            bound = mf_row_max_depenetration_velocity[world, i]
-            if wp.isfinite(bound):
-                bias = wp.max(bias, -bound)
-        else:
-            bias = contact_speculative_scale * phi_val / dt
+        bias = contact_normal_bias(
+            phi_val, pgs_beta, contact_speculative_scale, dt, mf_row_max_depenetration_velocity, world, i
+        )
         rebound_velocity = mf_row_rebound_velocity[world, i]
         if rebound_velocity > 0.0:
             relative_incident = float(0.0)
@@ -15241,6 +15255,8 @@ def _propagation_tree_backward(
     propagation_tree_D_inv: wp.array3d[float],
     propagation_tree_pA: wp.array2d[float],
     propagation_tree_u: wp.array[float],
+    body_offset: int = 0,
+    dof_offset: int = 0,
 ):
     """Leaf-to-root pass: articulated bias forces and joint terms ``u`` of the impulses in ``pA``."""
     for offset in range(joint_end - joint_start):
@@ -15250,25 +15266,29 @@ def _propagation_tree_backward(
         dof_start = joint_qd_start[joint]
         dof_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
 
+        projected = wp.spatial_vector()
         for a in range(dof_count):
             gdof = dof_start + a
             v = float(0.0)
             for r in range(6):
-                v -= propagation_joint_S_flat[gdof, r] * propagation_tree_pA[child, r]
-            propagation_tree_u[gdof] = v
+                v -= propagation_joint_S_flat[gdof, r] * propagation_tree_pA[child + body_offset, r]
+            projected[a] = v
+            propagation_tree_u[gdof + dof_offset] = v
 
         if parent >= 0:
-            propagated_child = _spatial_row(propagation_tree_pA, child)
+            propagated_child = _spatial_row(propagation_tree_pA, child + body_offset)
             for a in range(dof_count):
                 coeff = float(0.0)
                 for b in range(dof_count):
-                    coeff += propagation_tree_D_inv[joint, a, b] * propagation_tree_u[dof_start + b]
+                    coeff += propagation_tree_D_inv[joint, a, b] * projected[b]
                 propagated_child += _spatial_row(propagation_tree_U, dof_start + a) * coeff
             propagated_parent = translate_wrench_between_parallel_frames(
                 propagated_child, _com_edge(propagation_body_com_rel, child, parent)
             )
             for r in range(6):
-                propagation_tree_pA[parent, r] = propagation_tree_pA[parent, r] + propagated_parent[r]
+                propagation_tree_pA[parent + body_offset, r] = (
+                    propagation_tree_pA[parent + body_offset, r] + propagated_parent[r]
+                )
 
 
 @wp.func
@@ -15283,24 +15303,103 @@ def _propagation_joint_qdd(
     propagation_tree_D_inv: wp.array3d[float],
     propagation_tree_u: wp.array[float],
     propagation_tree_body_delta: wp.array2d[float],
-    propagation_tree_qdd: wp.array[float],
+    body_offset: int = 0,
+    dof_offset: int = 0,
 ):
     """Root-to-leaf step of one joint: store its ``qdd`` and return the parent's twist change at the child."""
     parent_delta_child = wp.spatial_vector()
     if parent >= 0:
         parent_delta_child = translate_twist_between_parallel_frames(
-            _spatial_row(propagation_tree_body_delta, parent), _com_edge(propagation_body_com_rel, child, parent)
+            _spatial_row(propagation_tree_body_delta, parent + body_offset),
+            _com_edge(propagation_body_com_rel, child, parent),
         )
+    # The parent projection is common to all rows of this joint's inverse.
+    rhs = wp.spatial_vector()
+    for b in range(dof_count):
+        gdof = dof_start + b
+        parent_term = float(0.0)
+        if parent >= 0:
+            parent_term = wp.dot(_spatial_row(propagation_tree_U, gdof), parent_delta_child)
+        rhs[b] = propagation_tree_u[gdof + dof_offset] - parent_term
+    delta = wp.spatial_vector()
     for a in range(dof_count):
         qdd = float(0.0)
         for b in range(dof_count):
-            gdof_b = dof_start + b
-            parent_term = float(0.0)
-            if parent >= 0:
-                parent_term = wp.dot(_spatial_row(propagation_tree_U, gdof_b), parent_delta_child)
-            qdd += propagation_tree_D_inv[joint, a, b] * (propagation_tree_u[gdof_b] - parent_term)
-        propagation_tree_qdd[dof_start + a] = qdd
-    return parent_delta_child
+            qdd += propagation_tree_D_inv[joint, a, b] * rhs[b]
+        delta[a] = qdd
+    return parent_delta_child, delta
+
+
+@wp.func
+def propagate_link_pair(
+    joint_start: int,
+    joint_end: int,
+    ba: int,
+    bb: int,
+    ja: wp.spatial_vector,
+    jb: wp.spatial_vector,
+    joint_parent: wp.array[int],
+    joint_child: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    propagation_joint_S_flat: wp.array2d[float],
+    propagation_body_com_rel: wp.array2d[float],
+    propagation_tree_U: wp.array2d[float],
+    propagation_tree_D_inv: wp.array3d[float],
+    propagation_tree_u: wp.array[float],
+    propagation_tree_body_delta: wp.array2d[float],
+    body_offset: int = 0,
+    dof_offset: int = 0,
+):
+    """Apply both link wrenches in one tree solve to retain the cross response."""
+    # The backward pass leaves the projected forces in u. The forward pass
+    # writes each parent before reading it, so it can overwrite the forces.
+    for joint in range(joint_start, joint_end):
+        body = joint_child[joint]
+        for r in range(6):
+            propagation_tree_body_delta[body + body_offset, r] = 0.0
+    for r in range(6):
+        propagation_tree_body_delta[ba + body_offset, r] = propagation_tree_body_delta[ba + body_offset, r] - ja[r]
+        propagation_tree_body_delta[bb + body_offset, r] = propagation_tree_body_delta[bb + body_offset, r] - jb[r]
+
+    _propagation_tree_backward(
+        joint_start,
+        joint_end,
+        joint_parent,
+        joint_child,
+        joint_qd_start,
+        joint_dof_dim,
+        propagation_joint_S_flat,
+        propagation_body_com_rel,
+        propagation_tree_U,
+        propagation_tree_D_inv,
+        propagation_tree_body_delta,
+        propagation_tree_u,
+        body_offset,
+        dof_offset,
+    )
+    for joint in range(joint_start, joint_end):
+        child = joint_child[joint]
+        dof_start = joint_qd_start[joint]
+        dof_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
+        value, delta = _propagation_joint_qdd(
+            joint,
+            child,
+            joint_parent[joint],
+            dof_start,
+            dof_count,
+            propagation_body_com_rel,
+            propagation_tree_U,
+            propagation_tree_D_inv,
+            propagation_tree_u,
+            propagation_tree_body_delta,
+            body_offset,
+            dof_offset,
+        )
+        for a in range(dof_count):
+            value += _spatial_row(propagation_joint_S_flat, dof_start + a) * delta[a]
+        for r in range(6):
+            propagation_tree_body_delta[child + body_offset, r] = value[r]
 
 
 @wp.kernel
@@ -15390,7 +15489,7 @@ def refine_same_articulation_propagation_rows(
             child = joint_child[joint]
             dof_start = joint_qd_start[joint]
             dof_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
-            value = _propagation_joint_qdd(
+            value, delta = _propagation_joint_qdd(
                 joint,
                 child,
                 joint_parent[joint],
@@ -15401,10 +15500,9 @@ def refine_same_articulation_propagation_rows(
                 propagation_tree_D_inv,
                 propagation_tree_u,
                 propagation_tree_body_delta,
-                propagation_tree_qdd,
             )
             for a in range(dof_count):
-                value += _spatial_row(propagation_joint_S_flat, dof_start + a) * propagation_tree_qdd[dof_start + a]
+                value += _spatial_row(propagation_joint_S_flat, dof_start + a) * delta[a]
             for r in range(6):
                 propagation_tree_body_delta[child, r] = value[r]
 
@@ -16353,7 +16451,7 @@ def compute_propagation_tree_body_response_for_size(
                 child = joint_child[joint]
                 dof_start = joint_qd_start[joint]
                 dof_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
-                value = _propagation_joint_qdd(
+                value, delta = _propagation_joint_qdd(
                     joint,
                     child,
                     joint_parent[joint],
@@ -16364,10 +16462,9 @@ def compute_propagation_tree_body_response_for_size(
                     propagation_tree_D_inv,
                     propagation_tree_u,
                     propagation_tree_body_delta,
-                    propagation_tree_qdd,
                 )
                 for a in range(dof_count):
-                    value += _spatial_row(propagation_joint_S_flat, dof_start + a) * propagation_tree_qdd[dof_start + a]
+                    value += _spatial_row(propagation_joint_S_flat, dof_start + a) * delta[a]
                 for r in range(6):
                     propagation_tree_body_delta[child, r] = value[r]
 
@@ -16560,7 +16657,7 @@ def propagate_tree_impulses_for_size(
         child = joint_child[joint]
         dof_start = joint_qd_start[joint]
         dof_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
-        value = _propagation_joint_qdd(
+        value, delta = _propagation_joint_qdd(
             joint,
             child,
             joint_parent[joint],
@@ -16571,11 +16668,11 @@ def propagate_tree_impulses_for_size(
             propagation_tree_D_inv,
             propagation_tree_u,
             propagation_tree_body_delta,
-            propagation_tree_qdd,
         )
         for a in range(dof_count):
             gdof = dof_start + a
-            qdd = propagation_tree_qdd[gdof]
+            qdd = delta[a]
+            propagation_tree_qdd[gdof] = qdd
             v_out[gdof] = v_out[gdof] + qdd
             value += _spatial_row(propagation_joint_S_flat, gdof) * qdd
         for r in range(6):
@@ -16843,12 +16940,7 @@ def populate_sparse_diagonal_contact_response(
             continue
         shape_a = contact_shape0[c]
         shape_b = contact_shape1[c]
-        body_a = -1
-        body_b = -1
-        if shape_a >= 0:
-            body_a = shape_body[shape_a]
-        if shape_b >= 0:
-            body_b = shape_body[shape_b]
+        body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
         normal = -contact_normal[c]
         point_a_world, point_b_world = _contact_points_world(
             c, body_a, body_b, normal, contact_point0, contact_point1, contact_thickness0, contact_thickness1, body_q
