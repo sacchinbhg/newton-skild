@@ -2156,6 +2156,8 @@ class TestFreeRigidAngularFrictionPropagation(unittest.TestCase):
             with self.subTest(rolling=rolling):
                 _, twist, travel = _simulate("sphere", 0.8, **_rows(rolling=rolling), **_ROLLING, **_PROPAGATION)
                 self.assertLess(np.linalg.norm(twist[3:6]), 1.0e-3)
+                _, _, immediate = _simulate("sphere", 0.8, **_rows(rolling=rolling), **_ROLLING)
+                self.assertAlmostEqual(travel, immediate, delta=0.05 * immediate)
                 expected = _coulomb_stopping_distance(0.3, rolling)
                 self.assertAlmostEqual(travel, expected, delta=0.05 * expected)
 

@@ -1074,6 +1074,10 @@ def test_sliding_follows_each_modes_coulomb_update(test, device):
                 test.assertAlmostEqual(float(velocity[0]), expected, delta=0.005 * expected)
                 if articulated or mode != "bisection_desaxce":
                     test.assertAlmostEqual(height, 0.1, delta=1.0e-3)
+    for mode, tolerance in (("bisection", 1.0e-5), ("bisection_desaxce", 1.2e-3)):
+        velocity, _ = results[(False, mode)]
+        test.assertGreater(float(velocity[0]), 0.0)
+        test.assertAlmostEqual(float(velocity[0]), expected, delta=tolerance)
     # The de Saxce bias raises the normal target velocity of a sliding free-body contact.
     test.assertAlmostEqual(results[(False, "bisection")][1], 0.1, delta=1.0e-4)
     test.assertGreater(results[(False, "bisection_desaxce")][1], 0.1 + 1.0e-3)
@@ -1086,6 +1090,8 @@ def test_modes_select_distinct_kernels(test, device):
     kernels = {
         mode: SolverSteel(model, friction_mode=mode, friction_anchor_beta=0.0)._pgs_solve_mf_gs_kernel for mode in MODES
     }
+    for mode, kernel in kernels.items():
+        test.assertEqual(kernel.key.endswith(mode), mode != "fixed_normal", kernel.key)
     test.assertEqual(len(set(kernels.values())), len(MODES))
     test.assertIs(SolverSteel(model, friction_anchor_beta=0.0)._pgs_solve_mf_gs_kernel, kernels["fixed_normal"])
 

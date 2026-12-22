@@ -27909,7 +27909,6 @@ def _get_pgs_solve_mf_gs_kernel(
         fuse_vel_limits,
         contact_torsion,
         row_phases,
-        friction_mode,
         factor_coordinates,
         joint_friction,
         contact_compliance,
@@ -27944,7 +27943,11 @@ def _get_pgs_solve_mf_gs_kernel(
     if G > 1:
         name += f"_g{G}"
     if skip_local_internal_worlds:
-        return _mf_gs_skip_local_kernel(snippet, name + "_local")
+        name += "_local"
+    if friction_mode != "fixed_normal":
+        name += "_" + friction_mode
+    if skip_local_internal_worlds:
+        return _mf_gs_skip_local_kernel(snippet, name)
 
     @wp.func_native(snippet)
     def pgs_solve_mf_gs_native(
@@ -28115,7 +28118,6 @@ def _mf_gs_kernel_name(
     fuse_vel_limits: bool,
     contact_torsion: bool,
     row_phases: bool,
-    friction_mode: str,
     factor_coordinates: bool,
     joint_friction: bool,
     contact_compliance: bool,
@@ -28136,7 +28138,6 @@ def _mf_gs_kernel_name(
         f"{'_torsion' if contact_torsion else ''}"
         f"{'_links' if torsion_links else ''}"
         f"{('_phased' if row_phase is None else f'_phase{row_phase}') if row_phases else ''}"
-        f"{'' if friction_mode == 'fixed_normal' else '_' + friction_mode}"
         f"{'_factor' if factor_coordinates else ''}"
         f"{'_jfric' if joint_friction else ''}"
         f"{'_compliance' if contact_compliance else ''}"
