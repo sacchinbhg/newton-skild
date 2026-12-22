@@ -5029,8 +5029,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._tile_threads not in (32, 64, 128, 256):
             raise ValueError("tile_threads must be one of (32, 64, 128, 256)")
         self._serial_kernel_block_dim = self._kernel_overrides.get("serial_kernel_block_dim", "auto")
-        if self._serial_kernel_block_dim != "auto" and self._serial_kernel_block_dim not in _SERIAL_KERNEL_BLOCK_DIMS:
-            raise ValueError(f"serial_kernel_block_dim must be 'auto' or one of {_SERIAL_KERNEL_BLOCK_DIMS}")
+        if self._serial_kernel_block_dim != "auto":
+            if self._serial_kernel_block_dim not in _SERIAL_KERNEL_BLOCK_DIMS:
+                raise ValueError(f"serial_kernel_block_dim must be 'auto' or one of {_SERIAL_KERNEL_BLOCK_DIMS}")
+            self._serial_kernel_block_dim = int(self._serial_kernel_block_dim)
         self._sm_count = int(getattr(model.device, "sm_count", 0) or 0)
         # Experimental sparse direct closure solve (closure_direct_sparse.py): one regularized factorization of
         # K = H + J^T W J per substep in place of the serial sweep over the loop-closure rows.
