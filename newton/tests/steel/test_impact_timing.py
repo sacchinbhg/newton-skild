@@ -310,7 +310,12 @@ def _mixed_world(builder, restitution):
     and a wall, a ball about to hit the pendulum, and a free ball impact, all with friction."""
     cfg = _material(restitution, 0.5)
     builder.add_ground_plane(cfg=cfg)
-    resting = builder.add_body(xform=wp.transform(wp.vec3(0.5, 0.0, 0.05), wp.quat_identity()), mass=2.0)
+    resting = builder.add_body(
+        xform=wp.transform(wp.vec3(0.5, 0.0, 0.05), wp.quat_identity()),
+        mass=2.0,
+        inertia=_diagonal_inertia(2.0 * 0.1**2 / 6.0),
+        lock_inertia=True,
+    )
     builder.add_shape_box(resting, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
     wall = wp.transform(wp.vec3(-0.5 - 0.1 - RADIUS - 1.0e-3, 0.0, 0.5), wp.quat_identity())
     builder.add_shape_box(-1, xform=wall, hx=0.1, hy=0.5, hz=0.5, cfg=cfg)
@@ -321,7 +326,12 @@ def _mixed_world(builder, restitution):
         lock_inertia=True,
     )
     builder.add_shape_sphere(wedged, radius=RADIUS, cfg=cfg)
-    link = builder.add_link(xform=wp.transform(wp.vec3(1.0, 0.0, 0.2), wp.quat_identity()), mass=1.0)
+    link = builder.add_link(
+        xform=wp.transform(wp.vec3(1.0, 0.0, 0.2), wp.quat_identity()),
+        mass=1.0,
+        inertia=_sphere_inertia(1.0),
+        lock_inertia=True,
+    )
     builder.add_shape_sphere(link, radius=RADIUS, cfg=cfg)
     hinge = builder.add_joint_revolute(
         parent=-1,
