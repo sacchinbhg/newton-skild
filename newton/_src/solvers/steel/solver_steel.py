@@ -3713,6 +3713,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 finite or ``-inf`` value requires a new solver. With patch friction, a contact
                 separated by more than 1% of the smaller body's radius never holds a friction
                 anchor when another contact of its friction region touches, whatever this limit.
+            contact_surface_normal_velocity: Include surface motion in the normal target and impact velocity.
             contact_shared_anchor: Apply every contact row at the midpoint of the two witness
                 points instead of at each body's own witness point, as PhysX applies a contact at
                 one point. ``phi`` still comes from the witness points. Friction patch rows keep
@@ -4515,7 +4516,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         super().__init__(model, collision_pipeline=collision_pipeline)
         self._contact_damping_ratio = contact_damping_ratio
         self._contact_hertz = contact_hertz
-        self._contact_surface_normal_velocity = contact_surface_normal_velocity
+        self._contact_surface_normal_velocity = bool(contact_surface_normal_velocity)
         self._local_d6 = local_d6
         self._local_d6_child_trees = local_d6_child_trees
         self._local_d6_warmstart_decay = local_d6_warmstart_decay
@@ -4532,7 +4533,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise ValueError("Steel temporal stepping is unavailable")
         if local_d6 != "off" or local_d6_child_trees is not None or local_d6_warmstart_decay != 0.0:
             raise ValueError("Steel local D6 is unavailable")
-        if parallel_contact_rows or propagation_grouped_pairs or contact_surface_normal_velocity:
+        if parallel_contact_rows or propagation_grouped_pairs:
             raise ValueError("Steel grouped and parallel contact options are unavailable")
         self._temporal_steps = 1
         self._local_joints = None
@@ -5242,7 +5243,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         )
         # Kinematic bodies and moving mesh surfaces both enter contact rows as target velocities.
-        self._has_contact_target_velocity = self._has_prescribed_response or self._has_surface_velocity
+        self._has_contact_target_velocity = (
+            self._has_prescribed_response or self._has_surface_velocity or self._contact_surface_normal_velocity
+        )
         self._compute_articulation_metadata(model)
         configure_free_rigid_angular_friction(self, model)
         enable_articulated_rolling_rows(self, model)
@@ -18429,6 +18432,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     state_in.body_q,
                     state_aug._body_v_s,
                     contacts.rigid_contact_surface_velocity,
+                    self._contact_surface_normal_velocity,
                     self._prescribed_articulation,
                     self._articulation_origin,
                     self._shape_mu,
@@ -18610,6 +18614,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         state_in.body_q,
                         state_aug._body_v_s,
                         contacts.rigid_contact_surface_velocity,
+                        self._contact_surface_normal_velocity,
                         self._prescribed_articulation,
                         int(self._has_contact_target_velocity),
                         self._shape_mu,
@@ -20489,6 +20494,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     model.body_com,
                     state_aug._body_v_s,
                     contacts.rigid_contact_surface_velocity,
+                    self._contact_surface_normal_velocity,
                     self._prescribed_articulation,
                     self._articulation_origin,
                     self._shape_mu,

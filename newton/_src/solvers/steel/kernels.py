@@ -8749,6 +8749,7 @@ def contact_rebound_velocity(
     articulation_origin: wp.array[wp.vec3],
     body_v_s: wp.array[wp.spatial_vector],
     restitution_velocity_threshold: float,
+    normal_target: float,
 ):
     """Return the separating speed ``-e * u_start`` a contact closing at ``u_start`` must leave with, else zero.
 
@@ -8760,6 +8761,7 @@ def contact_rebound_velocity(
     start_velocity = contact_point_velocity(
         body_a, art_a, point_a_world, normal, articulation_origin, body_v_s
     ) - contact_point_velocity(body_b, art_b, point_b_world, normal, articulation_origin, body_v_s)
+    start_velocity -= normal_target
     if start_velocity >= -restitution_velocity_threshold:
         return 0.0
     return -restitution * start_velocity
@@ -8862,6 +8864,7 @@ def prepare_world_contact_rows(
     body_q: wp.array[wp.transform],
     body_v_s: wp.array[wp.spatial_vector],
     contact_surface_velocity: wp.array[wp.vec3],
+    contact_surface_normal_velocity: bool,
     prescribed_articulation: wp.array[int],
     articulation_origin: wp.array[wp.vec3],
     shape_material_mu: wp.array[float],
@@ -8933,6 +8936,9 @@ def prepare_world_contact_rows(
         point_a_normal, point_b_normal = contact_row_points(
             c, 0, point_a_world, point_b_world, contact_shared_anchor, contact_friction_shared_anchor, friction_patches
         )
+        normal_target = (
+            surface_contact_target(contact_surface_velocity, c, normal) if contact_surface_normal_velocity else 0.0
+        )
         world_row_rebound_velocity[world, slot] = contact_rebound_velocity(
             restitution,
             body_a,
@@ -8945,8 +8951,9 @@ def prepare_world_contact_rows(
             articulation_origin,
             body_v_s,
             restitution_velocity_threshold,
+            normal_target,
         )
-        world_target_velocity[world, slot] = prescribed_relative_contact_target(
+        world_target_velocity[world, slot] = normal_target + prescribed_relative_contact_target(
             body_a,
             art_a,
             body_b,
@@ -10382,6 +10389,7 @@ def _build_mf_contact_row(
     body_q: wp.array[wp.transform],
     body_v_s: wp.array[wp.spatial_vector],
     contact_surface_velocity: wp.array[wp.vec3],
+    contact_surface_normal_velocity: bool,
     prescribed_articulation: wp.array[int],
     has_target_velocity: int,
     shape_material_mu: wp.array[float],
@@ -10455,6 +10463,9 @@ def _build_mf_contact_row(
     point_a_normal, point_b_normal = contact_row_points(
         c, 0, point_a_world, point_b_world, contact_shared_anchor, contact_friction_shared_anchor, friction_patches
     )
+    normal_target = (
+        surface_contact_target(contact_surface_velocity, c, normal) if contact_surface_normal_velocity else 0.0
+    )
     rebound_velocity = contact_rebound_velocity(
         restitution,
         body_a,
@@ -10467,6 +10478,7 @@ def _build_mf_contact_row(
         articulation_origin,
         body_v_s,
         restitution_velocity_threshold,
+        normal_target,
     )
     t0, t1 = contact_tangent_basis(normal)
 
@@ -10543,6 +10555,8 @@ def _build_mf_contact_row(
             )
             if row_offset > 0:
                 target += surface_contact_target(contact_surface_velocity, c, d)
+            else:
+                target += normal_target
             mf_target_velocity[world, row_idx] = target
 
 
@@ -10568,6 +10582,7 @@ def build_mf_contact_rows(
     body_q: wp.array[wp.transform],
     body_v_s: wp.array[wp.spatial_vector],
     contact_surface_velocity: wp.array[wp.vec3],
+    contact_surface_normal_velocity: bool,
     prescribed_articulation: wp.array[int],
     has_target_velocity: int,
     shape_material_mu: wp.array[float],
@@ -10619,6 +10634,7 @@ def build_mf_contact_rows(
             body_q,
             body_v_s,
             contact_surface_velocity,
+            contact_surface_normal_velocity,
             prescribed_articulation,
             has_target_velocity,
             shape_material_mu,
@@ -12882,6 +12898,7 @@ def build_propagation_contact_rows(
     body_com: wp.array[wp.vec3],
     body_v_s: wp.array[wp.spatial_vector],
     contact_surface_velocity: wp.array[wp.vec3],
+    contact_surface_normal_velocity: bool,
     prescribed_articulation: wp.array[int],
     articulation_origin: wp.array[wp.vec3],
     shape_material_mu: wp.array[float],
@@ -12983,6 +13000,9 @@ def build_propagation_contact_rows(
         point_a_normal, point_b_normal = contact_row_points(
             c, 0, point_a_world, point_b_world, contact_shared_anchor, contact_friction_shared_anchor, friction_patches
         )
+        normal_target = (
+            surface_contact_target(contact_surface_velocity, c, normal) if contact_surface_normal_velocity else 0.0
+        )
         rebound_velocity = contact_rebound_velocity(
             restitution,
             body_a,
@@ -12995,6 +13015,7 @@ def build_propagation_contact_rows(
             articulation_origin,
             body_v_s,
             restitution_velocity_threshold,
+            normal_target,
         )
         base_rows = contact_base_rows(contact_slots_needed[c])
         unit = int(-1)
@@ -13092,6 +13113,8 @@ def build_propagation_contact_rows(
             )
             if row_offset > 0:
                 target += surface_contact_target(contact_surface_velocity, c, d)
+            else:
+                target += normal_target
             propagation_target_velocity[world, row] = target
         if unit >= 0:
             # A contact that stores its exact responses has a response slot (map_propagation_contact_units).

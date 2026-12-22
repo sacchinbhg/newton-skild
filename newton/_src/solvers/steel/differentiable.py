@@ -4924,6 +4924,8 @@ class DifferentiableStep:
                 model.shape_body,
                 b.body_q,
                 b.body_v_s,
+                None if contacts is None else contacts.rigid_contact_surface_velocity,
+                solver._contact_surface_normal_velocity,
                 solver._prescribed_articulation,
                 b.articulation_origin,
                 solver._shape_restitution,
@@ -7069,6 +7071,8 @@ def _dense_contact_rows(
     shape_body: wp.array[int],
     body_q: wp.array[wp.transform],
     body_v_s: wp.array[wp.spatial_vector],
+    contact_surface_velocity: wp.array[wp.vec3],
+    contact_surface_normal_velocity: bool,
     prescribed_articulation: wp.array[int],
     articulation_origin: wp.array[wp.vec3],
     shape_material_restitution: wp.array[float],
@@ -7110,6 +7114,9 @@ def _dense_contact_rows(
             restitution = mixed_contact_restitution(
                 shape0[c], shape1[c], shape_material_restitution, restitution_combine
             )
+            normal_target = (
+                surface_contact_target(contact_surface_velocity, c, normal) if contact_surface_normal_velocity else 0.0
+            )
             row_rebound_velocity[world, slot] = contact_rebound_velocity(
                 restitution,
                 body_a,
@@ -7122,12 +7129,13 @@ def _dense_contact_rows(
                 articulation_origin,
                 body_v_s,
                 restitution_velocity_threshold,
+                normal_target,
             )
             row_max_depenetration[world, slot] = contact_max_depenetration_velocity(
                 body_a, body_b, max_depenetration_velocity
             )
             row_phi[world, slot] = wp.dot(normal, point_a - point_b)
-            row_target_velocity[world, slot] = prescribed_relative_contact_target(
+            row_target_velocity[world, slot] = normal_target + prescribed_relative_contact_target(
                 body_a,
                 contact_art_a[c],
                 body_b,
