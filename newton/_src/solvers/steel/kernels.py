@@ -4827,6 +4827,7 @@ def apply_free_root_velocity_corrections(
     free_root_rotation: wp.array[wp.quat],
     body_inertia: wp.array[wp.mat33],
     cholesky: wp.array3d[float],
+    angular_inertia: wp.array[wp.mat33],
     joint_qd: wp.array[float],
     dt: float,
     joint_active: wp.array[int],
@@ -4874,16 +4875,20 @@ def apply_free_root_velocity_corrections(
         and inertia[2, 1] == 0.0
     ):
         return
-    group = art_group_index[art]
-    # At the root COM, translation and rotation decouple. The angular
-    # Cholesky block includes armature and the factorization's pivot floor.
-    lower = wp.mat33(0.0)
-    for r in range(3):
-        for c in range(r + 1):
-            lower[r, c] = cholesky[group, r + 3, c + 3]
+    # The angular Schur complement is also the product of the lower
+    # angular Cholesky block and its transpose. Both include armature.
+    if angular_inertia:
+        angular = angular_inertia[body]
+    else:
+        group = art_group_index[art]
+        lower = wp.mat33(0.0)
+        for r in range(3):
+            for col in range(r + 1):
+                lower[r, col] = cholesky[group, r + 3, col + 3]
+        angular = lower * wp.transpose(lower)
     rotation = free_root_rotation[root_index]
     basis = wp.quat_to_matrix(rotation)
-    effective = wp.transpose(basis) * (lower * wp.transpose(lower)) * basis
+    effective = wp.transpose(basis) * angular * basis
     omega = wp.quat_rotate_inv(rotation, w)
     predicted = wp.quat_rotate_inv(rotation, predicted_world)
     corrected = wp.quat_rotate(rotation, _gyroscopic_velocity(inertia, effective, omega, predicted, dt))
@@ -11293,7 +11298,7 @@ def populate_rigid_velocity_limit_rows(
 
 @wp.func
 def spatial_matrix_block_inverse(M: wp.spatial_matrix):
-    """Invert a 6x6 spatial matrix using 3x3 block inversion.
+    """Return the inverse and the angular Schur complement of a spatial matrix.
 
     Partition M = [A B; C D] into 3x3 blocks, then:
         S = D - C * A^-1 * B   (Schur complement)
@@ -11360,7 +11365,7 @@ def spatial_matrix_block_inverse(M: wp.spatial_matrix):
     # Bottom-right: Sinv
     BR = Sinv
 
-    return wp.spatial_matrix(
+    inverse = wp.spatial_matrix(
         TL[0, 0],
         TL[0, 1],
         TL[0, 2],
@@ -11398,6 +11403,7 @@ def spatial_matrix_block_inverse(M: wp.spatial_matrix):
         BR[2, 1],
         BR[2, 2],
     )
+    return inverse, S
 
 
 @wp.kernel
@@ -11410,15 +11416,19 @@ def compute_mf_body_Hinv(
     articulation_dof_start: wp.array[int],
     joint_armature: wp.array[float],
     free_root_anchor: wp.array[wp.quat],
+    articulation_active: wp.array[int],
+    joint_tau: wp.array[float],
     # outputs
     mf_body_Hinv: wp.array[wp.spatial_matrix],
+    split_response: wp.array[wp.spatial_matrix],
+    angular_inertia: wp.array[wp.mat33],
+    joint_qdd: wp.array[float],
 ):
-    """Compute H^-1 = inverse(S' body_I_s S + diag(armature)) for free rigid bodies.
+    """Compute inverse inertia in the FREE-joint anchor frame, including armature.
 
-    For root free joints, H = body_I_s in articulation-local coordinates (rotated into the
-    FREE-joint parent-anchor frame when non-identity), plus the free joint's armature on
-    the diagonal as in the articulated mass matrix. This remains a full 6x6 matrix for
-    bodies with non-zero CoM offsets.
+    For root free joints, H = body_I_s in articulation-local coordinates, plus the free
+    joint's armature on the diagonal as in the articulated mass matrix. This remains a
+    full 6x6 matrix for bodies with non-zero CoM offsets.
     """
     b = free_rigid_body_indices[wp.tid()]
     art = body_to_articulation[b]
@@ -11428,13 +11438,29 @@ def compute_mf_body_Hinv(
         return
     if (body_flags[b] & BodyFlags.KINEMATIC) != 0:
         mf_body_Hinv[b] = wp.spatial_matrix(0.0)
+        if split_response:
+            split_response[b] = wp.spatial_matrix(0.0)
         return
 
-    H = _spatial_matrix_world_to_anchor(body_I_s[b], free_root_anchor[art])
+    H = body_I_s[b]
+    anchor = free_root_anchor[art]
+    if not _is_identity_rotation(anchor):
+        H = _spatial_matrix_world_to_anchor(H, anchor)
     dof_start = articulation_dof_start[art]
     for k in range(6):
         H[k, k] = H[k, k] + joint_armature[dof_start + k]
-    mf_body_Hinv[b] = spatial_matrix_block_inverse(H)
+    inverse, angular = spatial_matrix_block_inverse(H)
+    mf_body_Hinv[b] = inverse
+    if split_response:
+        split_response[b] = inverse
+    if angular_inertia and articulation_active[art] != 0:
+        angular_inertia[b] = angular
+        tau = wp.spatial_vector()
+        for k in range(6):
+            tau[k] = joint_tau[dof_start + k]
+        acceleration = inverse * tau
+        for k in range(6):
+            joint_qdd[dof_start + k] = acceleration[k]
 
 
 @wp.kernel
@@ -11723,6 +11749,65 @@ def compute_mf_world_dof_offsets(
 # =============================================================================
 # These kernels parallelize across constraints (and constraint pairs) to achieve
 # much better GPU utilization than the single-thread-per-articulation versions.
+
+
+@wp.func
+def _solve_factor_row(
+    L_group: wp.array3d[float],
+    idx: int,
+    J_group: wp.array3d[float],
+    Y_group: wp.array3d[float],
+    owner: int,
+    c: int,
+    n_dofs: int,
+):
+    """Solve one row using the articulation's Cholesky factor and the given row storage."""
+    # Y_group holds the forward solution until the backward pass overwrites it.
+    for i in range(n_dofs):
+        val = J_group[owner, c, i]
+        for k in range(i):
+            val -= L_group[idx, i, k] * Y_group[owner, c, k]
+        L_ii = L_group[idx, i, i]
+        if L_ii != 0.0:
+            Y_group[owner, c, i] = val / L_ii
+        else:
+            Y_group[owner, c, i] = 0.0
+    for i_rev in range(n_dofs):
+        i = n_dofs - 1 - i_rev
+        val = Y_group[owner, c, i]
+        for k in range(i + 1, n_dofs):
+            val -= L_group[idx, k, i] * Y_group[owner, c, k]
+        L_ii = L_group[idx, i, i]
+        if L_ii != 0.0:
+            Y_group[owner, c, i] = val / L_ii
+        else:
+            Y_group[owner, c, i] = 0.0
+
+
+@wp.kernel
+def solve_limit_rows(
+    factors: wp.array3d[float],
+    arts: wp.array[int],
+    worlds: wp.array[int],
+    starts: wp.array[int],
+    ends: wp.array[int],
+    jacobian: wp.array3d[float],
+    response: wp.array3d[float],
+    diagonal: wp.array2d[float],
+):
+    """Solve only the owning tree's active rows, at most two per DOF."""
+    idx, lane = wp.tid()
+    art = arts[idx]
+    row = starts[art] + lane
+    if row >= ends[art] or row >= jacobian.shape[1]:
+        return
+    world = worlds[art]
+    size = factors.shape[1]
+    _solve_factor_row(factors, idx, jacobian, response, world, row, size)
+    value = float(0.0)
+    for k in range(size):
+        value += jacobian[world, row, k] * response[world, row, k]
+    diagonal[world, row] = value
 
 
 @wp.kernel
