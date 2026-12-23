@@ -968,6 +968,23 @@ def _check_area_footprint_coverage(test, device, rows, cols, face_count):
         test.assertGreater(int((sliver > 0.0).sum()), 3)
 
 
+def test_area_footprint_partial_face_orderings(test, device):
+    """Clip one or two penetrating vertices in each cyclic position and both windings."""
+    half = (0.004, 0.003)
+    vertices = np.array([[0.0002, 0.0001, 0.0], [0.0031, 0.0006, 0.0], [0.0011, 0.0024, 0.0]])
+    for sign in (1, -1):
+        separation = sign * np.array([-2.0e-4, -1.0e-4, 3.0e-4])
+        for winding in (1, -1):
+            for shift in range(3):
+                order = np.roll(np.arange(3)[::winding], shift)
+                v, s = vertices[order], separation[order]
+                with test.subTest(sign=sign, winding=winding, shift=shift):
+                    image, moment, _, _ = _launch_raster(device, v[None], s[None], np.array([0.3]), half, 6, 8)
+                    ref, ref_moment, _ = _raster_reference(v, s, 0.3, half, 6, 8)
+                    np.testing.assert_allclose(image, ref, rtol=1.0e-4, atol=1.0e-5 * np.abs(ref).max())
+                    np.testing.assert_allclose(moment, ref_moment, rtol=1.0e-4, atol=1.0e-4 * np.abs(ref_moment).max())
+
+
 def test_area_footprint_moves_smoothly_across_pixels(test, device):
     """Move a face across a pixel boundary: the pixel forces change continuously and the centre of pressure is exact."""
     rows, cols, half = 4, 4, wp.vec2(0.002, 0.002)  # 1 mm pixels
@@ -1110,6 +1127,7 @@ for _fn in (
     test_field_force_counts_faces_outside_the_image,
     test_pipeline_must_belong_to_the_model,
     test_area_footprint_is_the_exact_pixel_coverage,
+    test_area_footprint_partial_face_orderings,
     test_area_footprint_moves_smoothly_across_pixels,
 ):
     add_function_test(TestSensorHydroelasticTactile, _fn.__name__, _fn, devices=get_test_devices())
