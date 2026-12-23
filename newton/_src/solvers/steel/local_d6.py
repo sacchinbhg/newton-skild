@@ -1430,7 +1430,7 @@ class LocalD6:
                     self.reactions,
                     m.joint_friction,
                     s._enable_joint_friction,
-                    s._joint_limit_activation_gap,
+                    s._joint_limit_gap_base,
                     s._enable_joint_limits,
                     self.dt,
                     s._baumgarte,

@@ -12,6 +12,7 @@ import weakref
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import cache
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -389,6 +390,7 @@ from .kernels import (
     warp_momentum,
     zero_unattached_parent_wrenches,
 )
+from .local_d6 import LocalD6
 from .propagation_block import PropagationBlock
 from .provider_response import ProviderPropagation
 from .rod import RodMaterial, build_propagation_rod_loop_rows
@@ -3723,6 +3725,26 @@ class SolverSteel(SolverBase, CouplingInterface):
                 table drops the highest keys first: the last worlds lose their history before the
                 first, and the budget is global rather than per world. Requires
                 ``friction_history_compact``.
+            local_d6: Experimental runtime policy for standalone D6 joints in propagation mode.
+                The default ``"off"`` leaves existing loop handling unchanged. With ``"ordered"``,
+                solve locked axes as a local block and propagate each color before the next.
+                Both local modes support optional position stops on free axes.
+                Includes unowned revolute joints and closures between links of the same tree.
+                Supports separate trees in a world, including free bodies and world anchors.
+                Both endpoints must be dynamic; anchor fixed links to the world (-1). Kinematic
+                endpoints are rejected because local rows do not include prescribed motion.
+                Tree-owned D6 joints retain their generalized coordinates.
+                With ``"islands"``, group later colors by shared links and defer tree propagation
+                until the batch ends. Different links of one tree may need more iterations.
+            local_d6_warmstart_decay: Experimental fraction of the previous locked-axis impulse
+                to seed on standalone joints between different trees or against the world.
+                Zero starts cold. Requires local D6 and contact warm starting. Values near one
+                can amplify oscillations in long chains. Call :meth:`reset` after teleporting.
+            local_d6_child_trees: Experimental mapping from standalone joint indices to additional
+                child articulation indices in the same world. Use with :meth:`set_local_joint_endpoints`
+                to move a grasp between articulated payloads. Each joint reserves its original
+                tree and all alternatives during coloring and impulse propagation. Keep candidate
+                lists small. Free bodies already support reassignment without reservations.
             contact_hertz: Experimental upper bound on contact frequency [Hz].
                 Applies to closed fixed-normal contacts. Caps frequency by the timestep,
                 sweep count and twice the outer step rate when sharing contacts across substeps.
@@ -4679,9 +4701,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._compliance = None
         super().__init__(model, collision_pipeline=collision_pipeline)
         self._contact_surface_normal_velocity = bool(contact_surface_normal_velocity)
-        self._local_d6 = local_d6
-        self._local_d6_child_trees = local_d6_child_trees
-        self._local_d6_warmstart_decay = local_d6_warmstart_decay
         self._parallel_contact_rows = parallel_contact_rows
         self._propagation_grouped_pairs = propagation_grouped_pairs
         self._substeps = operator.index(substeps)
@@ -4691,11 +4710,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise ValueError("substeps > 1 does not support differentiable=True")
         self._substep_state = model.state() if self._substeps > 1 else None
         self._temporal_iterations = bool(temporal_iterations)
-        if local_d6 != "off" or local_d6_child_trees is not None or local_d6_warmstart_decay != 0.0:
-            raise ValueError("Steel local D6 is unavailable")
+        if local_d6 == "islands" and (virtual_memory_buffers or getattr(model, "_has_rod_joints", False)):
+            raise ValueError("local_d6='islands' is incompatible with virtual memory or rod joints")
         if parallel_contact_rows or propagation_grouped_pairs:
             raise ValueError("Steel grouped and parallel contact options are unavailable")
-        self._local_joints = None
         self._differentiable = bool(differentiable)
         self._differentiable_options = differentiable_options
         response_provider = self._kernel_overrides.get("response_provider")
@@ -5436,7 +5454,28 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._validate_joint_friction()
         self._warn_unsolvable_global_contacts(model)
         self._build_mimic_plan(model)
+        if local_d6 not in ("off", "ordered", "islands"):
+            raise ValueError("local_d6 must be 'off', 'ordered' or 'islands'")
+        self._local_d6 = local_d6
+        self._local_d6_warmstart_decay = _finite_non_negative("local_d6_warmstart_decay", local_d6_warmstart_decay)
+        if self._local_d6_warmstart_decay > 1.0:
+            raise ValueError("local_d6_warmstart_decay must be at most one")
+        if self._local_d6_warmstart_decay:
+            if self._local_d6 == "off" or not self._contact_warmstart:
+                raise ValueError("local_d6_warmstart_decay requires local_d6 enabled and contact_warmstart=True")
+            if self._ordered_rows:
+                raise ValueError("local_d6_warmstart_decay requires unordered impulse accumulation")
+        self._local_d6_child_trees = (
+            MappingProxyType({j: tuple(trees) for j, trees in local_d6_child_trees.items()})
+            if local_d6_child_trees
+            else None
+        )
+        self._local_joints = None
+        if self._local_d6 != "off" and articulated_contact_response != "propagation":
+            raise ValueError("local_d6 requires propagation")
         self._build_connect_plan(model)
+        if self._local_d6_child_trees and self._local_joints is None:
+            raise ValueError("local_d6_child_trees requires standalone joints and local_d6 enabled")
         # Root-relative body positions for the loop-closure geometry (see _launch_body_relative_poses).
         self._body_rel_t = None
         self._articulation_ref_t = None
@@ -7232,6 +7271,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise RuntimeError("Cannot reset a closed SolverSteel.")
         if self._collision_pipeline is not None:
             self._collision_pipeline.reset_contact_matching(world_mask)
+        if self._local_joints is not None and self._local_d6_warmstart_decay:
+            self._local_joints.reset(self.model, world_mask)
         # A reset distribution is not a repeated solve: unselected worlds keep their live history.
         self._coupling_history_snapshot_pending = False
         self._coupling_history_restore_pending = False
@@ -8742,6 +8783,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             loop_joints = loop_joints[joint_type[loop_joints] != int(JointType.ROD)]
         if not loop_joints.size:
             return
+        if self._local_d6 != "off":
+            local = np.isin(joint_type[loop_joints], (int(JointType.D6), int(JointType.REVOLUTE)))
+            if np.any(local):
+                self._local_joints = LocalD6(self, loop_joints[local])
+                loop_joints = loop_joints[~local]
+                if not len(loop_joints):
+                    return
         self._revolute_loop_joints = loop_joints[joint_type[loop_joints] == int(JointType.REVOLUTE)]
         self._warn_ignored_revolute_loop_inputs(stacklevel=4)
         joint_parent = model.joint_parent.numpy()
@@ -9711,6 +9759,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             qd_start = model.joint_qd_start.numpy()
             sprung = np.isin(joint_type, [int(JointType.PRISMATIC), int(JointType.REVOLUTE), int(JointType.D6)])
             sprung &= model.joint_articulation.numpy() >= 0
+            if self._local_joints is not None:
+                sprung[self._local_joints.joints.numpy()] = True
             spring_dofs = np.repeat(sprung, np.diff(qd_start))
             spring_dof_mask[: len(spring_dofs)] = spring_dofs
             # Loop-closing REVOLUTE joints warn about their ignored inputs separately.
@@ -14123,6 +14173,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         """
         if self._contact_compliance:
             _contact_compliance.validate_step(self)
+        if self._local_joints is not None:
+            self._local_joints.validate_control(control)
         if self._substeps > 1 and (
             state_in is state_out or (self.model.joint_count and state_in.joint_q.ptr == state_out.joint_q.ptr)
         ):
@@ -14613,7 +14665,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             prepare_torsion_rows(self, state_in, state_aug, contacts)
         has_contacts = contacts is not None and contacts.rigid_contact_max > 0
         self._profile_stage("solve")
-        self._solve_matrix_free(state_in, state_aug, contacts, dt)
+        self._solve_matrix_free(state_in, state_aug, contacts, dt, control, reuse_rows)
         if provider is not None:
             provider.finish(self, state_in, state_aug, control, contacts, dt)
         if self._ivt_buffers is not None:
@@ -14719,6 +14771,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             or self._reuse_kinematics_enabled
         ):
             self._stage7_update_kinematics(state_out)
+        if self._local_joints is not None and last_substep:
+            self._local_joints.publish(model, state_out)
         if self._runtime_slots:
             preserve_inactive(self, state_in, state_out)
         if self._sleeping is not None:
@@ -15156,6 +15210,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[contact_wrench],
                 device=model.device,
             )
+        if self._local_joints is not None and self._propagation_active:
+            self._run_propagation(lambda: self._local_joints.add_wrenches(self, state_in, inv_dt, contact_wrench))
         wp.launch(
             eval_post_solve_parent_wrenches,
             dim=model.articulation_count,
@@ -15398,7 +15454,15 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._ws_contact_streams[contacts] = stream
         return stream
 
-    def _solve_matrix_free(self, state_in: State, state_aug: State, contacts: Contacts | None, dt: float) -> None:
+    def _solve_matrix_free(
+        self,
+        state_in: State,
+        state_aug: State,
+        contacts: Contacts | None,
+        dt: float,
+        control: Control | None = None,
+        reuse_rows: bool = False,
+    ) -> None:
         """Build the matrix-free responses and right-hand sides and run the fused solve into ``v_out``."""
         model = self.model
         self._closure_direct_dt = dt
@@ -15722,13 +15786,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._pack_mf_meta(self._mf_rhs)
                 if not self._contact_compliance:
                     self._propagation_setup(state_in, state_aug, dt)
+                if self._local_joints is not None:
+                    self._local_joints.prepare(self, state_in, control, dt, reuse_rows)
                 if self._contact_warmstart and self._temporal_steps == 1:
                     self._apply_propagation_warmstart_velocity(
                         net_row_impulses(self, 2, self._propagation_impulses)
                         if adhesive
                         else self._propagation_impulses
                     )
-                self._launch_propagation_solve(
+                launch = functools.partial(
+                    self._launch_propagation_solve,
                     self._rhs,
                     self._propagation_rhs,
                     self._iterations,
@@ -15737,6 +15804,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                     temporal_input=state_in.joint_qd if self._temporal_steps > 1 else None,
                     contact_dt=dt / self._temporal_steps,
                 )
+
+                if self._local_joints is not None:
+                    self._local_joints.launch_sweeps(self, launch)
+                else:
+                    launch()
 
             self._run_propagation(solve_propagation)
             if self._connect_count:
@@ -19963,7 +20035,16 @@ class SolverSteel(SolverBase, CouplingInterface):
         tree_kernel = self._kernel_overrides.get("propagation_tree_kernel", "auto")
         if tree_kernel not in ("auto", "generic"):
             raise ValueError("propagation_tree_kernel must be one of ['auto', 'generic']")
+        self._propagation_starts = model.articulation_start
         articulation_start = model.articulation_start.numpy()
+        if self._local_joints is not None:
+            # The last tree may be followed by unowned D6 rows. The propagation kernels
+            # take a sentinel rather than separate ends, so trim this non-tree suffix.
+            if np.any((articulation_start[1:-1] != plan.articulation_joint_end[:-1]) & responding_non_free[:-1]):
+                raise ValueError("Append standalone joints after the articulation trees")
+            articulation_start = articulation_start.copy()
+            articulation_start[-1] = plan.articulation_joint_end[-1]
+            self._propagation_starts = wp.array(articulation_start, dtype=int, device=model.device)
         joint_parent = model.joint_parent.numpy()
         joint_child = model.joint_child.numpy()
         joint_qd_start = model.joint_qd_start.numpy()
@@ -20081,7 +20162,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._propagation_serial_units:
             self._propagation_needs_body_map = True
 
-        if self._response_provider is None and self._propagation_cached_response and model.device.is_cuda:
+        if self._local_joints is not None:
+            keys = {size: size for size in self._propagation_tree_sizes}
+            self._local_joints.batch_trees(keys, model.device, {})
+        elif self._response_provider is None and self._propagation_cached_response and model.device.is_cuda:
             cache_bodies = min(self._max_propagation_bodies, self._propagation_cached_response_body_max)
             for size in self._propagation_tree_sizes:
                 # The cached-response setup kernel covers 0/1-DOF and free-root trees only.
@@ -21510,6 +21594,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         Runs after ``v_out`` holds the unconstrained velocity of the step; factors the trees first unless
         :meth:`_propagation_factor` already did this step.
         """
+        if self._local_joints is not None and self._propagation_needs_body_map:
+            self._local_joints.mark_endpoints(self)
         model = self.model
         if self._has_free_rigid_bodies:
             # Free rigid bodies' rows are built in world axes; their velocity is in the FREE-joint anchor frame.
@@ -21992,7 +22078,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
 
-    def _propagation_propagate_impulses(self, rods: bool = True) -> None:
+    def _propagation_propagate_impulses(self, rods: bool = True, *, tree_groups=None, flush_free=True) -> None:
         """Apply the impulses accumulated in a propagation sweep to the joint velocities.
 
         Without ``rods`` the rod trees keep their impulses for a later pass (``propagation_interval``) and only the
@@ -22026,11 +22112,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 block_dim=32 * wpb,
                 device=model.device,
             )
-        for size in self._propagation_tree_sizes:
+        groups = self._propagation_tree_arts if tree_groups is None else tree_groups
+        for size, arts in groups.items():
             if not rods and size in self._rod_tree_sizes:
                 continue
-            arts = self._propagation_tree_arts[size]
-            n_arts = self._propagation_tree_art_count[size]
+            n_arts = len(arts)
             tree_inputs = [
                 self._propagation_joint_range,
                 model.joint_parent,
@@ -22124,7 +22210,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     device=model.device,
                     block_dim=self._serial_block_dim(n_arts),
                 )
-        if self._has_free_rigid_bodies:
+        if flush_free and self._has_free_rigid_bodies:
             wp.launch(
                 flush_propagation_free_body_qd_to_vout,
                 dim=self._free_rigid_body_count,
@@ -22503,6 +22589,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         iteration_offset: int = 0,
         temporal_input: wp.array | None = None,
         contact_dt: float = 0.0,
+        merge_payloads: bool = False,
     ) -> None:
         """Run the projected Gauss-Seidel iterations of the propagation response.
 
@@ -22533,6 +22620,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 "iteration_offset": iteration_offset,
                 "temporal_input": temporal_input,
                 "contact_dt": contact_dt,
+                "merge_payloads": merge_payloads,
             }
 
             def branch(active):
@@ -22566,6 +22654,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             iteration_offset=iteration_offset,
             temporal_input=temporal_input,
             contact_dt=contact_dt,
+            merge_payloads=merge_payloads,
         )
 
     def _propagation_solve_path(
@@ -22580,6 +22669,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         iteration_offset: int = 0,
         temporal_input: wp.array | None = None,
         contact_dt: float = 0.0,
+        merge_payloads: bool = False,
     ) -> None:
         """The propagation iterations themselves (see :meth:`_launch_propagation_solve`); with
         ``_propagation_block_branch`` set they run the pinch blocks after each tree pass."""
@@ -22787,8 +22877,18 @@ class SolverSteel(SolverBase, CouplingInterface):
             if momentum and propagates and not last:
                 # The momentum's move joins the sweep's pending impulses, so one propagation installs both.
                 self._apply_propagation_momentum()
-            if propagates:
+            if self._local_joints is not None:
+                self._propagation_propagate_impulses(flush_free=False)
+                self._local_joints.solve(
+                    self,
+                    propagation_rhs is self._propagation_rhs,
+                    not self._propagation_only_sizes or last or temporal_input is not None,
+                    reverse=local_iter >= (iterations + 1) // 2,
+                    merge_payloads=merge_payloads,
+                )
+            elif propagates:
                 self._propagation_propagate_impulses()
+            if propagates:
                 if pblock is not None:
                     # Each grasp's exact block against the exact twists, then a pass that carries it along both trees.
                     self._snapshot_propagation_cache_twists()
@@ -23017,7 +23117,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         It runs one block per world, so it is on only while the worlds fit one block per SM.
         """
         self._latency_fused = False
-        if self._temporal_steps > 1 or self._parallel_limits or self._compact_velocity_limits or self._vmm_mf_enabled:
+        if self._local_joints is not None or self._temporal_steps > 1:
+            return
+        if self._parallel_limits or self._compact_velocity_limits or self._vmm_mf_enabled:
             return
         if not (
             model.device.is_cuda
