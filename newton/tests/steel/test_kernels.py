@@ -1234,7 +1234,19 @@ def test_streams_and_double_buffer_step_identically(test, device, solve_mode="se
     """Match the serial single-buffer trajectory bitwise with streams and double buffering."""
     model = _scene(device)
     reference_solver, reference = _stream_trajectory(model)
-    test.assertEqual(reference_solver._size_streams, {})
+    streams = reference_solver._size_streams
+    test.assertEqual(set(streams), set(reference_solver._size_groups))
+    main = wp.get_stream(device)
+    scratch = {size: wp.empty(1, dtype=float, device=device) for size in streams}
+    for size in reference_solver._for_sizes(independent=True):
+        test.assertEqual(wp.get_stream(device).cuda_stream, main.cuda_stream)
+    with wp.ScopedCapture(device) as capture:
+        for independent in (False, True):
+            for size in reference_solver._for_sizes(independent=independent):
+                expected_stream = streams[size] if independent else main
+                test.assertEqual(wp.get_stream(device).cuda_stream, expected_stream.cuda_stream)
+                scratch[size].zero_()
+    wp.capture_launch(capture.graph)
     test.assertFalse(reference_solver._double_buffered)
     test.assertGreater(len(reference_solver._size_groups), 1)
     for options in (
@@ -1245,7 +1257,10 @@ def test_streams_and_double_buffer_step_identically(test, device, solve_mode="se
     ):
         with test.subTest(**options):
             solver, joint_q = _stream_trajectory(model, **options)
-            test.assertEqual(bool(solver._size_streams), options.get("use_parallel_streams", False))
+            test.assertEqual(set(solver._size_streams), set(solver._size_groups))
+            for size in solver._for_sizes(independent=True):
+                expected_stream = solver._size_streams[size] if options.get("use_parallel_streams") else main
+                test.assertEqual(wp.get_stream(device).cuda_stream, expected_stream.cuda_stream)
             test.assertEqual(solver._double_buffered, options.get("double_buffer", False))
             if solver._double_buffered:
                 # Both buffer sets were cleared on the memset stream after their last use.
