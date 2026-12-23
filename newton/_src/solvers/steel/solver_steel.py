@@ -9961,9 +9961,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._diagonal_mass_sizes = frozenset()
         if self._response_provider is not None or not self._kernel_overrides.get("diagonal_mass", True):
             return
-        # The propagation response builds its responses from dense factors.
-        if self._articulated_contact_response != "immediate":
-            return
         if (self._cholesky_kernel, self._trisolve_kernel, self._hinv_jt_kernel) != ("auto", "auto", "auto"):
             return
         if not self._size_groups or not model.joint_count:
@@ -9976,6 +9973,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         free_rigid = plan.is_free_rigid != 0
         diagonal_sizes: set[int] = set()
         for size in self._size_groups:
+            if self._articulated_contact_response == "propagation" and not 1 < size <= self._small_dof_threshold:
+                continue
             arts = np.flatnonzero(plan.response_dof_count == size)
             if not arts.size or np.any(free_rigid[arts]):
                 continue
@@ -14706,7 +14705,16 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         if self._distance_limit_count:
             self._project_distance_limits(distance_limit_joint_q_prev, state_out)
-        self._stage7_update_kinematics(state_out)
+        # The next tree traversal reconstructs active poses from the intermediate joint state.
+        if (
+            last_substep
+            or batch_input is None
+            or self._tree_plan is None
+            or self._local_joints is not None
+            or self._sleeping is not None
+            or self._reuse_kinematics_enabled
+        ):
+            self._stage7_update_kinematics(state_out)
         if self._runtime_slots:
             preserve_inactive(self, state_in, state_out)
         if self._sleeping is not None:
