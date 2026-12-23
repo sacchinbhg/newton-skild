@@ -11047,32 +11047,37 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._propagation_only_sizes = self._free_body_inertia_sizes if self._compact_free else frozenset()
         self._compact_mixed = self._compact_free and not self._propagation_only_sizes
-        if self._compact_free:
-            tree_only = tree_only | (self._model_plan.is_free_rigid != 0)
+
+        def world_mapping(selected):
+            worlds = articulation_world[selected].astype(np.int64)
+            counts = response_dof_count[selected].astype(np.int64)
+            widths = np.bincount(worlds, weights=counts, minlength=world_count).astype(np.int32)
+            first = np.concatenate(([0], np.cumsum(widths, dtype=np.int64)))[worlds]
+            offsets = np.cumsum(counts) - counts - first
+            width = max(int(widths.max(initial=0)), int(self._compact_free))
+            _check_int32_index_range(worlds=world_count, dense_rows=0, world_dofs=width)
+            indices = np.full((world_count, width), -1, dtype=np.int32)
+            starts = articulation_dof_start[selected].astype(np.int64)
+            dofs, owner = _concatenated_ranges(starts, starts + counts)
+            indices[worlds[owner], offsets[owner] + dofs - starts[owner]] = dofs
+            return wp.array(indices, dtype=wp.int32, device=model.device), widths, offsets
+
         arts = np.flatnonzero(
             (response_dof_count > 0) & ~tree_only & (articulation_world >= 0) & (articulation_world < world_count)
         )
         arts = arts[np.lexsort((articulation_dof_start[arts], articulation_world[arts]))]
-        worlds = articulation_world[arts].astype(np.int64)
-        counts = response_dof_count[arts].astype(np.int64)
-        world_dof_count = np.bincount(worlds, weights=counts, minlength=world_count).astype(np.int32)
-        world_first = np.concatenate(([0], np.cumsum(world_dof_count, dtype=np.int64)))[worlds]
-        offsets = np.cumsum(counts) - counts - world_first
-        articulation_world_dof_offset[arts] = offsets
-        self._max_world_dofs = int(np.max(world_dof_count)) if len(world_dof_count) else 0
-        _check_int32_index_range(worlds=world_count, dense_rows=0, world_dofs=self._max_world_dofs)
         if self._compact_free:
-            self._max_world_dofs = max(1, self._max_world_dofs)
-        padded_indices = np.full((world_count, self._max_world_dofs), -1, dtype=np.int32)
-        starts = articulation_dof_start[arts].astype(np.int64)
-        dofs, owner = _concatenated_ranges(starts, starts + counts)
-        padded_indices[worlds[owner], offsets[owner] + dofs - starts[owner]] = dofs
-
+            # Split momentum updates the free velocities even when their contacts have no dense columns.
+            if self._nesterov_momentum:
+                self._momentum_dofs, _, _ = world_mapping(arts)
+            arts = arts[self._model_plan.is_free_rigid[arts] == 0]
+        self._world_dof_indices, world_dof_count, offsets = world_mapping(arts)
+        self._max_world_dofs = self._world_dof_indices.shape[1]
+        articulation_world_dof_offset[arts] = offsets
         self._articulation_world_dof_offset = wp.array(
             articulation_world_dof_offset, dtype=wp.int32, device=model.device
         )
         self._world_dof_count = wp.array(world_dof_count, dtype=wp.int32, device=model.device)
-        self._world_dof_indices = wp.array(padded_indices, dtype=wp.int32, device=model.device)
 
     def _detect_ds_sweep_mechanism_size(self) -> int:
         """Size group of the articulations with loop closures (``closure_direct_contacts="sweep"``).
@@ -12010,14 +12015,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._free_limit_impulses = wp.zeros(
                 (self._world_count, 12 * self._max_free_rigid_bodies_per_world), dtype=float, device=device
             )
-            if self._nesterov_momentum:
-                dofs = np.full((self._world_count, 6 * self._max_free_rigid_bodies_per_world), -1, dtype=np.int32)
-                start = self._model_plan.articulation_dof_start[arts]
-                axes = np.arange(6)
-                dofs[worlds[:, None], 6 * local[:, None] + axes] = start[:, None] + axes
-                self._momentum_dofs = wp.array(
-                    np.concatenate((self._world_dof_indices.numpy(), dofs), axis=1), dtype=int, device=device
-                )
         if self._has_rigid_body_velocity_limits and not self._compact_free:
             # Lower/upper rows for the three linear and three angular velocity components.
             count = 12 * self._free_rigid_body_count
@@ -13055,9 +13052,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         h = latency_fused.SplitSweep()
         h.dense = rows(self._constraint_count, self._impulses, self._row_type, self._row_parent)
         h.free = rows(self._mf_constraint_count, self._mf_impulses, self._mf_row_type, self._mf_row_parent)
-        h.dofs, h.velocity = self._world_dof_indices, self._v_out
+        h.dofs = self._momentum_dofs if self._compact_free else self._world_dof_indices
+        h.velocity = self._v_out
         if self._compact_velocity_limits:
-            h.dofs = self._momentum_dofs
             kinds = wp.full(
                 self._free_limit_impulses.shape,
                 int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT),

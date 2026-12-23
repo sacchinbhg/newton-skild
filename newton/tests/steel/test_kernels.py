@@ -381,6 +381,40 @@ def test_compact_world_dof_mapping_pads_heterogeneous_worlds(test, device):
     np.testing.assert_array_equal(indices[1, 1:], np.full(5, -1, dtype=np.int32))
 
 
+def test_compact_split_momentum_mapping(test, device):
+    """Keep all responding velocities in world order across interleaved free and hinge joints."""
+    for limited in (False, True):
+        builder = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(builder)
+        for count in (64, 2):
+            builder.begin_world()
+            for i in range(count):
+                attrs = {"steel:rigid_body_max_linear_velocity": 0.5} if limited else {}
+                body = builder.add_link(custom_attributes=attrs)
+                builder.add_shape_sphere(body, radius=0.1)
+                builder.add_articulation([builder.add_joint_free(body)])
+                if i == 0:
+                    hinge = builder.add_link()
+                    builder.add_shape_sphere(hinge, radius=0.1)
+                    builder.add_articulation([builder.add_joint_revolute(-1, hinge, axis=newton.Axis.Z)])
+            builder.end_world()
+        model = builder.finalize(device=device)
+        for mode in ("serial", "colored"):
+            solver = SolverSteel(
+                model,
+                solve_mode=mode,
+                articulated_contact_response="propagation",
+                nesterov_momentum=True,
+                velocity_limit_activation_fraction=0.9,
+            )
+            test.assertEqual(solver._max_world_dofs, 1)
+            test.assertEqual(solver._compact_velocity_limits, limited)
+            indices = solver._split_momentum_state.dofs.numpy()
+            np.testing.assert_array_equal(indices[0], np.arange(385))
+            np.testing.assert_array_equal(indices[1, :13], np.arange(385, 398))
+            np.testing.assert_array_equal(indices[1, 13:], -1)
+
+
 def test_diagonal_fusion_requires_nonaliased_world_response(test, device):
     """Compute the row diagonal in H^-1 J^T only when it writes separate world storage."""
     aliased = SolverSteel(
@@ -998,6 +1032,7 @@ for _name, _func in (
     ("test_constructor_validates_options", test_constructor_validates_options),
     ("test_unsupported_model_features_raise", test_unsupported_model_features_raise),
     ("test_default_kernel_selection_is_cached", test_default_kernel_selection_is_cached),
+    ("test_compact_split_momentum_mapping", test_compact_split_momentum_mapping),
     (
         "test_compact_world_dof_mapping_pads_heterogeneous_worlds",
         test_compact_world_dof_mapping_pads_heterogeneous_worlds,
