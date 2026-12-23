@@ -274,6 +274,7 @@ from .kernels import (
     flatten_propagation_joint_S,
     flush_propagation_free_body_qd_to_vout,
     fold_prescribed_propagation_sides,
+    forget_held_drive_force,
     gather_contact_warmstart,
     gather_free_root_anchors,
     gather_group_armature,
@@ -6879,6 +6880,21 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._device_torsion.clear_status()
         self._unnotified_rigid_body_velocity_limit.zero_()
         world_mask = self._normalize_reset_world_mask(world_mask)
+        if self._drive_saturation_active:
+            # The held constraint force belongs to the previous episode: a state written with the velocity the
+            # solver last published must not reuse it.
+            wp.launch(
+                forget_held_drive_force,
+                dim=self.model.joint_dof_count,
+                inputs=[
+                    self._drive_dof_articulation,
+                    self._articulation_model_world,
+                    world_mask,
+                    int(self.model.world_count),
+                ],
+                outputs=[self._drive_held_force, self._drive_held_qd],
+                device=self.model.device,
+            )
         if self._rod_material is not None:
             self._rod_material.reset(self.model, world_mask)
         if self._connect_count and self._articulated_contact_response != "immediate":
@@ -10947,6 +10963,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             # The constraint force on each limited drive DOF in the last step, and the velocity it belongs to.
             self._drive_held_force = wp.zeros_like(model.joint_qd)
             self._drive_held_qd = wp.full(model.joint_dof_count, float("nan"), dtype=wp.float32, device=device)
+            # The articulation of each tree DOF (-1 for loop-closure DOFs), to clear the history in reset().
+            dof_articulation = np.full(max(model.joint_dof_count, 1), -1, dtype=np.int32)
+            qd_start = model.joint_qd_start.numpy()
+            starts, ends = model.articulation_start.numpy(), self._articulation_joint_end.numpy()
+            for articulation in range(articulation_count):
+                dof_articulation[qd_start[starts[articulation]] : qd_start[ends[articulation]]] = articulation
+            self._drive_dof_articulation = wp.array(dof_articulation, dtype=wp.int32, device=device)
             self._drive_start_qd = wp.zeros_like(model.joint_qd)
             self._drive_blocked = wp.zeros(model.joint_dof_count, dtype=wp.int32, device=device)
             # Mimic rows pass a contact's flag between a follower and its reference.

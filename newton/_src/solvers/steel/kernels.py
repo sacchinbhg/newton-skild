@@ -6,6 +6,7 @@ from functools import cache
 
 import warp as wp
 
+from ...core.reset import reset_world_selected
 from ...core.types import MAXVAL
 from ...geometry.broad_phase_common import is_pair_excluded, test_group_pair
 from ...geometry.flags import ShapeFlags
@@ -6199,9 +6200,11 @@ def mark_drive_blocking_contacts(
     """Flag the DOFs that a contact of this step can stop, per direction (read for effort-limited drives).
 
     A contact pushes its two bodies apart along its normal. Its generalized force on each DOF of the bodies'
-    ancestor joints is ``g = S . (n, p x n)``. Bit 1 marks a DOF whose positive motion a contact resists
-    (``g < 0``), bit 2 one whose negative motion a contact resists (``g > 0``). Contacts nearly perpendicular to
-    the DOF (``|g|`` under a tenth of its largest value) do not count.
+    ancestor joints is ``g = v . n``, with ``v = S_top + S_bottom x p`` the velocity of the contact point under
+    unit motion of the DOF. Bit 1 marks a DOF whose positive motion a contact resists (``g < 0``), bit 2 one whose
+    negative motion a contact resists (``g > 0``). Contacts nearly perpendicular to the point's motion (``|g|``
+    under a tenth of ``|v|``, its largest value) do not count. The test does not depend on where the joint lies
+    relative to the articulation origin.
     """
     tid = wp.tid()
     if tid >= contact_count[0]:
@@ -6224,7 +6227,6 @@ def mark_drive_blocking_contacts(
         if articulation < 0:
             continue
         p = wp.transform_point(body_q[body], point) - articulation_origin[articulation]
-        moment = wp.cross(p, push)
         joint = body_to_joint[body]
         for _depth in range(64):
             if joint < 0:
@@ -6232,8 +6234,11 @@ def mark_drive_blocking_contacts(
             qd_start = joint_qd_start[joint]
             for dof in range(qd_start, qd_start + joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]):
                 motion = joint_S_s[dof]
-                g = wp.dot(wp.spatial_top(motion), push) + wp.dot(wp.spatial_bottom(motion), moment)
-                scale = wp.length(wp.spatial_top(motion)) + wp.length(wp.spatial_bottom(motion)) * wp.length(p)
+                # The contact point's velocity under unit motion of the DOF; unlike |S_top| + |S_bottom| |p| its
+                # length does not grow with the joint's distance from the articulation origin.
+                point_velocity = wp.spatial_top(motion) + wp.cross(wp.spatial_bottom(motion), p)
+                g = wp.dot(point_velocity, push)
+                scale = wp.length(point_velocity)
                 if g < -0.1 * scale:
                     wp.atomic_or(drive_blocked, dof, 1)
                 elif g > 0.1 * scale:
@@ -6350,6 +6355,28 @@ def measure_augmented_drive_constraint_force(
         ordered,
     )
     held_force[dof] = (mass + row_K[row]) * (v_solved[dof] - v_hat[dof]) / dt
+
+
+@wp.kernel(module=_DRIVE_SATURATION_KERNEL_MODULE, enable_backward=False)
+def forget_held_drive_force(
+    dof_articulation: wp.array[int],
+    articulation_world: wp.array[int],
+    world_mask: wp.array[wp.bool],
+    world_count: int,
+    # outputs
+    held_force: wp.array[float],
+    held_qd: wp.array[float],
+):
+    """Drop the held constraint force of the DOFs whose articulation's world ``world_mask`` selects (all with a
+    null mask), so the next saturation test of a reset world starts as a fresh solver's would."""
+    dof = wp.tid()
+    articulation = dof_articulation[dof]
+    if articulation < 0:
+        return
+    if not world_mask or reset_world_selected(articulation_world[articulation], world_mask, world_count):
+        # NaN never compares equal to a velocity, so no held force is read until a step records one again.
+        held_qd[dof] = wp.nan
+        held_force[dof] = 0.0
 
 
 @wp.kernel

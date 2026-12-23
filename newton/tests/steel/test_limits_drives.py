@@ -2903,6 +2903,238 @@ def test_total_saturation_shares_marker_flags_through_mimics(test, device):
     test.assertGreater(row_K, 0.0)
 
 
+_LEVER = 0.05
+
+
+def _offset_lever_and_block(device, offset, block_mass, spring, *, ideal=False):
+    """A 4.3 g revolute finger on a 5 cm lever, its joint ``offset`` from the articulation root, touching a block.
+
+    The articulation root is a fixed 1 kg base at the origin; the finger's joint sits at ``(0, offset, 0)`` and
+    turns about z, so its tip moves along x like the slider finger of :func:`_finger_and_block`. The drive is that
+    finger's drive scaled to torque (gains times ``r^2``, limit times ``r``). The block slides along x on an
+    implicit spring ``(k, b)``. ``ideal`` gives the finger no drive gains: the caller applies the torque limit.
+    """
+    half = 0.005
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.0)
+    base = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-3))
+    base_joint = builder.add_joint_fixed(-1, base)
+    finger = builder.add_link(mass=_FINGER_MASS, inertia=wp.mat33(np.eye(3) * 1.0e-8))
+    builder.add_shape_box(finger, hx=half, hy=half, hz=half, cfg=cfg)
+    r2 = _LEVER * _LEVER
+    finger_joint = builder.add_joint_revolute(
+        base,
+        finger,
+        axis=newton.Axis.Z,
+        parent_xform=wp.transform(wp.vec3(0.0, offset, 0.0), wp.quat_identity()),
+        child_xform=wp.transform(wp.vec3(0.0, _LEVER, 0.0), wp.quat_identity()),
+        target_ke=0.0 if ideal else _FINGER_KE * r2,
+        target_kd=0.0 if ideal else _FINGER_KD * r2,
+        effort_limit=_FINGER_LIMIT * _LEVER,
+    )
+    builder.add_articulation([base_joint, finger_joint])
+    block = builder.add_link(mass=block_mass, inertia=wp.mat33(np.eye(3) * 1.0e-3))
+    builder.add_shape_box(block, hx=half, hy=half, hz=half, cfg=cfg)
+    block_joint = builder.add_joint_prismatic(
+        -1,
+        block,
+        axis=newton.Axis.X,
+        parent_xform=wp.transform(wp.vec3(2.0 * half, offset - _LEVER, 0.0), wp.quat_identity()),
+        target_ke=spring[0],
+        target_kd=spring[1],
+    )
+    builder.add_articulation([block_joint])
+    return builder.finalize(device=device)
+
+
+def _push_block_with_lever(model, solver, steps, dt, load, *, ideal=False):
+    """Drive the lever finger ``_FINGER_LEAD / r`` ahead of itself into the block, which ``load(t)`` pushes back.
+
+    Returns per step the finger's angular velocity and the blocking flags of its DOF. ``ideal`` applies the torque
+    limit as a joint force.
+    """
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    control = model.control()
+    if ideal:
+        control.joint_f.assign(np.array([_FINGER_LIMIT * _LEVER, 0.0], dtype=np.float32))
+    speed, flags = [], []
+    for step in range(steps):
+        q = state_0.joint_q.numpy()
+        force = np.zeros((3, 6), dtype=np.float32)
+        force[2, 0] = -load(step * dt)
+        state_0.body_f.assign(force)
+        control.joint_target_q.assign(np.array([q[0] + _FINGER_LEAD / _LEVER, 0.0], dtype=np.float32))
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, dt)
+        state_0, state_1 = state_1, state_0
+        speed.append(float(state_0.joint_qd.numpy()[0]))
+        flags.append(0 if ideal else int(solver._drive_blocked.numpy()[0]))
+    return np.asarray(speed), np.asarray(flags)
+
+
+def test_total_saturation_flags_a_lever_at_any_distance_from_the_root(test, device):
+    """Flag a revolute finger's contact and deliver its torque limit wherever the joint sits in the articulation.
+
+    The blocking test uses the contact point's velocity under unit motion of the DOF. The sum
+    ``|S_top| + |S_bottom| |p|`` grows with the joint's distance from the articulation origin while the lever stays
+    5 cm, so a finger 1 m from the root was never flagged, and its velocity left the constant-torque run by up to
+    48 % (soft pad) and 25 % (stiff pad).
+    """
+    dt = 1.0 / 480.0
+
+    def half_sine(t):
+        return -4.0 * np.sin(np.pi * (t - 0.25) / 0.05) if 0.25 <= t < 0.3 else 0.0
+
+    # (block mass, spring, load, duration, first settled step, relative velocity tolerance)
+    cases = {
+        "free block": (2.0, (0.0, 0.0), lambda _t: 6.0, 0.08, 4, 5.0e-2),
+        "soft pad": (0.02, (3.0e3, 3.0), half_sine, 0.4, int(0.1 / dt), 1.0e-3),
+        "stiff pad": (0.02, (3.0e4, 10.0), half_sine, 0.4, int(0.1 / dt), 1.0e-3),
+    }
+    for offset, (name, (block_mass, spring, load, duration, settled, rtol)) in itertools.product(
+        (0.02, 0.2, 1.0), cases.items()
+    ):
+        with test.subTest(offset=offset, case=name):
+            steps = int(round(duration / dt))
+            runs = {}
+            for ideal in (False, True):
+                model = _offset_lever_and_block(device, offset, block_mass, spring, ideal=ideal)
+                solver = _saturation_solver(model, "total")
+                runs[ideal] = _push_block_with_lever(model, solver, steps, dt, load, ideal=ideal)
+            speed, flags = runs[False]
+            reference = runs[True][0]
+            # The contact resists positive motion of the finger on every settled step.
+            np.testing.assert_array_equal(flags[settled:] & 1, 1)
+            gap = np.abs(speed[settled:] - reference[settled:]).max()
+            test.assertLess(gap, rtol * np.abs(reference[settled:]).max())
+
+
+def _finger_on_wall(device, world_count=1):
+    """A 4.3 g slider finger, its drive at 13 N, pressed on a static wall (no gravity), in ``world_count`` worlds."""
+    half = 0.005
+    template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.0)
+    finger = template.add_link(mass=_FINGER_MASS, inertia=wp.mat33(np.eye(3) * 1.0e-6))
+    template.add_shape_box(finger, hx=half, hy=half, hz=half, cfg=cfg)
+    joint = template.add_joint_prismatic(
+        -1,
+        finger,
+        axis=newton.Axis.X,
+        target_ke=_FINGER_KE,
+        target_kd=_FINGER_KD,
+        target_q=0.05,
+        effort_limit=_FINGER_LIMIT,
+    )
+    template.add_articulation([joint])
+    template.add_shape_box(
+        -1, xform=wp.transform(wp.vec3(2.0 * half, 0.0, 0.0), wp.quat_identity()), hx=half, hy=half, hz=half, cfg=cfg
+    )
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for _ in range(world_count):
+        builder.add_world(template)
+    return builder.finalize(device=device)
+
+
+def _press_finger_on_wall(model, steps=72, dt=1.0 / 480.0):
+    """Press the finger(s) on the wall for ``steps`` steps; return the solver, pipeline, contacts, state, control."""
+    solver = _saturation_solver(model, "total")
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    control = model.control()
+    for _ in range(steps):
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, dt)
+        state_0, state_1 = state_1, state_0
+    return solver, pipeline, contacts, state_0, control
+
+
+def _step_from(model, solver, pipeline, contacts, state, control, dt=1.0 / 480.0):
+    out = model.state()
+    pipeline.collide(state, contacts)
+    solver.step(state, out, control, contacts, dt)
+    return out
+
+
+def _write_back(model, state, dofs, qd):
+    """Write the selected DOFs 5 cm back from the wall with velocity ``qd``; return a copy of the written state."""
+    q = state.joint_q.numpy().copy()
+    v = state.joint_qd.numpy().copy()
+    q[dofs] -= 0.05
+    v[dofs] = qd[dofs]
+    state.joint_q.assign(q)
+    state.joint_qd.assign(v)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    copy = model.state()
+    copy.assign(state)
+    return copy
+
+
+def test_total_saturation_reset_forgets_the_held_force(test, device):
+    """Clear the held constraint force in ``reset()``, so a written state steps as with a fresh solver.
+
+    A finger pressed on a static wall holds -13 N. Written 5 cm back with the velocity the solver last published
+    (on CPU that is exactly 0) and reset, it took the full ``dt L / m`` kick (6.30 m/s at 480 Hz) because the old
+    held force still counted; a fresh solver gives the free clamped step (5.82 m/s).
+    """
+    dt = 1.0 / 480.0
+    model = _finger_on_wall(device)
+    for written in ("zero", "published"):
+        with test.subTest(written=written):
+            solver, pipeline, contacts, state, control = _press_finger_on_wall(model)
+            test.assertAlmostEqual(float(solver._drive_held_force.numpy()[0]), -_FINGER_LIMIT, delta=1.0e-2)
+            published = state.joint_qd.numpy().copy()
+            test.assertLess(abs(float(published[0])), 1.0e-6)
+            qd = np.zeros_like(published) if written == "zero" else published
+            fresh_state = _write_back(model, state, [0], qd)
+            solver.reset(state)
+            after_reset = _step_from(model, solver, pipeline, contacts, state, control, dt)
+            fresh = _saturation_solver(model, "total")
+            expected = _step_from(model, fresh, pipeline, contacts, fresh_state, control, dt)
+            np.testing.assert_array_equal(after_reset.joint_qd.numpy(), expected.joint_qd.numpy())
+            np.testing.assert_array_equal(after_reset.joint_q.numpy(), expected.joint_q.numpy())
+            # Not the full kick of the held force.
+            test.assertLess(float(after_reset.joint_qd.numpy()[0]), 0.95 * dt * _FINGER_LIMIT / _FINGER_MASS)
+
+
+def test_total_saturation_masked_reset_keeps_other_worlds_held_force(test, device):
+    """Clear the held force only in the worlds a masked ``reset()`` selects.
+
+    World 0 is written back and reset: its first step equals a fresh solver's. World 1 keeps its held force and its
+    trajectory bit for bit.
+    """
+    dt = 1.0 / 480.0
+    model = _finger_on_wall(device, world_count=2)
+    mask = wp.array([True, False, False], dtype=wp.bool, device=device)
+    trajectories = {}
+    for with_reset in (False, True):
+        solver, pipeline, contacts, state, control = _press_finger_on_wall(model)
+        held = (solver._drive_held_force.numpy().copy(), solver._drive_held_qd.numpy().copy())
+        if with_reset:
+            fresh_state = _write_back(model, state, [0], np.zeros(2, dtype=np.float32))
+            solver.reset(state, world_mask=mask)
+            np.testing.assert_array_equal(solver._drive_held_force.numpy()[1], held[0][1])
+            np.testing.assert_array_equal(solver._drive_held_qd.numpy()[1], held[1][1])
+            test.assertEqual(float(solver._drive_held_force.numpy()[0]), 0.0)
+            test.assertTrue(np.isnan(solver._drive_held_qd.numpy()[0]))
+        history = []
+        for step in range(20):
+            state = _step_from(model, solver, pipeline, contacts, state, control, dt)
+            history.append(np.concatenate((state.joint_q.numpy(), state.joint_qd.numpy())))
+            if with_reset and step == 0:
+                fresh = _saturation_solver(model, "total")
+                expected = _step_from(model, fresh, pipeline, contacts, fresh_state, control, dt)
+                test.assertEqual(float(state.joint_qd.numpy()[0]), float(expected.joint_qd.numpy()[0]))
+                test.assertEqual(float(state.joint_q.numpy()[0]), float(expected.joint_q.numpy()[0]))
+        trajectories[with_reset] = np.asarray(history)
+    # World 1 (q index 1, qd index 3) runs on bit for bit.
+    np.testing.assert_array_equal(trajectories[True][:, [1, 3]], trajectories[False][:, [1, 3]])
+
+
 def test_total_saturation_options_are_validated(test, device):
     """Reject an unknown saturation mode and the total mode with a reused mass factorization."""
     model = _limited_slider(device, ke=100.0, kd=1.0, target=0.0, limit=1.0)
@@ -2965,6 +3197,9 @@ for _func in (
     test_total_saturation_ignores_contacts_across_the_drive,
     test_total_saturation_holds_the_limit_through_a_mimic_follower,
     test_total_saturation_shares_marker_flags_through_mimics,
+    test_total_saturation_flags_a_lever_at_any_distance_from_the_root,
+    test_total_saturation_reset_forgets_the_held_force,
+    test_total_saturation_masked_reset_keeps_other_worlds_held_force,
     test_total_saturation_options_are_validated,
     test_total_saturation_is_read_once_at_construction,
 ):

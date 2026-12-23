@@ -66,7 +66,8 @@ def kernel_overrides(overrides: Mapping[str, object]) -> Iterator[None]:
     An installed ``response_provider`` with a ``mark_drive_blocking`` method is called the same way. The order is:
     zero the flags, contacts, markers, then the mimic share, then the saturation test. Without such a contact (it went, or a joint limit
     holds the DOF) the drive's line runs through the held end at the limit and the free end of the step, so the
-    DOF does not take a kick. The first contact step is not seen: a
+    DOF does not take a kick. :meth:`SolverSteel.reset` drops the recorded force of the selected worlds. The first
+    contact step is not seen: a
     drive that saturates only because a contact stops it keeps its implicit terms for that step. For a chain the
     per-DOF mass ignores the coupling to the other DOFs.
     ``"total"`` requires ``update_mass_matrix_interval=1`` and has no effect with ``drive_mode="rows"``, whose rows
