@@ -15099,7 +15099,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if self._stick_slip_active:
                     # The anchors released by slipping start the pair's next anchors on the kinetic bound.
                     self._stick_slip_slipped.zero_()
-                    for route, parents, _mu, impulses in self._patch_row_arrays():
+                    for route, parents, _mu, row_impulses in self._patch_row_arrays():
+                        impulses = row_impulses
+                        if route == 2 and self._temporal_impulses is not None:
+                            # The slip speed compares with the step's friction, not with one temporal sweep's.
+                            impulses = self._temporal_impulses
                         wp.launch(
                             record_slipped_anchors,
                             dim=contacts.rigid_contact_max,

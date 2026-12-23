@@ -1700,6 +1700,50 @@ def test_captured_notify_updates_the_static_coefficient(test, device):
     np.testing.assert_allclose(solver._shape_mu.numpy()[: model.shape_count], 2.0 * MU_KINETIC, rtol=1.0e-6)
 
 
+def test_step_history_repeats_the_slip_flags(test, device):
+    """A step-history restore brings back which anchors slipped, so the replay repeats the original steps."""
+    model = _flat_model(device)
+    solver = SolverSteel(model, stick_slip_friction=True)
+    rollout = _Rollout(model, solver)
+    pull = 0.45 * rollout.mass * GRAVITY  # between the bounds: the box keeps sliding once it moves
+    rollout.set_speed(0.5)
+    rollout.run(30, pull)
+    history = solver.step_history(rollout.pipeline)
+    test.assertIn("friction_patches.stick_slip_slipped", history.buffer_names)
+    fields = ("joint_q", "joint_qd", "body_q", "body_qd")
+    saved = {name: getattr(rollout.state, name).numpy().copy() for name in fields}
+    speed = rollout.speed
+    solver.save_step_history(history, rollout.state)
+    test.assertGreater(int(solver._stick_slip_slipped.numpy().sum()), 0)
+    reference = np.array([rollout.step(pull) for _ in range(20)])
+    # Stop the box, so its anchors stick and the slip flags clear before the restore.
+    rollout.set_speed(0.0)
+    rollout.run(60)
+    test.assertEqual(int(solver._stick_slip_slipped.numpy().sum()), 0)
+    for name in fields:
+        getattr(rollout.state, name).assign(saved[name])
+    rollout.speed = speed
+    solver.restore_step_history(history)
+    np.testing.assert_array_equal(np.array([rollout.step(pull) for _ in range(20)]), reference)
+
+
+def test_ramp_holds_with_temporal_iterations(test, device):
+    """The slip speed compares with the whole step's friction, not with the last temporal sweep's."""
+    model, downhill = _ramp_model(device)
+    options = {
+        "articulated_contact_response": "propagation",
+        "propagation_same_articulation_rows": True,
+        "temporal_iterations": True,
+        "contact_hertz": 20.0,
+    }
+    solver = SolverSteel(model, stick_slip_friction=True, **options)
+    test.assertGreater(solver._temporal_steps, 1)
+    rollout = _Rollout(model, solver, downhill)
+    start = rollout.state.body_q.numpy()[0, :3].copy()
+    rollout.run(240)
+    test.assertLess(np.linalg.norm(rollout.state.body_q.numpy()[0, :3] - start), 1.0e-2)
+
+
 class TestSteelStickSlipFriction(unittest.TestCase):
     pass
 
@@ -1747,6 +1791,8 @@ for _fn in (
     test_static_share_survives_an_underflowed_kinetic_share,
     test_static_bound_follows_the_anchor_shares,
     test_static_coefficients_are_stored_only_with_the_option,
+    test_step_history_repeats_the_slip_flags,
+    test_ramp_holds_with_temporal_iterations,
 ):
     add_function_test(TestSteelStickSlipFriction, _fn.__name__, _fn, devices=get_test_devices())
 
