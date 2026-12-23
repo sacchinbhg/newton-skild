@@ -7476,6 +7476,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         world_mask: wp.array[wp.bool] | None = None,
         contacts: Contacts | None = None,
         state: State | None = None,
+        world_source: "np.ndarray | wp.array[wp.int32] | None" = None,
     ) -> None:
         """Write the cross-step state saved in ``history`` back into this solver.
 
@@ -7511,17 +7512,49 @@ class SolverSteel(SolverBase, CouplingInterface):
         Args:
             history: A history filled by :meth:`save_step_history` of this solver.
             world_mask: Optional boolean mask of shape ``(world_count + 1,)`` in the :meth:`reset`
-                layout. Only the selected worlds take the saved state; the others keep theirs. Contact
-                history, sleep state, mass factors kept between refreshes and solver-wide counters are
-                shared by every world, so a scene with contact history restores all worlds or none: a
-                masked restore requires a history without them (see
+                layout. Only the selected worlds take the saved state; the others keep theirs. Sleep state,
+                mass factors kept between refreshes and rod material history are shared by every world, so
+                a masked restore requires a history without them (see
                 :attr:`StepHistory.world_maskable <newton.solvers.SolverSteel.StepHistory.world_maskable>`).
+                Contact history is merged per world as with ``world_source``; such a restore reads the mask
+                on the host, cannot be captured, and cannot select the global entry. Under
+                ``propagation_color_order="rotating"`` it needs equal saved and live color steps, as with
+                ``world_source``.
             contacts: The contact buffer the next steps will use. When given, raise :class:`ValueError`
                 if the saved warm-start, sleep or matching history refers to another buffer; a history
                 saved before any contact pass refers to none. Reads the history back from the device, so
                 leave it ``None`` under CUDA graph capture.
             state: The ``State`` the next step reads, into which the caller wrote the saved contents.
                 Required with ``reuse_kinematics``; ignored otherwise.
+            world_source: Optional integer array of shape ``(world_count,)``, on the host or the device.
+                World ``w`` takes the saved history of world ``world_source[w]``, or keeps its live history
+                where the entry is negative; global entities keep theirs. ``world_source[w] == w`` restores
+                world ``w`` like ``world_mask``. Another source branches world ``w`` from that world: write
+                the source world's saved rows of the ``State`` into world ``w``'s rows, restore, collide,
+                and world ``w`` repeats the source world's following steps bit for bit (with the source's
+                actions) under ``deterministic=RUN_TO_RUN``. Several worlds may take the same source, and
+                worlds may swap. Paired worlds must hold the same shapes, bodies, joints and articulations
+                in the same order relative to the global ones, as :meth:`~newton.ModelBuilder.replicate`
+                builds them; otherwise this raises :class:`ValueError`. The previous contact frame is
+                merged on the device: the kept worlds' live contacts and each target's source contacts,
+                moved to the target's shapes and bodies, sorted by key. This needs the history allocated
+                with the collision pipeline, a pipeline that sorts its contacts, the full friction-patch
+                history, and the saved and live frames of the same ``Contacts``; a merged frame past the
+                contact capacity, or a merge workspace past 2**31 - 1 bytes (all contact-row buffers at
+                ``rigid_contact_max``), raises and restores nothing. After a full :meth:`reset` of this solver or
+                of the pipeline's contact matcher, whose solver-wide frame tags then name no frame, the merge
+                takes the saved tags, so the restored worlds replay, and the other worlds stay as cold as the
+                reset left them; after a full matcher reset alone, a restore that keeps a world raises and
+                restores nothing, since that world's friction-patch history would be lost. Sleep state, mass factors kept between
+                refreshes and rod material history are not split by world and raise. A host array, or worlds
+                of different layouts, make the restore check the pairing on the host. With worlds of one
+                layout and an ``int32`` device array, the restore runs on the device and can be captured once
+                an eager restore of this history has allocated its work buffers; a captured merge that does
+                not fit restores nothing. Under ``propagation_color_order="rotating"`` one color step sets
+                the color walk of every world, so a restore that selects any world needs the saved color step
+                to equal the live one, as right after the save or a full restore of this history; otherwise
+                it raises :class:`ValueError` and restores nothing (a captured one restores nothing). Graphs
+                of the steps captured before a restore stay valid. Exclusive with ``world_mask``.
 
         .. experimental::
         """
@@ -7529,6 +7562,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise RuntimeError("Cannot restore a closed SolverSteel.")
         if contacts is not None:
             history._check_contacts(self, contacts)
+        if world_source is not None:
+            if world_mask is not None:
+                raise ValueError("restore_step_history takes world_mask or world_source, not both.")
+            history._restore_worlds(self, world_source, state)
+            return
         history._restore(self, self._normalize_reset_world_mask(world_mask), state)
 
     def step_history_mismatches(self, history: StepHistory) -> dict[str, StepHistory.Mismatch]:
