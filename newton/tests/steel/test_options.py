@@ -1577,6 +1577,19 @@ class TestSteelPrivateApi(unittest.TestCase):
         """Mark the public solver class with the Sphinx experimental directive."""
         self.assertIn(".. experimental::", SolverSteel.__doc__)
 
+    def test_constructor_options_are_readable(self):
+        """Read every constructor option and allocate history on each schedule."""
+        builder = newton.ModelBuilder()
+        builder.add_shape_sphere(builder.add_body(), radius=0.1)
+        model = builder.finalize(device="cpu")
+        for options in ({}, {"substeps": 1}, {"enable_sleeping": True}, {"substeps": 2}):
+            solver = SolverSteel(model, **options)
+            for name in inspect.signature(SolverSteel).parameters:
+                with self.subTest(options=options, name=name):
+                    getattr(solver, name)
+            solver.save_step_history(solver.step_history())
+            solver.close()
+
     def test_constructor_options_are_keyword_only(self):
         """Keep every option after the model keyword-only."""
         parameters = list(inspect.signature(SolverSteel.__init__).parameters.values())

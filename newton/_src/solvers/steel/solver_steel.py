@@ -7406,7 +7406,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         The history covers everything a step carries into the next one: warm-start impulses and the
         contact slots they map to, friction-patch anchors, sleep state and latched contact forces,
         mass-matrix factors kept between refreshes, carried kinematics and delayed velocity terms,
-        loop-closure anchors and rod material history. With ``collision_pipeline``, it also covers the
+        loop-closure anchors, rod material history, membership and local joint bindings. The caller
+        owns template handles and their generations. The supplied or solver-owned pipeline contributes the
         previous frame of the pipeline's contact matcher. Constraint status flags, row watermarks and
         virtual-memory demand are reports of past steps and are not part of it.
 
@@ -7415,7 +7416,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         Args:
             collision_pipeline: The pipeline whose contacts this solver steps, to also save its
-                contact matching history. Pass it whenever the pipeline matches contacts.
+                contact matching history. Defaults to the solver-owned pipeline.
 
         Returns:
             A history to fill with :meth:`save_step_history`.
@@ -7424,7 +7425,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         """
         if self._vmm_closed:
             raise RuntimeError("Cannot allocate a step history for a closed SolverSteel.")
-        return StepHistory(self, collision_pipeline)
+        return StepHistory(self, self._collision_pipeline if collision_pipeline is None else collision_pipeline)
 
     def save_step_history(self, history: StepHistory, state: State | None = None) -> None:
         """Copy this solver's cross-step state into ``history``.
