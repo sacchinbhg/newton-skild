@@ -701,6 +701,11 @@ _SUPPORT_EDGE_FRACTION = wp.constant(0.05)
 An empirical endpoint band: it sets which members give an anchor its transverse offset and height, while the axial
 position always comes from the footprint's extreme."""
 
+_TWIST_LEVER_RATIO = wp.constant(2.0)
+"""Largest distance from two carried anchors' midpoint, in units of their span, at which a new anchor takes their twist.
+
+Beyond it the new anchor carries its source's displacement alone, as in a one-anchor region."""
+
 _SHARE_TOLERANCE = wp.constant(1.0e-3)
 """Offset of a region's center of pressure from its anchors' midpoint, as a fraction of their span, below which the two
 anchors keep equal shares of the region's Coulomb budget."""
@@ -1331,7 +1336,12 @@ def _build(
                         span = other_center - old_center
                         span -= n * wp.dot(span, n)
                         span_sq = wp.length_sq(span)
-                        if span_sq > 1.0e-8 * r * r:
+                        lever = pa - 0.5 * (old_center + other_center)
+                        lever -= n * wp.dot(lever, n)
+                        # The twist scales the samples' difference by lever / span. Far beyond a short span it
+                        # turns roundoff into slip: two samples 20 um apart put a 1 mm error on a point 94 mm away.
+                        reach_sq = _TWIST_LEVER_RATIO * _TWIST_LEVER_RATIO * span_sq
+                        if span_sq > 1.0e-8 * r * r and wp.length_sq(lever) <= reach_sq:
                             frame.partner[c] = partner
                             other_error = _carried_displacement(q, prev, partner, n)
                             spin = wp.dot(other_error - error, wp.cross(n, span)) / span_sq
