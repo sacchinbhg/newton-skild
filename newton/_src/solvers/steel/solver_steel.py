@@ -390,7 +390,7 @@ from .kernels import (
     warp_momentum,
     zero_unattached_parent_wrenches,
 )
-from .local_d6 import LocalD6
+from .local_d6 import LocalD6, mixed_tree_batch
 from .propagation_block import PropagationBlock
 from .provider_response import ProviderPropagation
 from .rod import RodMaterial, build_propagation_rod_loop_rows
@@ -20123,7 +20123,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._propagation_free_root_tree[int(size)] = native and free_root and not single_dof
             self._propagation_multidof_tree[int(size)] = native and multidof_only
             self._propagation_tree_ordered[int(size)] = multidof
-            if not native:
+            if not native or (self._local_joints is not None and multidof_only):
                 self._propagation_needs_body_map = True
 
         if self._solve_mode == "colored" and model.device.is_cuda:
@@ -20163,20 +20163,42 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._propagation_serial_units:
             self._propagation_needs_body_map = True
 
+        self._mixed_impulse_arts = None
+        self._propagation_refresh_arts = None
         if self._local_joints is not None:
-            keys = {size: size for size in self._propagation_tree_sizes}
+            # A tree batch needs one arithmetic layout and enough scratch for its longest member.
+            representatives = {}
+            keys = {}
             kinds = {}
-            if len(keys) > 1 and all(self._propagation_native_tree.values()):
-                caps = [0, 0, 0]
-                for size in keys:
+            trees = {}
+            for size in sorted(self._propagation_tree_sizes, key=self._propagation_max_joints.get, reverse=True):
+                kind = -1
+                if self._propagation_native_tree[size]:
                     kind = 2 if self._propagation_multidof_tree[size] else int(self._propagation_free_root_tree[size])
-                    caps[kind] = max(caps[kind], self._propagation_max_joints[size])
-                    kinds[size] = kind
-                words = _PROPAGATION_TREE_WORDS_PER_JOINT * (caps[0] + caps[1]) + 144 * caps[2] + 133
-                if caps[2] <= 64 and 4 * words <= _PROPAGATION_TREE_SHARED_BYTES:
-                    self._mixed_tree_caps = tuple(caps)
-                else:
-                    kinds.clear()
+                key = representatives.setdefault(kind, size)
+                keys[size] = key
+                kinds[key] = kind
+                trees.setdefault(key, []).extend(np.flatnonzero(responding_non_free & (plan.response_dof_count == size)))
+            self._propagation_tree_sizes = list(trees)
+            self._propagation_tree_art_count = {size: len(arts) for size, arts in trees.items()}
+            self._propagation_tree_arts = {
+                size: wp.array(arts, dtype=int, device=model.device) for size, arts in trees.items()
+            }
+            if 0 in representatives and 1 in representatives:
+                scalar, floating = representatives[0], representatives[1]
+                longer, shorter = sorted((scalar, floating), key=self._propagation_max_joints.get, reverse=True)
+                self._propagation_refresh_arts = self._propagation_tree_arts.copy()
+                del self._propagation_refresh_arts[shorter]
+                self._propagation_refresh_arts[longer] = wp.array(
+                    trees[longer] + trees[shorter], dtype=int, device=model.device
+                )
+            caps = tuple(self._propagation_max_joints.get(representatives.get(k), 0) for k in range(3))
+            words = _PROPAGATION_TREE_WORDS_PER_JOINT * (caps[0] + caps[1]) + 144 * caps[2] + 133
+            if len(trees) > 1 and -1 not in representatives and caps[2] <= 64 and 4 * words <= _PROPAGATION_TREE_SHARED_BYTES:
+                self._mixed_tree_caps = caps
+                self._mixed_impulse_arts = mixed_tree_batch(trees, kinds, model.device)
+            else:
+                kinds.clear()
             self._local_joints.batch_trees(keys, model.device, kinds)
         elif self._response_provider is None and self._propagation_cached_response and model.device.is_cuda:
             cache_bodies = min(self._max_propagation_bodies, self._propagation_cached_response_body_max)
@@ -20422,7 +20444,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._momentum_dot = wp.zeros((worlds if self._propagation_momentum else 1, 2), dtype=wp.float32, device=device)
         # Articulated-body factorization and scratch of the tree passes.
         self._propagation_joint_S_flat = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
-        reuse_inertia = self._compact_free and all(self._propagation_native_tree.values())
+        reuse_inertia = self._compact_free and self._local_joints is None and all(self._propagation_native_tree.values())
         self._propagation_tree_Ia = (
             self._propagation_body_response if reuse_inertia else wp.zeros_like(self._propagation_body_response)
         )
@@ -20495,7 +20517,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._propagation_path_joint = wp.zeros((capacity, threads), dtype=wp.int32, device=device)
             self._propagation_path_u = wp.zeros((capacity, threads, 6), dtype=wp.float32, device=device)
         # Responding non-free articulations of each tree group, in solve-world order.
-        self._propagation_tree_arts = {size: self._world_group_to_art[size] for size in self._propagation_tree_sizes}
+        if self._local_joints is None:
+            self._propagation_tree_arts = {size: self._world_group_to_art[size] for size in self._propagation_tree_sizes}
+        if self._propagation_refresh_arts is None:
+            self._propagation_refresh_arts = self._propagation_tree_arts
         # Cached responses: per world and active-body slot, R (articulation DOFs x 6), the
         # pair blocks B and the twist before the sweep; the world flag selects the cache.
         cache = max(self._propagation_cache_max_bodies, 1)
@@ -20649,7 +20674,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Trees with several joints per depth level (a hand's fingers) factor, build their responses and
             # refresh a level at a time; chains keep the serial joint walk.
             level = False
-            if not flavour["multidof"] and self._propagation_tree_ordered[size]:
+            if self._local_joints is None and not flavour["multidof"] and self._propagation_tree_ordered[size]:
                 if level_arrays is None:
                     level_arrays, art_level_counts = self._build_propagation_tree_levels(model)
                 arts = self._propagation_tree_arts[size].numpy()
@@ -20661,6 +20686,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                     and _propagation_tree_level_shared_bytes(max_joints, max_dofs, self._articulation_max_dofs)
                     <= _PROPAGATION_TREE_WARP_SHARED_MAX
                 )
+            if self._local_joints is not None and flavour["multidof"]:
+                self._propagation_propagate_kernels[size] = _get_propagate_tree_impulses_revolute_kernel(
+                    size, max_joints, device_arch, **flavour
+                )
+                continue
             self._propagation_tree_level[size] = level
             if level:
                 self._propagation_tree_levels = level_arrays
@@ -21575,7 +21605,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         device=model.device,
                     )
                 continue
-            if self._propagation_native_tree[size]:
+            if size in self._propagation_factor_kernels:
                 # The level kernels also take the parent slots and the level order.
                 level_args = (
                     [self._propagation_joint_parent_slot, *self._propagation_tree_levels]
@@ -21724,7 +21754,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         device=model.device,
                     )
                 continue
-            if self._propagation_native_tree[size]:
+            if size in self._propagation_response_kernels:
                 # The level kernels also take the parent slots and the level order.
                 level_args = (
                     [self._propagation_joint_parent_slot, *self._propagation_tree_levels]
@@ -22007,9 +22037,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         refresh only their propagation pass changes ``v_out``, and it recomputes their twists itself.
         """
         model = self.model
-        for size in self._propagation_tree_sizes:
-            arts = self._propagation_tree_arts[size]
-            n_arts = self._propagation_tree_art_count[size]
+        for size, arts in self._propagation_refresh_arts.items():
+            n_arts = len(arts)
             if size in self._rod_tree_sizes and self._rod_tree_kernels["propagate"]:
                 # Rod trees outside the generalized solve (tree dynamics) keep their twists between sweeps.
                 if first or size not in self._tree_dynamics_sizes:
@@ -22035,7 +22064,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                             device=model.device,
                         )
                 continue
-            if self._propagation_native_tree[size]:
+            if size in self._propagation_refresh_kernels:
                 wp.launch_tiled(
                     self._propagation_refresh_kernels[size],
                     dim=[n_arts],
@@ -22129,7 +22158,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 block_dim=32 * wpb,
                 device=model.device,
             )
-        groups = self._propagation_tree_arts if tree_groups is None else tree_groups
+        groups = (self._mixed_impulse_arts or self._propagation_tree_arts) if tree_groups is None else tree_groups
         for size, arts in groups.items():
             if not rods and size in self._rod_tree_sizes:
                 continue
