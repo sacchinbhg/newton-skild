@@ -26918,8 +26918,10 @@ def _get_pgs_solve_mf_gs_kernel(
             // pair, and the sliding pairs of its anchors) take order-free steps together at the ring's head, the
             // row whose successor has a lower index; the ring's other rows are skipped. Every row's own update is
             // taken from the same velocity (row k of a ring kept by lane k), then the rows move together by the
-            // exact line-search step. A row infeasible on entry (after momentum extrapolation) takes its whole
-            // update, as the row-by-row sweep would.
+            // exact line-search step. The rows do not all list the two bodies in the head's order: lanes 0-5 keep
+            // the head's body A, so a row whose packed DOFs differ from the head's (meta.x) is read there through
+            // its B side (pj_Jx, pj_Yx), and the other way round. A row infeasible on entry (after momentum
+            // extrapolation) takes its whole update, as the row-by-row sweep would.
             if (mf_rt == {contact_t}) pj_ring_row = mf_par >= 0 && mf_par != i ? i : -1;
             if (mf_rt == {contact_t} && mf_par >= 0 && mf_par != i && regularize == 0) {{
                 if (mf_par < i) {{
@@ -26927,8 +26929,11 @@ def _get_pgs_solve_mf_gs_kernel(
                     const int pj_comp = lane < 6 ? lane : lane - 6;
                     const float* pj_J = lane < 6 ? mf_J_a.data : mf_J_b.data;
                     const float* pj_Y = lane < 6 ? mf_MiJt_a.data : mf_MiJt_b.data;
+                    const float* pj_Jx = lane < 6 ? mf_J_b.data : mf_J_a.data;
+                    const float* pj_Yx = lane < 6 ? mf_MiJt_b.data : mf_MiJt_a.data;
                     // A row's velocity residual J v as warp_sum gives it (the same sums in the same order, lanes 12-31
                     // adding zeros), from one lane: rows of a ring are on one body pair, so each lane takes its own row.
+                    // pa and qa are on the head's body A: a row in the other order passes its B side there.
                     auto pj_dot = [&](const float* pa, const float* pb, const float* qa, const float* qb) {{
                         float u[12];
                         #pragma unroll
@@ -26973,9 +26978,11 @@ def _get_pgs_solve_mf_gs_kernel(
                     // Normal rows: each lane's update from the same velocity, then the line-search sums in ring order.
                     float pj_gd = 0.0f, pj_jf = 0.0f, pj_yf = 0.0f, pj_je = 0.0f, pj_ye = 0.0f;
                     float pj_g_k = 0.0f, pj_old_k = 0.0f, pj_d_k = 0.0f;
+                    const bool pj_fl_k = pj_row_k >= 0 && pj_meta_k.x != meta.x;
                     if (pj_row_k >= 0) {{
                         const long long pj_o = mf6_base + (long long)pj_row_k * mf6_row_stride;
-                        pj_g_k = pj_dot(mf_J_a.data + pj_o, mf_J_b.data + pj_o, s_v + dof_a, s_v + dof_b)
+                        pj_g_k = (pj_fl_k ? pj_dot(mf_J_b.data + pj_o, mf_J_a.data + pj_o, s_v + dof_a, s_v + dof_b)
+                                          : pj_dot(mf_J_a.data + pj_o, mf_J_b.data + pj_o, s_v + dof_a, s_v + dof_b))
                             + __int_as_float(pj_meta_k.z);
                         pj_old_k = s_lam_mf[pj_row_k];
                         pj_d_k = fmaxf(pj_old_k - pj_g_k * __int_as_float(pj_meta_k.y), 0.0f) - pj_old_k;
@@ -26991,10 +26998,11 @@ def _get_pgs_solve_mf_gs_kernel(
                             pj_kb[b] = pj_act ? __ffs(pj_act) - 1 : -1;
                             pj_act &= pj_act ? pj_act - 1 : 0u;
                             const int pj_rr = __shfl_sync(MASK, pj_row_k, pj_kb[b] < 0 ? 0 : pj_kb[b]);
+                            const int pj_fl = __shfl_sync(MASK, (int)pj_fl_k, pj_kb[b] < 0 ? 0 : pj_kb[b]);
                             pj_Jb[b] = 0.0f; pj_Yb[b] = 0.0f;
                             if (pj_kb[b] >= 0 && pj_dof >= 0) {{
-                                pj_Jb[b] = pj_J[mf6_base + (long long)pj_rr * mf6_row_stride + pj_comp];
-                                pj_Yb[b] = pj_Y[mf6_base + (long long)pj_rr * mf6_row_stride + pj_comp];
+                                pj_Jb[b] = (pj_fl ? pj_Jx : pj_J)[mf6_base + (long long)pj_rr * mf6_row_stride + pj_comp];
+                                pj_Yb[b] = (pj_fl ? pj_Yx : pj_Y)[mf6_base + (long long)pj_rr * mf6_row_stride + pj_comp];
                             }}
                         }}
                         #pragma unroll
@@ -27051,8 +27059,9 @@ def _get_pgs_solve_mf_gs_kernel(
                         if (pj_next != i) {{
                             pj_nmeta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + pj_next * 4]);
                             if (pj_dof >= 0) {{
-                                pj_nJ = pj_J[mf6_base + (long long)pj_next * mf6_row_stride + pj_comp];
-                                pj_nY = pj_Y[mf6_base + (long long)pj_next * mf6_row_stride + pj_comp];
+                                const bool pj_nfl = pj_nmeta.x != meta.x;
+                                pj_nJ = (pj_nfl ? pj_Jx : pj_J)[mf6_base + (long long)pj_next * mf6_row_stride + pj_comp];
+                                pj_nY = (pj_nfl ? pj_Yx : pj_Y)[mf6_base + (long long)pj_next * mf6_row_stride + pj_comp];
                             }}
                         }}
                         const float pj_g = warp_sum(pj_dof >= 0 ? pj_Jc * s_v[pj_dof + pj_comp] : 0.0f)
@@ -27104,7 +27113,8 @@ def _get_pgs_solve_mf_gs_kernel(
                             do {{
                                 const int4 pj_meta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + pj_r * 4]);
                                 const long long pj_off = mf6_base + (long long)pj_r * mf6_row_stride + pj_comp;
-                                const float pj_g = warp_sum(pj_dof >= 0 ? pj_J[pj_off] * s_v[pj_dof + pj_comp] : 0.0f)
+                                const float* pj_Jr = pj_meta.x != meta.x ? pj_Jx : pj_J;
+                                const float pj_g = warp_sum(pj_dof >= 0 ? pj_Jr[pj_off] * s_v[pj_dof + pj_comp] : 0.0f)
                                     + __int_as_float(pj_meta.z);
                                 const float pj_old = s_lam_mf[pj_r];
                                 const float pj_d = fmaxf(pj_old - pj_g * __int_as_float(pj_meta.y), 0.0f) - pj_old;
@@ -27146,13 +27156,19 @@ def _get_pgs_solve_mf_gs_kernel(
                         unsigned pf_act;
                         // The anchors' residuals and couplings, each from its own lane (pj_dot).
                         float pf_r0k = 0.0f, pf_r1k = 0.0f, pf_crk = 0.0f;
+                        // An anchor in the other body order than the head's passes its B side as the head's A side.
+                        const bool pf_fl_k = pf_on && pf_mk.x != meta.x;
                         if (pf_on) {{
                             const long long pf_of = mf6_base + (long long)pf_fk * mf6_row_stride, pf_os = pf_of + mf6_row_stride;
-                            pf_r0k = pj_dot(mf_J_a.data + pf_of, mf_J_b.data + pf_of, s_v + dof_a, s_v + dof_b)
+                            const float* pf_Ja = pf_fl_k ? mf_J_b.data : mf_J_a.data;
+                            const float* pf_Jb = pf_fl_k ? mf_J_a.data : mf_J_b.data;
+                            const float* pf_Ya = pf_fl_k ? mf_MiJt_b.data : mf_MiJt_a.data;
+                            const float* pf_Yb = pf_fl_k ? mf_MiJt_a.data : mf_MiJt_b.data;
+                            pf_r0k = pj_dot(pf_Ja + pf_of, pf_Jb + pf_of, s_v + dof_a, s_v + dof_b)
                                 + __int_as_float(pf_mk.z);
-                            pf_r1k = pj_dot(mf_J_a.data + pf_os, mf_J_b.data + pf_os, s_v + dof_a, s_v + dof_b)
+                            pf_r1k = pj_dot(pf_Ja + pf_os, pf_Jb + pf_os, s_v + dof_a, s_v + dof_b)
                                 + __int_as_float(pf_sk.z);
-                            pf_crk = pj_dot(mf_J_a.data + pf_of, mf_J_b.data + pf_of, mf_MiJt_a.data + pf_os, mf_MiJt_b.data + pf_os);
+                            pf_crk = pj_dot(pf_Ja + pf_of, pf_Jb + pf_of, pf_Ya + pf_os, pf_Yb + pf_os);
                         }}
                         // Each lane solves its own anchor's pair candidate: the candidates do not depend on each other.
                         const float pf_radk = fmaxf(pf_muk * pf_load, 0.0f);
@@ -27184,11 +27200,14 @@ def _get_pgs_solve_mf_gs_kernel(
                                 pf_kb[b] = pf_act ? __ffs(pf_act) - 1 : -1;
                                 pf_act &= pf_act ? pf_act - 1 : 0u;
                                 const int pf_f = __shfl_sync(MASK, pf_fk, pf_kb[b] < 0 ? 0 : pf_kb[b]);
+                                const int pf_fl = __shfl_sync(MASK, (int)pf_fl_k, pf_kb[b] < 0 ? 0 : pf_kb[b]);
                                 pf_Jfb[b] = 0.0f; pf_Jsb[b] = 0.0f; pf_Yfb[b] = 0.0f; pf_Ysb[b] = 0.0f;
                                 if (pf_kb[b] >= 0 && pj_dof >= 0) {{
                                     const long long pf_off = mf6_base + (long long)pf_f * mf6_row_stride + pj_comp;
-                                    pf_Jfb[b] = pj_J[pf_off]; pf_Jsb[b] = pj_J[pf_off + mf6_row_stride];
-                                    pf_Yfb[b] = pj_Y[pf_off]; pf_Ysb[b] = pj_Y[pf_off + mf6_row_stride];
+                                    const float* pf_J = pf_fl ? pj_Jx : pj_J;
+                                    const float* pf_Y = pf_fl ? pj_Yx : pj_Y;
+                                    pf_Jfb[b] = pf_J[pf_off]; pf_Jsb[b] = pf_J[pf_off + mf6_row_stride];
+                                    pf_Yfb[b] = pf_Y[pf_off]; pf_Ysb[b] = pf_Y[pf_off + mf6_row_stride];
                                 }}
                             }}
                             #pragma unroll
@@ -27281,8 +27300,11 @@ def _get_pgs_solve_mf_gs_kernel(
                                         const long long pf_soff = pf_off + mf6_row_stride;
                                         float pf_Jf = 0.0f, pf_Js = 0.0f, pf_Yf = 0.0f, pf_Ys = 0.0f;
                                         if (pj_dof >= 0) {{
-                                            pf_Jf = pj_J[pf_off]; pf_Js = pj_J[pf_soff];
-                                            pf_Yf = pj_Y[pf_off]; pf_Ys = pj_Y[pf_soff];
+                                            const bool pf_fl = pf_meta.x != meta.x;
+                                            const float* pf_J = pf_fl ? pj_Jx : pj_J;
+                                            const float* pf_Y = pf_fl ? pj_Yx : pj_Y;
+                                            pf_Jf = pf_J[pf_off]; pf_Js = pf_J[pf_soff];
+                                            pf_Yf = pf_Y[pf_off]; pf_Ys = pf_Y[pf_soff];
                                         }}
                                         const float pf_vc = pj_dof >= 0 ? s_v[pj_dof + pj_comp] : 0.0f;
                                         const float pf_r0 = warp_sum(pf_Jf * pf_vc) + __int_as_float(pf_meta.z);

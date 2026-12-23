@@ -230,6 +230,80 @@ def test_contact_patch_jacobi_graph_replay_matches_eager(test, device):
     np.testing.assert_array_equal(ends[1], ends[0])
 
 
+def _split_box_model(device, free_support: bool, support_between: bool, slices: int = 2):
+    """A 10 cm box made of ``slices`` slices along x resting on a support box, static or free on the ground.
+
+    With ``support_between`` the support's shape is added after the first ``slices // 2`` slices, so the support's
+    shape index lies between the box's and the narrow phase lists the box's contacts with the support with the two
+    bodies in either order (the first slices' contacts have the box as body B, the others' as body A), while they all
+    join one patch.
+    """
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.rigid_gap = 0.005
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5)
+    width = 2.0 * _HALF / slices
+    support_z = -_HALF
+    support = -1
+    if free_support:
+        builder.add_ground_plane(cfg=cfg)
+        support_z = _HALF
+        support = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, support_z), wp.quat_identity()))
+    lift = 2.0 * _HALF if free_support else 0.0
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, _HALF + lift), wp.quat_identity()))
+
+    def add_support():
+        builder.add_shape_box(
+            support,
+            xform=wp.transform(wp.vec3(0.0, 0.0, 0.0 if free_support else support_z), wp.quat_identity()),
+            hx=0.5,
+            hy=0.5,
+            hz=_HALF,
+            cfg=cfg,
+        )
+
+    if not support_between:
+        add_support()
+    for k in range(slices):
+        if support_between and k == slices // 2:
+            add_support()
+        x = -_HALF + width * (k + 0.5)
+        builder.add_shape_box(
+            body,
+            xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()),
+            hx=0.5 * width,
+            hy=_HALF,
+            hz=_HALF,
+            cfg=cfg,
+        )
+    return builder.finalize(device=device), body
+
+
+def test_contact_patch_jacobi_orients_rows_by_their_bodies(test, device):
+    """A box of several shapes rests on a box whose shape index lies between them, with the option on.
+
+    The box's contacts with the support all join one patch on one body pair, but the slices list the two bodies in
+    opposite orders. Each row's Jacobians must be added on its own bodies' side: taking the patch head's order for
+    every row launched the two-slice box (28 mm drop and 12.9 m/s on a static support, 71 mm and 48 m/s on a free
+    one, on CPU). Ten slices give a 40-row patch, past the 32 rows the CUDA sweep keeps one per lane.
+    """
+    for slices in (2, 10):
+        for free_support in (False, True):
+            for support_between in (False, True):
+                if slices != 2 and not support_between:
+                    continue
+                with test.subTest(slices=slices, free_support=free_support, support_between=support_between):
+                    model, body = _split_box_model(device, free_support, support_between, slices)
+                    run = _Run(model, iterations=12, contact_patch_jacobi=True)
+                    start = run.state_0.body_q.numpy()[body, 2]
+                    peak = 0.0
+                    for _ in range(60):
+                        run.step()
+                        peak = max(peak, float(np.abs(run.state_0.body_qd.numpy()).max()))
+                    drop_mm = 1.0e3 * float(start - run.state_0.body_q.numpy()[body, 2])
+                    test.assertLess(abs(drop_mm), 0.05)
+                    test.assertLess(peak, 0.01)
+
+
 class TestSteelContactPatchJacobi(unittest.TestCase):
     pass
 
@@ -242,6 +316,7 @@ for _fn in (
     test_contact_patch_jacobi_splits_a_resting_face_evenly,
     test_contact_patch_jacobi_holds_a_box_on_a_steep_slope,
     test_contact_patch_jacobi_keeps_single_body_physics,
+    test_contact_patch_jacobi_orients_rows_by_their_bodies,
 ):
     add_function_test(TestSteelContactPatchJacobi, _fn.__name__, _fn, devices=get_test_devices())
 
