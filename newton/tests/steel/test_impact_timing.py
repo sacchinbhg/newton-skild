@@ -574,8 +574,10 @@ def test_time_of_impact_keeps_a_timed_box_off_an_unreported_static_wall(test, de
     The ground it lands on is what its impact hits, so only the wall untimes it; a wall-free scene stays timed.
     """
     dt, half, spacing = 1.0e-2, 0.05, 3.0e-3
-    joint_qd = np.array([1.0, 0.0, -1.0, 0.0, 0.0, 0.0])
-    for with_wall in (True, False):
+    for layout in ("single", "globals_first", "globals_last", "no_wall"):
+        with_wall = layout != "no_wall"
+        replicated = layout.startswith("globals")
+        joint_qd = np.tile([1.0, 0.0, -1.0, 0.0, 0.0, 0.0], 2 if replicated else 1)
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         cfg = _material(1.0, 1.0)
         cfg.gap = 1.0e-3
@@ -586,14 +588,21 @@ def test_time_of_impact_keeps_a_timed_box_off_an_unreported_static_wall(test, de
             lock_inertia=True,
         )
         builder.add_shape_box(box, hx=half, hy=half, hz=half, cfg=cfg)
+        if replicated:
+            scene = builder
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            if layout == "globals_last":
+                builder.replicate(scene, 2)
         if with_wall:
             wall = wp.transform(wp.vec3(half + spacing + 0.05, 0.0, 0.5), wp.quat_identity())
-            builder.add_shape_box(-1, xform=wall, hx=0.05, hy=0.5, hz=0.5, cfg=cfg)
+            wall_shape = builder.add_shape_box(-1, xform=wall, hx=0.05, hy=0.5, hz=0.5, cfg=cfg)
         ground_cfg = _material(1.0, 1.0)
         ground_cfg.gap = 0.02
         builder.add_ground_plane(cfg=ground_cfg)
+        if layout == "globals_first":
+            builder.replicate(scene, 2)
         model = builder.finalize(device=device)
-        label = f"with_wall={with_wall}"
+        label = layout
         if with_wall:
             # Non-vacuity: the ground contacts are reported, the wall contact is not.
             state = model.state()
@@ -604,7 +613,6 @@ def test_time_of_impact_keeps_a_timed_box_off_an_unreported_static_wall(test, de
             pipeline.collide(state, contacts)
             count = int(contacts.rigid_contact_count.numpy()[0])
             test.assertGreater(count, 0)
-            wall_shape = int(np.flatnonzero(model.shape_type.numpy() == int(newton.GeoType.BOX))[-1])
             touched = set(contacts.rigid_contact_shape0.numpy()[:count]) | set(
                 contacts.rigid_contact_shape1.numpy()[:count]
             )
@@ -614,8 +622,8 @@ def test_time_of_impact_keeps_a_timed_box_off_an_unreported_static_wall(test, de
         q_timed = ends[True].body_q.numpy().astype(np.float64)
         if with_wall:
             # The wall's face is at x = half + spacing, the box's at its center + half.
-            clearance = (half + spacing) - (q_timed[box][0] + half)
-            test.assertAlmostEqual(clearance, spacing, delta=1.0e-5, msg=f"{label}: box pushed into the wall")
+            clearance = (half + spacing) - (q_timed[:, 0] + half)
+            np.testing.assert_allclose(clearance, spacing, atol=1.0e-5, err_msg=label)
             np.testing.assert_array_equal(q_timed, q_default, err_msg=label)
         else:
             test.assertLess(q_timed[box][2], q_default[box][2] - 1.0e-3, label)
@@ -709,8 +717,9 @@ def _spinning_ball_with_probe(device, probe_height, wall_face):
     return builder.finalize(device=device), body, probe, wall, dt
 
 
-def _step_after_moving_probe(model, body, probe, wall, dt, timed, probe_height):
-    """Construct the solver, move the probe to ``probe_height``, notify, and take one step from a spinning landing.
+def _step_after_moving_probe(model, body, probe, wall, dt, timed, probe_height, probe_radius=None):
+    """Construct the solver, move the probe to ``probe_height`` (and resize it to ``probe_radius``), notify, and
+    take one step from a spinning landing.
 
     Returns the probe's end position and whether the collision pass reported a wall contact.
     """
@@ -719,6 +728,13 @@ def _step_after_moving_probe(model, body, probe, wall, dt, timed, probe_height):
     xform = model.shape_transform.numpy()
     xform[probe, :3] = (0.0, 0.0, probe_height)
     model.shape_transform.assign(xform)
+    if probe_radius is not None:
+        scale = model.shape_scale.numpy()
+        scale[probe] = (probe_radius, probe_radius, probe_radius)
+        model.shape_scale.assign(scale)
+        radius = model.shape_collision_radius.numpy()
+        radius[probe] = probe_radius
+        model.shape_collision_radius.assign(radius)
     solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
     state_0, state_1 = model.state(), model.state()
     state_0.joint_qd.assign(np.array([0.0, 0.0, -3.0, 0.0, 100.0, 0.0], dtype=np.float32))
@@ -760,6 +776,30 @@ def test_time_of_impact_guard_follows_a_shape_moved_after_construction(test, dev
     np.testing.assert_array_equal(ends[True], ends[False])
 
 
+def test_time_of_impact_guard_follows_a_shape_grown_after_construction(test, device):
+    """Keep a timed body off an unreported wall when one of its shapes was grown after construction.
+
+    The probe, 1.5 m above the ball, grows from a radius of 10 mm to 1.4 m by ``shape_scale`` with a
+    SHAPE_PROPERTIES notification. The broad and narrow phases follow the new radius, but the model's local
+    collision AABBs keep the authored one. A guard that bounds the probe by those would let the timing end the
+    grown probe 95 mm inside the wall.
+    """
+    height, radius, face = 1.5, 1.4, 2.379
+    model, body, probe, wall, dt = _spinning_ball_with_probe(device, height, None)
+    default = _step_after_moving_probe(model, body, probe, wall, dt, False, height, radius)[0]
+    timed = _step_after_moving_probe(model, body, probe, wall, dt, True, height, radius)[0]
+    # Non-vacuity: without the wall, the grown probe is timed and ends past the wall's face.
+    test.assertGreater(timed[0] + radius, face + 0.05)
+    test.assertLess(default[0] + radius, face - 0.5)
+    ends = {}
+    for is_timed in (False, True):
+        model, body, probe, wall, dt = _spinning_ball_with_probe(device, height, face)
+        ends[is_timed], wall_contact = _step_after_moving_probe(model, body, probe, wall, dt, is_timed, height, radius)
+        test.assertFalse(wall_contact, f"timed={is_timed}: the wall contact is reported")
+    test.assertLess(ends[True][0] + radius - face, 0.0, "timed grown probe pushed into the wall")
+    np.testing.assert_array_equal(ends[True], ends[False])
+
+
 def test_time_of_impact_extent_follows_model_notifications(test, device):
     """Refresh the guard's per-body extent on every notification that changes one of its inputs."""
     model, body, probe, _wall, _dt = _spinning_ball_with_probe(device, 0.0, None)
@@ -772,6 +812,7 @@ def test_time_of_impact_extent_follows_model_notifications(test, device):
     edits = (
         ("shape_transform", newton.ModelFlags.SHAPE_PROPERTIES, lambda a: a.__setitem__((probe, 2), 0.5)),
         ("shape_margin", newton.ModelFlags.SHAPE_PROPERTIES, lambda a: a.__setitem__(probe, 0.2)),
+        ("shape_scale", newton.ModelFlags.SHAPE_PROPERTIES, lambda a: a.__setitem__(probe, (0.3, 0.3, 0.3))),
         ("body_com", newton.ModelFlags.BODY_INERTIAL_PROPERTIES, lambda a: a.__setitem__(body, (0.0, 0.0, -0.3))),
     )
     for name, flag, edit in edits:
@@ -806,6 +847,7 @@ for _fn in (
     test_time_of_impact_times_neighbours_out_of_reach,
     test_time_of_impact_keeps_a_timed_box_off_an_unreported_static_wall,
     test_time_of_impact_guard_follows_a_shape_moved_after_construction,
+    test_time_of_impact_guard_follows_a_shape_grown_after_construction,
     test_time_of_impact_extent_follows_model_notifications,
 ):
     add_function_test(TestSteelImpactTiming, _fn.__name__, _fn, devices=get_test_devices())

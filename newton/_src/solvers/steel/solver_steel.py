@@ -6491,7 +6491,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._impact_timing_buffers is not None and flags & (
             ModelFlags.SHAPE_PROPERTIES | ModelFlags.SHAPE_TYPE_AND_SOURCE | ModelFlags.BODY_INERTIAL_PROPERTIES
         ):
-            # The time-of-impact guard's per-body extent reads shape poses, margins, local AABBs and the COMs.
+            # The time-of-impact guard's per-body extent reads shape poses, scales, margins, local AABBs and the COMs.
             _impact_timing.refresh_body_extents(self.model, self._impact_timing_buffers["body_extent"])
         if self._device_torsion is not None and flags & ModelFlags.SHAPE_TYPE_AND_SOURCE:
             self._device_torsion.update_shape_types(self.model)
@@ -14349,6 +14349,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     model.shape_type,
                     model.shape_flags,
                     model.shape_transform,
+                    model.shape_scale,
                     model.shape_collision_aabb_lower,
                     model.shape_collision_aabb_upper,
                     model.shape_margin,

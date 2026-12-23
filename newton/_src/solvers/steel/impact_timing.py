@@ -44,8 +44,9 @@ contact (a contact gap smaller than the displacement), so a timed body also keep
 integration, with its impact partner, when any other colliding shape ends, by the default law, within the sum of
 the two bounds of it (static and ground shapes have none; the distance of the shape AABBs grown by the shape
 margins, a plane as a half-space). This needs no reported contact with that shape. Exempt is only what the timed
-impact is reported to hit: the timed partner body, which moves with the same fraction, and the ground shapes of
-the timed impact contacts, whose rows put the gap where the law does.
+impact is reported to hit: the timed partner body, which moves with the same fraction, and planes or convex ground
+shapes hit by the timed contacts. A triangle mesh or height field can include an unreported wall beside the
+reported landing surface, so landing on one can disable timing.
 """
 
 import numpy as np
@@ -74,6 +75,13 @@ _NO_PARTNER = wp.constant(-1)
 _UNSET_PARTNER = wp.constant(2147483647)
 _UNSET_PARTNER_MAX = wp.constant(-2)
 _PLANE = wp.constant(int(GeoType.PLANE))
+_CONVEX_MESH = wp.constant(int(GeoType.CONVEX_MESH))
+_SPHERE = wp.constant(int(GeoType.SPHERE))
+_BOX = wp.constant(int(GeoType.BOX))
+_ELLIPSOID = wp.constant(int(GeoType.ELLIPSOID))
+_CAPSULE = wp.constant(int(GeoType.CAPSULE))
+_CYLINDER = wp.constant(int(GeoType.CYLINDER))
+_CONE = wp.constant(int(GeoType.CONE))
 _COLLIDE_SHAPES = wp.constant(int(ShapeFlags.COLLIDE_SHAPES))
 
 # Extent of a body with an unbounded shape (a plane): large, so its timing displacement blocks every neighbour,
@@ -582,11 +590,45 @@ def block_time_of_impact_after_solve(
                 split_fraction[partner] = 0.0
 
 
+@wp.func
+def _shape_local_bounds(
+    s: int,
+    shape_type: wp.array[int],
+    shape_scale: wp.array[wp.vec3],
+    shape_lower: wp.array[wp.vec3],
+    shape_upper: wp.array[wp.vec3],
+):
+    """Local AABB of a shape. A primitive's follows its current ``shape_scale``, like the broad phase, since
+    ``shape_collision_aabb_*`` keep the scale of :meth:`~newton.ModelBuilder.finalize`; other shapes use those."""
+    t = shape_type[s]
+    scale = shape_scale[s]
+    hi = wp.vec3(0.0)
+    if t == _SPHERE:
+        hi = wp.vec3(scale[0], scale[0], scale[0])
+    elif t == _BOX or t == _ELLIPSOID:
+        hi = scale
+    elif t == _CAPSULE:
+        hi = wp.vec3(scale[0], scale[0], scale[1] + scale[0])
+    elif t == _CYLINDER:
+        radial = scale[0]
+        if scale[2] > 0.0 and scale[2] >= scale[1]:
+            # A barrel: its side bulges out by the sagitta of the arc of radius scale[2].
+            radial += (scale[1] * scale[1]) / (scale[2] + wp.sqrt(scale[2] * scale[2] - scale[1] * scale[1]))
+        hi = wp.vec3(radial, radial, scale[1])
+    elif t == _CONE:
+        hi = wp.vec3(scale[0], scale[0], scale[1])
+    else:
+        return shape_lower[s], shape_upper[s]
+    hi = wp.vec3(wp.abs(hi[0]), wp.abs(hi[1]), wp.abs(hi[2]))
+    return -hi, hi
+
+
 @wp.kernel
 def accumulate_body_extent(
     shape_body: wp.array[int],
     shape_type: wp.array[int],
     shape_transform: wp.array[wp.transform],
+    shape_scale: wp.array[wp.vec3],
     shape_lower: wp.array[wp.vec3],
     shape_upper: wp.array[wp.vec3],
     shape_margin: wp.array[float],
@@ -603,8 +645,7 @@ def accumulate_body_extent(
     if not _bounded_shape(s, shape_type, shape_lower, shape_upper):
         wp.atomic_max(body_extent, body, _UNBOUNDED_EXTENT)
         return
-    lower = shape_lower[s]
-    upper = shape_upper[s]
+    lower, upper = _shape_local_bounds(s, shape_type, shape_scale, shape_lower, shape_upper)
     xform = shape_transform[s]
     com = body_com[body]
     reach = float(0.0)
@@ -623,8 +664,8 @@ def accumulate_body_extent(
 def refresh_body_extents(model, body_extent: wp.array) -> None:
     """Recompute ``body_extent`` on the device from the model's current shapes, margins and centers of mass.
 
-    Reads ``shape_transform``, ``shape_margin``, the shapes' local collision AABBs and ``body_com``, so call it
-    at construction and after :attr:`~newton.ModelFlags.SHAPE_PROPERTIES`,
+    Reads ``shape_transform``, ``shape_scale``, ``shape_margin``, the shapes' local collision AABBs and
+    ``body_com``, so call it at construction and after :attr:`~newton.ModelFlags.SHAPE_PROPERTIES`,
     :attr:`~newton.ModelFlags.SHAPE_TYPE_AND_SOURCE` or :attr:`~newton.ModelFlags.BODY_INERTIAL_PROPERTIES`
     notifications. Graph-capture safe.
     """
@@ -637,6 +678,7 @@ def refresh_body_extents(model, body_extent: wp.array) -> None:
                 model.shape_body,
                 model.shape_type,
                 model.shape_transform,
+                model.shape_scale,
                 model.shape_collision_aabb_lower,
                 model.shape_collision_aabb_upper,
                 model.shape_margin,
@@ -704,14 +746,15 @@ def _shape_world_box(
     body: int,
     body_q: wp.array[wp.transform],
     shape_transform: wp.array[wp.transform],
+    shape_type: wp.array[int],
+    shape_scale: wp.array[wp.vec3],
     shape_lower: wp.array[wp.vec3],
     shape_upper: wp.array[wp.vec3],
     shape_margin: wp.array[float],
 ):
     """Center and half extents of the world AABB of a shape at the pose ``body_q``, grown by its surface margin."""
     xform = _shape_world_transform(s, body, body_q, shape_transform)
-    lower = shape_lower[s]
-    upper = shape_upper[s]
+    lower, upper = _shape_local_bounds(s, shape_type, shape_scale, shape_lower, shape_upper)
     half_local = 0.5 * (upper - lower)
     rotation = wp.quat_to_matrix(wp.transform_get_rotation(xform))
     center = wp.transform_point(xform, 0.5 * (lower + upper))
@@ -766,6 +809,7 @@ def block_time_of_impact_neighbours(
     shape_type: wp.array[int],
     shape_flags: wp.array[int],
     shape_transform: wp.array[wp.transform],
+    shape_scale: wp.array[wp.vec3],
     shape_lower: wp.array[wp.vec3],
     shape_upper: wp.array[wp.vec3],
     shape_margin: wp.array[float],
@@ -786,8 +830,7 @@ def block_time_of_impact_neighbours(
     it can only be brought into contact with a shape whose distance from it at the default end poses (AABBs grown
     by the shape margins; a plane as a half-space) is at most the sum of the two bounds. Such a body keeps the
     default law. Exempt are only what the body's timed impact is reported to hit: its timed impact partner (both
-    move with one fraction) or the ground shapes of its timed impact contacts, whose rows put the gap where the law
-    does. Shapes that do not collide with shapes are skipped.
+    move with one fraction) or a plane or convex ground shape hit by its timed impact contacts. Shapes that do not collide with shapes are skipped.
     """
     s = wp.tid()
     body = shape_body[s]
@@ -803,7 +846,9 @@ def block_time_of_impact_neighbours(
     center = wp.vec3(0.0)
     half = wp.vec3(0.0)
     if bounded:
-        center, half = _shape_world_box(s, body, end_body_q, shape_transform, shape_lower, shape_upper, shape_margin)
+        center, half = _shape_world_box(
+            s, body, end_body_q, shape_transform, shape_type, shape_scale, shape_lower, shape_upper, shape_margin
+        )
     world = shape_world[s]
     first_start = int(0)
     first_end = shape_world_start[world_count + 1]
@@ -815,12 +860,16 @@ def block_time_of_impact_neighbours(
         second_start = shape_world_start[world_count]
         second_end = shape_world_start[world_count + 1]
     partner = split_partner_min[art]
-    for k in range(2):
+    # Replication can leave global shapes on either side of the per-world ranges.
+    for k in range(3):
         start = first_start
         end = first_end
         if k == 1:
             start = second_start
             end = second_end
+        elif k == 2:
+            start = int(0)
+            end = shape_world_start[0] if world >= 0 else int(0)
         for other in range(start, end):
             other_body = shape_body[other]
             if other_body == body or (shape_flags[other] & _COLLIDE_SHAPES) == 0:
@@ -838,7 +887,19 @@ def block_time_of_impact_neighbours(
             responding = other_art >= 0 and bodies.response_dof_count[other_art] > 0
             ground = not responding and not _moving_body(other_body, other_art, body_v_s)
             if ground and (other == impact_shape_min[art] or other == impact_shape_max[art]):
-                continue
+                # A floor and wall can share a mesh. A reported floor hit cannot exempt the wall.
+                kind = shape_type[other]
+                if (
+                    kind == _PLANE
+                    or kind == _BOX
+                    or kind == _SPHERE
+                    or kind == _CAPSULE
+                    or kind == _CYLINDER
+                    or kind == _CONE
+                    or kind == _ELLIPSOID
+                    or kind == _CONVEX_MESH
+                ):
+                    continue
             close = True
             if bounded and shape_type[other] == _PLANE:
                 # A plane bounds the half-space behind it: the distance of the AABB from its surface.
@@ -849,7 +910,15 @@ def block_time_of_impact_neighbours(
                 close = distance - shape_margin[other] <= reach + other_reach
             elif bounded and _bounded_shape(other, shape_type, shape_lower, shape_upper):
                 other_center, other_half = _shape_world_box(
-                    other, other_body, end_body_q, shape_transform, shape_lower, shape_upper, shape_margin
+                    other,
+                    other_body,
+                    end_body_q,
+                    shape_transform,
+                    shape_type,
+                    shape_scale,
+                    shape_lower,
+                    shape_upper,
+                    shape_margin,
                 )
                 gap = wp.vec3(0.0)
                 for i in range(3):
