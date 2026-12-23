@@ -2165,6 +2165,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                 propagation_grouped_pairs=True,
                 articulation_constraint_max=32,
                 iterations=16,
+                nesterov_momentum=False,
                 velocity_iterations=0,
                 contact_hertz=240.0,
                 contact_warmstart=True,
