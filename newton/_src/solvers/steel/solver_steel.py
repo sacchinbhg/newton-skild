@@ -7154,7 +7154,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         return supported[joint_dof_joint], world[joint_dof_joint]
 
     def _clear_warmstart_history(self, world_mask: wp.array[wp.bool] | None) -> None:
-        """Discard the carried contact impulses of the selected worlds (all worlds for ``None``)."""
+        """Discard the carried joint and contact impulses of the selected worlds (all worlds for ``None``)."""
+        if self._local_joints is not None and self._local_d6_warmstart_decay:
+            self._local_joints.reset(self.model, world_mask)
         if not self._contact_warmstart or self._world_count == 0:
             return
         families = [(self._ws_prev_impulses, self._ws_prev_row_type, self._ws_prev_row_parent)]
@@ -7336,8 +7338,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise RuntimeError("Cannot reset a closed SolverSteel.")
         if self._collision_pipeline is not None:
             self._collision_pipeline.reset_contact_matching(world_mask)
-        if self._local_joints is not None and self._local_d6_warmstart_decay:
-            self._local_joints.reset(self.model, world_mask)
         # A reset distribution is not a repeated solve: unselected worlds keep their live history.
         self._coupling_history_snapshot_pending = False
         self._coupling_history_restore_pending = False

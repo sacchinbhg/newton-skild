@@ -768,6 +768,22 @@ class TestSteelSubsteps(unittest.TestCase):
 
 
 class TestSteelLocalD6(unittest.TestCase):
+    def test_notify_local_impulses(self):
+        """An inertia update discards carried weld impulses."""
+        m, _ = _loaded_welds()
+        solver = SolverSteel(
+            m,
+            articulated_contact_response="propagation",
+            local_d6="ordered",
+            local_d6_warmstart_decay=0.5,
+            contact_warmstart=True,
+        )
+        solver.step(m.state(), m.state(), m.control(), None, 1.0 / 120.0)
+        impulses = solver._local_joints.accumulated
+        self.assertTrue(np.any(impulses.numpy()))
+        solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+        np.testing.assert_array_equal(impulses.numpy(), 0)
+
     def test_local_joint(self):
         """Transfer a load through a standalone D6 hinge without changing free-body ownership."""
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
