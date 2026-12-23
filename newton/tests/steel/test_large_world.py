@@ -576,7 +576,7 @@ class TestSteelSubsteps(unittest.TestCase):
         for device in wp.get_devices():
             with self.subTest(device=device):
                 model = builder.finalize(device=device)
-                options = dict(articulated_contact_response="propagation", contact_hertz=20.0)
+                options = {"articulated_contact_response": "propagation", "contact_hertz": 20.0}
                 self.assertEqual(SolverSteel(model, **options).nesterov_momentum, device.is_cuda)
                 solver = SolverSteel(model, temporal_iterations=True, **options)
                 self.assertFalse(solver.nesterov_momentum)

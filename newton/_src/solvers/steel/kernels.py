@@ -2338,9 +2338,7 @@ def eval_body_relative_poses(
         )
         X_rel = _relative_joint_transform(parent, X_wpj, X_j, ref_t)
         joint_pivot_rel_t[i] = wp.transform_get_translation(X_rel)
-        body_rel_t[joint_child[i]] = wp.transform_get_translation(
-            X_rel * wp.transform_inverse(joint_X_c[i])
-        )
+        body_rel_t[joint_child[i]] = wp.transform_get_translation(X_rel * wp.transform_inverse(joint_X_c[i]))
 
 
 @wp.kernel(module=_KINEMATICS_KERNEL_MODULE, enable_backward=False)
@@ -14589,7 +14587,14 @@ def compute_propagation_effective_mass_and_rhs(
                 d_unsplit += ja[r] * exact_a[r]
                 d += ja[r] * value_a[r]
             propagation_store_M(
-                propagation_MiJt_a, propagation_row_contact, contact_unit_response, contact_responses, world, i, 0, value_a
+                propagation_MiJt_a,
+                propagation_row_contact,
+                contact_unit_response,
+                contact_responses,
+                world,
+                i,
+                0,
+                value_a,
             )
         if bb >= 0:
             exact_b = _response_apply(propagation_body_response, bb, jb)
@@ -14598,7 +14603,14 @@ def compute_propagation_effective_mass_and_rhs(
                 d_unsplit += jb[r] * exact_b[r]
                 d += jb[r] * value_b[r]
             propagation_store_M(
-                propagation_MiJt_b, propagation_row_contact, contact_unit_response, contact_responses, world, i, 1, value_b
+                propagation_MiJt_b,
+                propagation_row_contact,
+                contact_unit_response,
+                contact_responses,
+                world,
+                i,
+                1,
+                value_b,
             )
         eff = float(0.0)
         if d > 0.0:
@@ -15034,6 +15046,7 @@ def accumulate_propagation_warmstart_body_impulses_ordered(
             propagation_body_impulses[bb, k] = (
                 propagation_body_impulses[bb, k] + propagation_J_b[world, row, k] * impulse
             )
+
 
 @wp.func
 def _split_weight(weight: float, diagonal: float, original: float):

@@ -1238,7 +1238,7 @@ def test_streams_and_double_buffer_step_identically(test, device, solve_mode="se
     test.assertEqual(set(streams), set(reference_solver._size_groups))
     main = wp.get_stream(device)
     scratch = {size: wp.empty(1, dtype=float, device=device) for size in streams}
-    for size in reference_solver._for_sizes(independent=True):
+    for _size in reference_solver._for_sizes(independent=True):
         test.assertEqual(wp.get_stream(device).cuda_stream, main.cuda_stream)
     with wp.ScopedCapture(device) as capture:
         for independent in (False, True):

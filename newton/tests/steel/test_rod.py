@@ -43,7 +43,7 @@ def test_axial_impulse(test, device, mode):
 class TestSteelRod(unittest.TestCase):
     def test_island_exclusions(self):
         """Reject rod and virtual memory layouts before allocating island buffers."""
-        options = dict(local_d6="islands", articulated_contact_response="propagation")
+        options = {"local_d6": "islands", "articulated_contact_response": "propagation"}
         for device in wp.get_devices():
             with self.subTest(device=device):
                 rod, _ = _clamped_rod(device)

@@ -14730,8 +14730,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         ):
             cache_input = batch_input
         self._stage4_build_rows(
-            state_in, state_aug, control, contacts, dt,
-            batch_input=batch_input, reuse_rows=reuse_rows, defer_contacts=cache_input is not None,
+            state_in,
+            state_aug,
+            control,
+            contacts,
+            dt,
+            batch_input=batch_input,
+            reuse_rows=reuse_rows,
+            defer_contacts=cache_input is not None,
         )
         if body_parent_f is not None and self._preelim_active and self._connect_count:
             wp.launch(
@@ -20365,7 +20371,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 key = representatives.setdefault(kind, size)
                 keys[size] = key
                 kinds[key] = kind
-                trees.setdefault(key, []).extend(np.flatnonzero(responding_non_free & (plan.response_dof_count == size)))
+                trees.setdefault(key, []).extend(
+                    np.flatnonzero(responding_non_free & (plan.response_dof_count == size))
+                )
             self._propagation_tree_sizes = list(trees)
             self._propagation_tree_art_count = {size: len(arts) for size, arts in trees.items()}
             self._propagation_tree_arts = {
@@ -20381,7 +20389,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
             caps = tuple(self._propagation_max_joints.get(representatives.get(k), 0) for k in range(3))
             words = _PROPAGATION_TREE_WORDS_PER_JOINT * (caps[0] + caps[1]) + 144 * caps[2] + 133
-            if len(trees) > 1 and -1 not in representatives and caps[2] <= 64 and 4 * words <= _PROPAGATION_TREE_SHARED_BYTES:
+            if (
+                len(trees) > 1
+                and -1 not in representatives
+                and caps[2] <= 64
+                and 4 * words <= _PROPAGATION_TREE_SHARED_BYTES
+            ):
                 self._mixed_tree_caps = caps
                 self._mixed_impulse_arts = mixed_tree_batch(trees, kinds, model.device)
             else:
@@ -20651,7 +20664,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Articulated-body factorization and scratch of the tree passes.
         if not self._grid_free_only:
             self._propagation_joint_S_flat = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
-            reuse_inertia = self._compact_free and self._local_joints is None and all(self._propagation_native_tree.values())
+            reuse_inertia = (
+                self._compact_free and self._local_joints is None and all(self._propagation_native_tree.values())
+            )
             self._propagation_tree_Ia = (
                 self._propagation_body_response if reuse_inertia else wp.zeros_like(self._propagation_body_response)
             )
@@ -20725,7 +20740,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._propagation_path_u = wp.zeros((capacity, threads, 6), dtype=wp.float32, device=device)
         # Responding non-free articulations of each tree group, in solve-world order.
         if self._local_joints is None:
-            self._propagation_tree_arts = {size: self._world_group_to_art[size] for size in self._propagation_tree_sizes}
+            self._propagation_tree_arts = {
+                size: self._world_group_to_art[size] for size in self._propagation_tree_sizes
+            }
         if self._propagation_refresh_arts is None:
             self._propagation_refresh_arts = self._propagation_tree_arts
         # Cached responses: per world and active-body slot, R (articulation DOFs x 6), the
@@ -20839,9 +20856,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._color_ring_overflow_offset = wp.zeros((units,), dtype=wp.int32, device=device)
             self._color_ring_overflow_units = wp.full((1,), units, dtype=wp.int32, device=device)
             self._color_ring_overflow_total = wp.zeros((1,), dtype=wp.int32, device=device)
-            self._color_ring_overflow_scratch = wp.zeros(_scan_scratch_size(units, device), dtype=wp.int64, device=device)
+            self._color_ring_overflow_scratch = wp.zeros(
+                _scan_scratch_size(units, device), dtype=wp.int64, device=device
+            )
         self._color_unit_friction_setup = wp.zeros(
-            ((rows // 3 if self._grid_capacity else units) * PROPAGATION_UNIT_FRICTION_SETUP,), dtype=wp.float32, device=device
+            ((rows // 3 if self._grid_capacity else units) * PROPAGATION_UNIT_FRICTION_SETUP,),
+            dtype=wp.float32,
+            device=device,
         )
         # Allocated with the packed sweep.
         self._color_unit_payload = None
@@ -21100,6 +21121,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and self._propagation_unit_max == rows
             and not self._contact_units_on
         ):
+
             def make_block(threads, **options):
                 return _get_wide_colored_block_kernel(
                     rows,
@@ -21207,6 +21229,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 # on each multiprocessor's 64K registers.
                 resident_blocks=16 * model.device.sm_count if model.device.is_cuda else None,
             )
+
             def make_pass(width, island=False):
                 split = self._split_tail if width == 1 else None
                 free_pairs = self._split_tail is not None
@@ -21240,6 +21263,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     point_triples=compact and not self._friction_anchors_enabled and self._friction_every_contact,
                 )
                 return kernel, tiles, threads, islands if split is None else split
+
             self._wide_color_passes = tuple(make_pass(width) for width in passes)
             if fallback:
                 self._island_pass = make_pass(1, island=True)
@@ -21419,7 +21443,9 @@ class SolverSteel(SolverBase, CouplingInterface):
     ):
         """Fill the propagation rows of the allocated contacts and count them per world."""
         model = self.model
-        canonical_pairs = self._parallel_contact_rows and self._grid_coloring is not None and self._grid_coloring.group_pairs
+        canonical_pairs = (
+            self._parallel_contact_rows and self._grid_coloring is not None and self._grid_coloring.group_pairs
+        )
         eff_prop_cap = self._propagation_max_constraints if prop_cap is None else prop_cap
         ordered_connects = self._ordered_rows and self._connect_count and self._connect_ordered_ready
         if ordered_connects:
@@ -23080,18 +23106,26 @@ class SolverSteel(SolverBase, CouplingInterface):
                 head = min(self._grid_coloring.colors, _WIDE_PAIR_COLORS)
                 width = min(self.model.body_count, self._grid_coloring.capacity)
                 for color in range(head):
-                    wp.launch(kernel, dim=(width, 6), inputs=[*inputs, color, False], outputs=outputs, device=self.model.device)
+                    wp.launch(
+                        kernel,
+                        dim=(width, 6),
+                        inputs=[*inputs, color, False],
+                        outputs=outputs,
+                        device=self.model.device,
+                    )
                 inputs.extend([head, True])
         else:
             kernel = accumulate_propagation_warmstart_body_impulses
             dim = self._world_count * self._propagation_max_constraints
-            inputs.extend([
-                self._propagation_row_contact,
-                self._contact_units,
-                self._contact_unit_response,
-                self._contact_responses,
-                self._propagation_body_response_split,
-            ])
+            inputs.extend(
+                [
+                    self._propagation_row_contact,
+                    self._contact_units,
+                    self._contact_unit_response,
+                    self._contact_responses,
+                    self._propagation_body_response_split,
+                ]
+            )
         wp.launch(kernel, dim=dim, inputs=inputs, outputs=outputs, device=self.model.device)
         self._propagation_propagate_impulses()
 
@@ -34127,6 +34161,7 @@ def _get_wide_colored_block_kernel(
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
         pgs_solve_propagation_colored_block_template
     )
+
 
 @cache
 def _get_pgs_solve_propagation_colored_block_kernel(
