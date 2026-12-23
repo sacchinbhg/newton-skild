@@ -20010,6 +20010,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_colored = False
         self._contact_units_on = False
         self._contact_units_request = None
+        self._mixed_tree_caps = ()
         self._propagation_tree_sizes: list[int] = []
         self._propagation_tree_art_count: dict[int, int] = {}
         self._propagation_native_tree: dict[int, bool] = {}
@@ -20164,7 +20165,19 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         if self._local_joints is not None:
             keys = {size: size for size in self._propagation_tree_sizes}
-            self._local_joints.batch_trees(keys, model.device, {})
+            kinds = {}
+            if len(keys) > 1 and all(self._propagation_native_tree.values()):
+                caps = [0, 0, 0]
+                for size in keys:
+                    kind = 2 if self._propagation_multidof_tree[size] else int(self._propagation_free_root_tree[size])
+                    caps[kind] = max(caps[kind], self._propagation_max_joints[size])
+                    kinds[size] = kind
+                words = _PROPAGATION_TREE_WORDS_PER_JOINT * (caps[0] + caps[1]) + 144 * caps[2] + 133
+                if caps[2] <= 64 and 4 * words <= _PROPAGATION_TREE_SHARED_BYTES:
+                    self._mixed_tree_caps = tuple(caps)
+                else:
+                    kinds.clear()
+            self._local_joints.batch_trees(keys, model.device, kinds)
         elif self._response_provider is None and self._propagation_cached_response and model.device.is_cuda:
             cache_bodies = min(self._max_propagation_bodies, self._propagation_cached_response_body_max)
             for size in self._propagation_tree_sizes:
@@ -20674,6 +20687,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             self._propagation_refresh_kernels[size] = _get_refresh_propagation_tree_body_qd_warp_kernel(
                 size, max_joints, device_arch, levels=level
+            )
+        if self._mixed_tree_caps:
+            self._propagation_propagate_kernels[-1] = _get_propagate_tree_impulses_revolute_kernel(
+                -1, 0, device_arch, mixed=self._mixed_tree_caps
             )
         self._propagation_cached_kernels = {
             size: _get_propagation_tree_cached_response_kernel(
@@ -22158,7 +22175,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         block_dim=_rod_tree.CHAIN_BLOCK_DIM,
                         device=model.device,
                     )
-            elif self._propagation_native_tree[size]:
+            elif size in self._propagation_propagate_kernels:
                 guard = (
                     self._propagation_cache_world_flag
                     if size in self._propagation_cached_kernels
@@ -34736,38 +34753,8 @@ def _get_propagation_tree_body_response_level_kernel(
     )
 
 
-@cache
-def _get_propagate_tree_impulses_revolute_kernel(
-    size: int, max_joints: int, device_arch: str, *, has_free_root: bool = False, multidof: bool = False
-) -> "wp.Kernel":
-    """Build a one-warp propagation tree propagation kernel for 0/1-DOF joint trees.
-
-    All per-joint metadata (indices, motion subspace, U, D_inv, COM offsets)
-    is preloaded into shared memory with lane-parallel strided loads, so the
-    three serial tree passes are pure on-chip compute plus warp shuffles. Only
-    v_out, propagation_body_qd, and the deferred impulse clear touch global
-    memory after the preload. This matters because the passes are dependent
-    serial chains whose cost is dominated by memory latency per joint.
-
-    ``has_free_root`` compiles a special case for articulations whose FIRST
-    joint is a multi-DOF world-rooted joint (e.g. a floating base, up to
-    6 DOFs) while every remaining joint stays 0/1-DOF. The root joint gets
-    dedicated shared blocks (S_root/U_root/D_inv_root 6x6, u_root/qdd_root 6)
-    and replicates the generic per-DOF math of the serial
-    ``propagate_tree_impulses_for_size`` kernel; the root has no parent so it
-    never participates in the upward/downward parent propagation. Eligibility
-    (root joint first, topological joint order) is verified host-side at
-    solver build time.
-
-    ``multidof`` stages every joint's S, U and D_inv blocks (up to 6 rows) in
-    shared memory, so ball joints anywhere in the tree take the on-chip path:
-    per joint, lanes ``a < dof_count`` own the joint-space terms and lanes
-    ``r < 6`` the spatial ones, the serial kernel's per-DOF loops unrolled
-    across lanes. Registered for topologically ordered trees with
-    in-articulation parents (``_propagation_multidof_tree``); its
-    static shared footprint is :func:`_propagate_tree_impulses_multidof_shared_bytes`.
-    """
-    joints_cap = max(int(max_joints), 1)
+def _tree_impulse_body(joints_cap: int, has_free_root: bool, multidof: bool) -> str:
+    """Generate the warp-local impulse walk for one tree layout."""
     if has_free_root:
         root_decl = """
     __shared__ float s_S_root[36];
@@ -35026,19 +35013,7 @@ def _get_propagate_tree_impulses_revolute_kernel(
                 }
 """
     rows = 6 if multidof else 1  # joint-space rows staged per joint
-    snippet = f"""
-#if defined(__CUDA_ARCH__)
-    const int lane = threadIdx.x & 31;
-    const unsigned mask = 0xffffffffu;
-    const int art = group_to_art.data[group_idx];
-    // Worlds whose response the cached GEMV already applied skip the tree walk.
-    const int guard_world = art_to_world.data[art];
-    if (guard_world >= 0 && cache_world_flag.data[guard_world] != 0) return;
-    const int joint_start = articulation_joint_range.data[2 * art];
-    const int joint_end = articulation_joint_range.data[2 * art + 1];
-    if (articulation_active.data && articulation_active.data[art] == 0) return;
-    const int n_joints = joint_end - joint_start;
-
+    return f"""
     __shared__ float s_pA[{joints_cap} * 6];
     __shared__ float s_bd[{joints_cap} * 6];
     __shared__ float s_u[{joints_cap * rows}];
@@ -35148,13 +35123,77 @@ def _get_propagate_tree_impulses_revolute_kernel(
             __syncwarp(mask);
         }}
     }}
-#endif
 """
+
+
+@cache
+def _get_propagate_tree_impulses_revolute_kernel(
+    size: int,
+    max_joints: int,
+    device_arch: str,
+    *,
+    has_free_root: bool = False,
+    multidof: bool = False,
+    mixed: tuple[int, ...] = (),
+) -> "wp.Kernel":
+    """Build a one-warp propagation tree propagation kernel for 0/1-DOF joint trees.
+
+    All per-joint metadata (indices, motion subspace, U, D_inv, COM offsets)
+    is preloaded into shared memory with lane-parallel strided loads, so the
+    three serial tree passes are pure on-chip compute plus warp shuffles. Only
+    v_out, propagation_body_qd, and the deferred impulse clear touch global
+    memory after the preload. This matters because the passes are dependent
+    serial chains whose cost is dominated by memory latency per joint.
+
+    ``has_free_root`` compiles a special case for articulations whose FIRST
+    joint is a multi-DOF world-rooted joint (e.g. a floating base, up to
+    6 DOFs) while every remaining joint stays 0/1-DOF. The root joint gets
+    dedicated shared blocks (S_root/U_root/D_inv_root 6x6, u_root/qdd_root 6)
+    and replicates the generic per-DOF math of the serial
+    ``propagate_tree_impulses_for_size`` kernel; the root has no parent so it
+    never participates in the upward/downward parent propagation. Eligibility
+    (root joint first, topological joint order) is verified host-side at
+    solver build time.
+
+    ``multidof`` stages every joint's S, U and D_inv blocks (up to 6 rows) in
+    shared memory, so ball joints anywhere in the tree take the on-chip path:
+    per joint, lanes ``a < dof_count`` own the joint-space terms and lanes
+    ``r < 6`` the spatial ones, the serial kernel's per-DOF loops unrolled
+    across lanes. Registered for topologically ordered trees with
+    in-articulation parents (``_propagation_multidof_tree``); its
+    static shared footprint is :func:`_propagate_tree_impulses_multidof_shared_bytes`.
+    """
+    joints_cap = max(int(max_joints), 1)
+    entry_type = wp.vec2i if mixed else int
+    art = "group_to_art.data[group_idx][0]" if mixed else "group_to_art.data[group_idx]"
+    snippet = f"""
+#if defined(__CUDA_ARCH__)
+    const int lane = threadIdx.x & 31;
+    const unsigned mask = 0xffffffffu;
+    const int art = {art};
+    // Worlds whose response the cached GEMV already applied skip the tree walk.
+    const int guard_world = art_to_world.data[art];
+    if (guard_world >= 0 && cache_world_flag.data[guard_world] != 0) return;
+    const int joint_start = articulation_joint_range.data[2 * art];
+    const int joint_end = articulation_joint_range.data[2 * art + 1];
+    if (articulation_active.data && articulation_active.data[art] == 0) return;
+    const int n_joints = joint_end - joint_start;
+
+"""
+    if mixed:
+        for kind, count in enumerate(mixed):
+            if count:
+                snippet += f"if (group_to_art.data[group_idx][1] == {kind}) {{\n"
+                snippet += _tree_impulse_body(count, kind == 1, kind == 2)
+                snippet += "}\n"
+    else:
+        snippet += _tree_impulse_body(joints_cap, has_free_root, multidof)
+    snippet += "#endif\n"
 
     @wp.func_native(snippet)
     def propagate_tree_impulses_revolute_native(
         group_idx: int,
-        group_to_art: wp.array[int],
+        group_to_art: wp.array[entry_type],
         articulation_active: wp.array[int],
         art_to_world: wp.array[int],
         cache_world_flag: wp.array[int],
@@ -35173,7 +35212,7 @@ def _get_propagate_tree_impulses_revolute_kernel(
     ): ...
 
     def propagate_tree_impulses_revolute_template(  # pragma: no cover - compiled by wp.kernel
-        group_to_art: wp.array[int],
+        group_to_art: wp.array[entry_type],
         articulation_active: wp.array[int],
         art_to_world: wp.array[int],
         cache_world_flag: wp.array[int],
@@ -35212,6 +35251,8 @@ def _get_propagate_tree_impulses_revolute_kernel(
         )
 
     name = f"propagate_tree_impulses_revolute_{size}_j{joints_cap}"
+    if mixed:
+        name = "propagate_tree_impulses_mixed_" + "_".join(map(str, mixed))
     if multidof:
         name += "_md"
     if has_free_root:
