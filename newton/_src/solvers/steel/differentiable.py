@@ -367,7 +367,9 @@ class DifferentiableOptions:
     ``body_q``. Requires ``pgs_adjoint="implicit"``. Skipped automatically for models without a supported pair."""
     zero_nonfinite_adjoints: bool = False
     """Drop a step's contribution to a world's input-state and control adjoints when the backward leaves it with a
-    non-finite one, so one diverged world cannot spread NaN to the batch. Requires :attr:`world_diagnostics`."""
+    non-finite one, so one diverged world cannot spread NaN to the batch. With :attr:`friction_gradients`, the world's
+    contribution to ``model.shape_material_mu.grad`` is dropped too; a shape shared by several worlds keeps the other
+    worlds' sum. Requires :attr:`world_diagnostics`."""
     forward: Literal["mirrored", "production"] | None = None
     """``"production"`` runs the default Steel step as the forward, so from the same input state and contacts its
     output equals the default step's bitwise for every option it accepts, while no island sleeps (the differentiable
@@ -385,7 +387,8 @@ class DifferentiableOptions:
     below it can still be far from its fixed point relative to its velocities."""
     forward_residual_policy: Literal["flag", "zero", "refine"] = "flag"
     """What an unconverged production-forward world gets: ``"flag"`` keeps its adjoint, ``"zero"`` drops the step's
-    contribution to its input-state and control adjoints (gradients reaching them by other paths are kept),
+    contribution to its input-state and control adjoints, and to ``shape_material_mu.grad`` with
+    :attr:`friction_gradients` (gradients reaching them by other paths are kept),
     ``"refine"`` linearizes at the impulses after :attr:`forward_refine_sweeps` more plain sweeps (the forward is
     unchanged) and drops the step of worlds still unconverged.
     Refining moves the linearization away from the impulses the forward applied, so it does not make the adjoint
@@ -522,6 +525,8 @@ class DifferentiableStep:
 
     # Set from DifferentiableOptions in __init__; the class default keeps friction coefficients constant.
     friction_gradients = False
+    # The current step's coefficient scatters, run after its world-adjoint check; None while no world can be rejected.
+    _deferred_mu_scatter = None
 
     def __init__(self, solver: SolverSteel, options: DifferentiableOptions | None = None):
         options = DifferentiableOptions() if options is None else options
@@ -860,6 +865,7 @@ class DifferentiableStep:
                 diagnostics.band_dropped,
             ):
                 array.zero_()
+            self._record_deferred_mu_scatter()
             self._record_world_adjoint(b, state_in, state_out, control, leaving=True)
         # The wrench recursion accumulates into body_ft_s; buffers are reused when a state is stepped into again.
         b.body_ft_s.zero_()
@@ -1268,6 +1274,33 @@ class DifferentiableStep:
             )
             self._record_world_adjoint(b, state_in, state_out, control, leaving=False)
         return state_out
+
+    def _rejected_world_flags(self) -> int:
+        """Flag bits that make the leaving world-adjoint check reject a world's step (zero when none can)."""
+        bits = int(_FORWARD_UNCONVERGED) if self.zero_unconverged else 0
+        if self.zero_nonfinite_adjoints:
+            bits |= int(_NONFINITE_ADJOINT)
+        return bits
+
+    def _record_deferred_mu_scatter(self) -> None:
+        """Record where this step's ``shape_material_mu`` scatter runs when worlds can be rejected.
+
+        Recorded just before the leaving world-adjoint check, the scatter runs right after it in the backward, once the
+        check has flagged the step's rejected worlds; the scatter then skips their contacts. A shape shared by several
+        worlds, such as the ground, keeps the accepted worlds' sum.
+        """
+        self._deferred_mu_scatter = None
+        tape = wp._src.context.runtime.tape
+        if not self.friction_gradients or tape is None or not self._rejected_world_flags():
+            return
+        launches = []
+        self._deferred_mu_scatter = launches
+
+        def scatter():
+            for launch in launches:
+                launch()
+
+        tape.record_func(scatter, [self.solver.model.shape_material_mu])
 
     def _record_world_adjoint(
         self, b: _StepBuffers, state_in: State, state_out: State, control: Control, leaving: bool
@@ -5165,6 +5198,13 @@ class DifferentiableStep:
                 c.torsion_group,
                 c.row_parent,
             ]
+            deferred = self._deferred_mu_scatter
+            if deferred is not None:
+                # Runs after the leaving world-adjoint check (_record_deferred_mu_scatter), which flags the worlds
+                # whose step it rejects; their coefficient adjoints are dropped with their other input adjoints.
+                scatter_inputs += [b.diagnostics().flags, self._rejected_world_flags()]
+            else:
+                scatter_inputs += [None, 0]
 
             def scatter_row_mu_grad():
                 wp.launch(
@@ -5175,7 +5215,10 @@ class DifferentiableStep:
                     device=device,
                 )
 
-            tape.record_func(scatter_row_mu_grad, [model.shape_material_mu])
+            if deferred is not None:
+                deferred.append(scatter_row_mu_grad)
+            else:
+                tape.record_func(scatter_row_mu_grad, [model.shape_material_mu])
         wp.launch(
             self._ordered(_dense_contact_rows),
             dim=c.capacity,
@@ -7351,6 +7394,8 @@ def _scatter_contact_row_mu_grad(
     torsion: int,
     torsion_group: wp.array2d[int],
     row_parent: wp.array2d[int],
+    world_flags: wp.array[int],
+    rejected_flags: int,
     # outputs, accumulated
     shape_material_mu_grad: wp.array[float],
 ):
@@ -7361,6 +7406,8 @@ def _scatter_contact_row_mu_grad(
     ``mu = 0`` takes a factor of one. ``shape_mu`` is the solver's scaled copy, ``friction_scale *
     shape_material_mu``; a shape whose scaled coefficient was not finite holds zero there and gets no gradient.
     A contact-torsion spin row carries its group's coefficient; the group's lead contact (the row's parent) adds it.
+    A world with a ``rejected_flags`` bit in ``world_flags`` adds nothing: its step was rejected
+    (``zero_nonfinite_adjoints`` or ``forward_residual_policy``), as for its input-state and control adjoints.
     """
     c = wp.tid()
     if c >= wp.min(contact_count[0], contact_normal.shape[0]):
@@ -7368,6 +7415,9 @@ def _scatter_contact_row_mu_grad(
     slot = contact_slot[c]
     if contact_path[c] < 0 or contact_path[c] > 1 or slot < 0:
         return
+    if world_flags:
+        if (world_flags[contact_world[c]] & rejected_flags) != 0:
+            return
     a = shape0[c]
     b = shape1[c]
     if contact_friction_mode(shape_material_friction_mode, a, b) == int(ShapeFrictionMode.NONE):

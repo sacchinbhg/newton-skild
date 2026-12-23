@@ -316,6 +316,103 @@ def test_friction_gradients_rejects_unsupported(test, device):
         )
 
 
+def _shared_ground_gradients(device, adjoint, world1_seed, *, options=None, solver_options=None):
+    """Two sliding boxes on the shared ground, three taped steps, seeded on the output ``joint_qd``.
+
+    World 1's seed is ``world1_seed``; returns ``shape_material_mu.grad`` (box 0, box 1, ground), the input
+    ``joint_qd`` gradient per world and the last step's world flags.
+    """
+    worlds, steps = 2, 3
+    model = _build_boxes(device, worlds)
+    if options is None:
+        options = {"world_diagnostics": True, "zero_nonfinite_adjoints": True}
+    differentiable_options = steel.DifferentiableOptions(
+        pgs_adjoint=adjoint, friction_gradients=True, implicit_regularization=1.0e-6, **options
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        solver = SolverSteel(
+            model,
+            differentiable=True,
+            differentiable_options=differentiable_options,
+            **{
+                "iterations": 64,
+                "nesterov_momentum": False,
+                "velocity_limit_mode": "stateless",
+                "friction_anchor_beta": 0.2,
+                "enable_restitution": False,
+                "articulation_constraint_max": 64,
+                **(solver_options or {}),
+            },
+        )
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64 * worlds)
+    states = [model.state(requires_grad=True) for _ in range(steps + 1)]
+    velocity = np.zeros((worlds, 6), np.float32)
+    velocity[:, :2] = ((0.3, 0.1), (0.25, -0.1))
+    states[0].joint_qd.assign(velocity.reshape(-1))
+    newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+    tape = wp.Tape()
+    for k in range(steps):
+        contacts = pipeline.contacts()
+        pipeline.collide(states[k], contacts)
+        with tape:
+            solver.step(states[k], states[k + 1], None, contacts, _DT)
+    seed = np.ones((worlds, 6), np.float32)
+    seed[1] = world1_seed
+    tape.backward(grads={states[-1].joint_qd: wp.array(seed.reshape(-1), dtype=float, device=device)})
+    flags = solver.differentiable_diagnostics(states[-1]).flags.numpy()
+    return model.shape_material_mu.grad.numpy(), states[0].joint_qd.grad.numpy().reshape(worlds, 6), flags
+
+
+def test_rejected_world_drops_friction_coefficient_gradient(test, device):
+    """``zero_nonfinite_adjoints`` drops a diverged world's coefficient gradient, also from the shared ground.
+
+    The accepted world's contributions stay: its box keeps its gradient and the ground keeps its share.
+    """
+    nonfinite = steel.DifferentiableDiagnostics.NONFINITE_ADJOINT
+    for adjoint in ("unrolled", "implicit"):
+        reference, reference_qd, _ = _shared_ground_gradients(device, adjoint, 1.0)
+        alone, alone_qd, _ = _shared_ground_gradients(device, adjoint, 0.0)
+        mu_grad, qd_grad, flags = _shared_ground_gradients(device, adjoint, np.nan)
+        with test.subTest(adjoint=adjoint):
+            # Both boxes slide: each world reaches its box and the ground.
+            test.assertLess(reference[0], -1.0e-3)
+            test.assertLess(reference[1], -1.0e-3)
+            test.assertLess(alone[2], -1.0e-3)
+            test.assertGreater(abs(reference[2] - alone[2]), 1.0e-3)
+            test.assertEqual(alone[1], 0.0)
+            test.assertFalse(flags[0] & nonfinite)
+            test.assertTrue(flags[1] & nonfinite)
+            test.assertTrue(np.isfinite(mu_grad).all(), mu_grad)
+            test.assertEqual(mu_grad[1], 0.0)
+            np.testing.assert_allclose(mu_grad, alone, rtol=1.0e-6, atol=1.0e-9)
+            np.testing.assert_allclose(mu_grad[0], reference[0], rtol=1.0e-6, atol=1.0e-9)
+            np.testing.assert_allclose(qd_grad[0], reference_qd[0], rtol=1.0e-6, atol=1.0e-9)
+            np.testing.assert_array_equal(qd_grad[1], 0.0)
+            np.testing.assert_allclose(alone_qd[0], reference_qd[0], rtol=1.0e-6, atol=1.0e-9)
+
+
+def test_unconverged_world_drops_friction_coefficient_gradient(test, device):
+    """``forward_residual_policy="zero"`` drops an unconverged world's coefficient gradient with its other adjoints."""
+    unconverged = steel.DifferentiableDiagnostics.FORWARD_UNCONVERGED
+    gradients = {}
+    for policy in ("flag", "zero"):
+        options = {
+            "world_diagnostics": True,
+            "forward": "production",
+            "forward_residual_policy": policy,
+            "forward_residual_tolerance": 0.0,
+        }
+        mu_grad, _, flags = _shared_ground_gradients(
+            device, "implicit", 1.0, options=options, solver_options={"iterations": 2}
+        )
+        with test.subTest(policy=policy):
+            test.assertTrue((flags & unconverged).all(), flags)
+        gradients[policy] = mu_grad
+    test.assertLess(gradients["flag"].max(), -1.0e-3)
+    np.testing.assert_array_equal(gradients["zero"], 0.0)
+
+
 class TestSteelDifferentiableFriction(unittest.TestCase):
     pass
 
@@ -325,6 +422,8 @@ for _device in get_test_devices():
         test_friction_coefficient_gradient_matches_finite_difference,
         test_patch_friction_coefficient_gradient_matches_finite_difference,
         test_friction_gradients_rejects_unsupported,
+        test_rejected_world_drops_friction_coefficient_gradient,
+        test_unconverged_world_drops_friction_coefficient_gradient,
     ):
         add_function_test(TestSteelDifferentiableFriction, _test.__name__, _test, devices=[_device])
     # Contact torsion runs on CUDA only.
