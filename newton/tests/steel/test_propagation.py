@@ -3495,7 +3495,7 @@ def test_large_world_serial_selection_skips_tree_setup(test, device):
             build.assert_not_called()
             test.assertIsNone(solver._tree_plan)
             test.assertIsNone(solver._tree_net_wrench)
-            test.assertIsNone(solver._tree_composite_launch)
+            test.assertFalse(solver._tree_composite_launches)
             state = model.state()
             solver._prepare_augmented_state(state)
             solver._stage7_update_kinematics(state)
@@ -3608,7 +3608,8 @@ def test_large_world_backward_torques_with_live_forces_and_passive_terms(test, d
                     if solver._tree_net_wrench is not None:
                         solver._tree_net_wrench.fill_(-123.25)
                     solver._stage1_joint_tau(state, solver, following[index], controls[index], 1.0 / 240.0)
-                for name in ("_body_ft_s", "_joint_tau", "_drive_dof_K"):
+                np.testing.assert_array_equal(_drive_diagonal(solvers[1]), _drive_diagonal(solvers[0]))
+                for name in ("_body_ft_s", "_joint_tau"):
                     np.testing.assert_allclose(
                         getattr(solvers[1], name).numpy(),
                         getattr(solvers[0], name).numpy(),
@@ -3804,7 +3805,17 @@ def test_large_world_stage1_matches_serial_on_loop_closures(test, device):
         err_msg="_joint_tau",
     )
     # Each joint computes its own diagonal independently of traversal order.
-    np.testing.assert_array_equal(solvers[1]._drive_dof_K.numpy(), solvers[0]._drive_dof_K.numpy())
+    np.testing.assert_array_equal(_drive_diagonal(solvers[1]), _drive_diagonal(solvers[0]))
+
+
+def _drive_diagonal(solver):
+    """Expand active augmented rows into the full joint diagonal."""
+    diagonal = np.zeros(solver.model.joint_dof_count, dtype=np.float32)
+    counts = solver._aug_row_counts.numpy()
+    active = np.arange(solver._articulation_max_dofs) < counts[:, None]
+    dofs = solver._aug_row_dof_index.numpy().reshape(active.shape)[active]
+    diagonal[dofs] = solver._aug_row_K.numpy().reshape(active.shape)[active]
+    return diagonal
 
 
 def test_composite_inertia_and_drive_rows_match_serial_bitwise(test, device):
@@ -3880,7 +3891,7 @@ def test_large_world_composite_inertia_and_drive_rows_match_serial_bitwise(test,
                 array.assign(np.where(tree_dof, np.linspace(low, high, model.joint_dof_count), 0.0).astype(np.float32))
             solvers = [_solver(model, substeps=1, enabled=value) for value in (False, True)]
             serial, tree = solvers
-            test.assertIsNotNone(tree._tree_composite_launch)
+            test.assertTrue(tree._tree_composite_launches)
             states = [model.state() for _ in solvers]
             outputs = [model.state() for _ in solvers]
             control = model.control()
@@ -3889,9 +3900,9 @@ def test_large_world_composite_inertia_and_drive_rows_match_serial_bitwise(test,
                 solver._stage1_fk_id(state, solver, following)
                 solver._joint_tau.zero_()
                 solver._stage1_joint_tau(state, solver, following, control, dt)
-            diagonal = serial._drive_dof_K.numpy()
+            diagonal = _drive_diagonal(serial)
             test.assertEqual(diagonal.shape, (model.joint_dof_count,))
-            np.testing.assert_array_equal(tree._drive_dof_K.numpy(), diagonal)
+            np.testing.assert_array_equal(_drive_diagonal(tree), diagonal)
             test.assertTrue(np.any(diagonal > 0.0))
             test.assertFalse(np.any(diagonal[~tree_dof]))
             # The interval-2 refresh re-materializes masked body inertias from each solver's own COM poses and
@@ -3912,7 +3923,7 @@ def test_large_world_composite_inertia_and_drive_rows_match_serial_bitwise(test,
             for solver, state, following in zip(solvers, states, outputs, strict=True):
                 solver._passive_joint_damping.zero_()
                 solver._stage1_joint_tau(state, solver, following, control, dt)
-                test.assertFalse(np.any(solver._drive_dof_K.numpy()))
+                test.assertFalse(np.any(_drive_diagonal(solver)))
 
 
 def test_mass_passes_match_serial_bitwise(test, device):
