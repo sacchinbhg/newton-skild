@@ -45,7 +45,7 @@ from ...sim.articulation import (
 )
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
 from ...utils.deprecation import warn_deprecation
-from ..constraint_schedule import WorldRowSchedule, launch_color_passes, wide_color_blocks
+from ..constraint_schedule import WorldRowSchedule, can_capture_condition, launch_color_passes, wide_color_blocks
 from ..grid_coloring import GridColoring, IslandColors
 from ..contact_gather import _find_body_ranges, gather_contact_side_wrenches
 from ..coupled.interface import CouplingInterface
@@ -353,6 +353,7 @@ from .kernels import (
     refine_same_articulation_propagation_rows_paths,
     refresh_masked_body_inertia,
     refresh_propagation_free_body_qd_from_vout,
+    refresh_split_contacts,
     refresh_propagation_tree_body_qd_for_size,
     remove_free_root_transport_from_qdd,
     reserve_propagation_connect_rows,
@@ -14684,8 +14685,18 @@ class SolverSteel(SolverBase, CouplingInterface):
         provider = self._response_provider
         if provider is not None:
             provider.prepare(self, state_in, state_aug, control, contacts, dt)
+        cache_input = None
+        if (
+            reuse_rows
+            and self._split_spring is not None
+            and contacts.rigid_contact_surface_velocity is None
+            and not self._adhesion_enabled
+            and can_capture_condition(model.device)
+        ):
+            cache_input = batch_input
         self._stage4_build_rows(
-            state_in, state_aug, control, contacts, dt, batch_input=batch_input, reuse_rows=reuse_rows
+            state_in, state_aug, control, contacts, dt,
+            batch_input=batch_input, reuse_rows=reuse_rows, defer_contacts=cache_input is not None,
         )
         if body_parent_f is not None and self._preelim_active and self._connect_count:
             wp.launch(
@@ -14698,7 +14709,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             prepare_torsion_rows(self, state_in, state_aug, contacts)
         has_contacts = contacts is not None and contacts.rigid_contact_max > 0
         self._profile_stage("solve")
-        self._solve_matrix_free(state_in, state_aug, contacts, dt, control, reuse_rows)
+        self._solve_matrix_free(state_in, state_aug, contacts, dt, control, reuse_rows, cache_input)
         if provider is not None:
             provider.finish(self, state_in, state_aug, control, contacts, dt)
         if self._ivt_buffers is not None:
@@ -15495,6 +15506,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         dt: float,
         control: Control | None = None,
         reuse_rows: bool = False,
+        cache_input: State | None = None,
     ) -> None:
         """Build the matrix-free responses and right-hand sides and run the fused solve into ``v_out``."""
         model = self.model
@@ -15814,9 +15826,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         friction_start = self._friction_start_iteration(self._iterations)
         if self._propagation_active:
 
-            def solve_propagation():
-                if not self._closure_ds_active or self._closure_ds_sweep:
-                    self._pack_mf_meta(self._mf_rhs)
+            def prepare():
+                if cache_input is not None:
+                    self._refresh_propagation_rows(state_in, state_aug, contacts, dt)
                 if not self._contact_compliance:
                     self._propagation_setup(state_in, state_aug, dt)
                 if self._local_joints is not None:
@@ -15853,6 +15865,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                         ],
                         device=model.device,
                     )
+                    if cache_input is not None:
+                        self._launch_split_friction_setup()
+
+            def solve_propagation():
+                if not self._closure_ds_active or self._closure_ds_sweep:
+                    self._pack_mf_meta(self._mf_rhs)
+                if cache_input is not None:
+                    self._refresh_split_response(cache_input, state_in, contacts, dt, prepare)
+                else:
+                    if self._split_spring is not None:
+                        self._split_rebuild.zero_()
+                    prepare()
                 launch = functools.partial(
                     self._launch_propagation_solve,
                     self._rhs,
@@ -18515,6 +18539,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         *,
         batch_input: State | None = None,
         reuse_rows: bool = False,
+        defer_contacts: bool = False,
     ):
         """Allocate and fill the drive, bilateral, joint-limit, velocity-limit, contact and friction rows.
 
@@ -18971,8 +18996,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             else self._propagation_max_constraints
         )
         if reuse_rows:
-            threads = min(contacts.rigid_contact_max, _CONTACT_BUILD_THREAD_CAP)
-            self._propagation_build_rows(state_in, state_aug, contacts, threads, dt, None, prop_cap=prop_cap, reuse_rows=True)
+            if not defer_contacts:
+                self._refresh_propagation_rows(state_in, state_aug, contacts, dt)
         elif contacts is not None and contacts.rigid_contact_max > 0:
             recovery = contacts._mesh_recovery_contacts
             recovery_phi = self._contact_recovery_phi if recovery is not None else None
@@ -21266,6 +21291,56 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_body_count.zero_()
         self._propagation_body_seen.zero_()
 
+    def _refresh_propagation_rows(self, state_in, state_aug, contacts, dt):
+        threads = min(contacts.rigid_contact_max, _CONTACT_BUILD_THREAD_CAP)
+        self._propagation_build_rows(state_in, state_aug, contacts, threads, dt, None, reuse_rows=True)
+
+    def _refresh_split_response(self, cache_input, state_in, contacts, dt, rebuild):
+        """Reuse the first substep's linearization until any contact requires a rebuild."""
+
+        def reuse():
+            self._propagation_refresh_twists(force=True)
+            self._apply_propagation_warmstart_velocity(cached_split=True)
+
+        wp.launch(
+            refresh_split_contacts,
+            dim=contacts.rigid_contact_max,
+            inputs=[
+                contacts.rigid_contact_count,
+                self._contact_path,
+                self._contact_slot,
+                contacts.rigid_contact_point0,
+                contacts.rigid_contact_point1,
+                contacts.rigid_contact_normal,
+                contacts.rigid_contact_margin0,
+                contacts.rigid_contact_margin1,
+                contacts.rigid_contact_shape0,
+                contacts.rigid_contact_shape1,
+                self.model.shape_body,
+                self._shape_restitution,
+                self._restitution_combine_id,
+                cache_input.body_q,
+                state_in.body_q,
+                self._propagation_body_a,
+                self._propagation_body_b,
+                self._propagation_row_max_depenetration_velocity,
+                self._split_tail.first,
+                self._color_world_offsets,
+                self._color_world_row_order,
+                self._split_spring,
+                self._contact_w,
+                self._contact_beta,
+                self._contact_speculative_scale,
+                dt,
+            ],
+            outputs=[self._propagation_phi, self._propagation_rhs, self._propagation_row_w, self._split_rebuild],
+            device=self.model.device,
+        )
+        # Latch the decision through the remaining substeps. Both branches leave
+        # the tangent setup ready for the sweep.
+        wp.capture_if(self._split_rebuild, on_true=rebuild, on_false=reuse)
+        self._color_unit_meta_stale = False
+
     def _propagation_build_rows(
         self,
         state_in: State,
@@ -22866,7 +22941,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=self.model.device,
         )
 
-    def _apply_propagation_warmstart_velocity(self, impulses: wp.array | None = None) -> None:
+    def _apply_propagation_warmstart_velocity(self, impulses: wp.array | None = None, *, cached_split=False) -> None:
         """Install the velocity of the propagation ``impulses`` into the twists and ``v_out``."""
         self._snapshot_propagation_cache_twists()
         if self._split_tail is not None and self._friction_anchors_enabled:
@@ -22883,7 +22958,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._color_world_offsets,
                     self._color_world_row_order,
                     self._split_tail.first,
-                    None,
+                    self._split_tail.degree if cached_split else None,
                 ],
                 outputs=[self._propagation_body_qd],
                 device=self.model.device,
