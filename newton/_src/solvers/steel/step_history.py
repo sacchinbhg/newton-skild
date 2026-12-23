@@ -29,6 +29,8 @@ wp.set_module_options(WARP_DETERMINISM_OFF)
 _ROWS_WORLD = "world"
 _ROWS_ARTICULATION = "articulation"
 _ROWS_BODY = "body"
+_ROWS_JOINT = "joint"
+_ROWS_LOCAL = "local"
 _ROWS_DOF = "dof"
 _ROWS_COORD = "coord"
 _ROWS_CONNECT = "connect"
@@ -36,7 +38,16 @@ _ROWS_SHARED = "shared"
 # A solver-wide tag that names the caller's State object rather than a world's data.
 _ROWS_TAG = "tag"
 _ROWS_CONTACT = "contact"
-_WORLD_ROWS = (_ROWS_WORLD, _ROWS_ARTICULATION, _ROWS_BODY, _ROWS_DOF, _ROWS_COORD, _ROWS_CONNECT)
+_WORLD_ROWS = (
+    _ROWS_WORLD,
+    _ROWS_ARTICULATION,
+    _ROWS_BODY,
+    _ROWS_JOINT,
+    _ROWS_LOCAL,
+    _ROWS_DOF,
+    _ROWS_COORD,
+    _ROWS_CONNECT,
+)
 
 # Buffers that name a contact frame, contact buffer, step or State and are compared only with each other.
 _TAG_BUFFERS = frozenset(
@@ -219,6 +230,9 @@ class StepHistory:
             self._restore_all(solver)
         if self._kinematics_source is not None:
             self._restore_kinematics(solver, self._all_worlds if world_mask is None else world_mask, target)
+        if solver._local_joints is not None:
+            solver._local_joints._build_split(solver)
+            solver._local_joints._build_runs()
         solver._buffer_index = self._buffer_index
         solver._coupling_history_snapshot_pending = False
         solver._coupling_history_restore_pending = False
@@ -240,7 +254,8 @@ class StepHistory:
             if patches._vmm_enabled:
                 _clear_grown_patch_rows(patches, self._field("friction_patches.previous.valid").saved_rows)
             # Rows mapped after the save hold the discarded steps' bytes; the next build resets their keys and flags.
-            patches._clean_from.fill_(patches._active_capacity)
+            patches._current_extent.fill_(patches._active_capacity)
+            patches._previous_extent.fill_(patches._active_capacity)
 
     def _restore_kinematics(self, solver: SolverSteel, world_mask: wp.array[wp.bool], target: int) -> None:
         """Carry the selected worlds' saved kinematics and the others' live ones into the ``target`` State token."""
@@ -343,7 +358,28 @@ def _history_buffers(solver: SolverSteel):
     if model.articulation_count:
         yield "mass_update_phase", attrgetter("_mass_update_phase"), _ROWS_ARTICULATION, None
         yield "mass_update_requested", attrgetter("_mass_update_requested"), _ROWS_ARTICULATION, None
+    for name, kind in (
+        ("slot_arts", _ROWS_ARTICULATION),
+        ("slot_bodies", _ROWS_BODY),
+        ("constraint_art_active", _ROWS_ARTICULATION),
+        ("dynamics_joint_active", _ROWS_JOINT),
+        ("dynamics_dof_active", _ROWS_DOF),
+    ):
+        yield f"membership.{name}", attrgetter(f"_{name}"), kind, None
+    if solver._slot_limit_q_index is not None:
+        yield "membership.limit_q_index", attrgetter("_slot_limit_q_index"), _ROWS_DOF, None
+    if solver._sleeping is not None:
+        yield "membership.active_art", attrgetter("_dynamics_art_active"), _ROWS_ARTICULATION, None
+        yield "membership.active_body", attrgetter("_dynamics_body_active"), _ROWS_BODY, None
+        yield "membership.art_mask", attrgetter("_dynamics_art_mask"), _ROWS_ARTICULATION, None
+    if solver._local_joints is not None:
+        for name in ("parents", "children", "attached"):
+            yield f"local_d6.{name}", attrgetter(f"_local_joints.{name}"), _ROWS_JOINT, None
+        yield "local_d6.accumulated", attrgetter("_local_joints.accumulated"), _ROWS_LOCAL, None
     if solver._contact_warmstart and solver._world_count:
+        # Membership edits use the last contact owners to invalidate stale warm starts.
+        for name in ("contact_art_a", "contact_art_b"):
+            yield f"warm_start.{name}", attrgetter(f"_{name}"), _ROWS_CONTACT, None
         families = [""]
         if solver._mf_rows_possible:
             families.append("mf_")
@@ -537,16 +573,16 @@ def _row_worlds(solver: SolverSteel, fields: list[_Field]) -> list[wp.array | No
             values = canonical(model.articulation_world.numpy())
         elif kind == _ROWS_BODY:
             values = canonical(model.body_world.numpy())
+        elif kind == _ROWS_JOINT:
+            values = canonical(model.joint_world.numpy())
+            articulation = model.joint_articulation.numpy()
+            tree = articulation >= 0
+            values[tree] = worlds(_ROWS_ARTICULATION)[articulation[tree]]
+        elif kind == _ROWS_LOCAL:
+            values = worlds(_ROWS_JOINT)[solver._local_joints.joints.numpy()]
         elif kind in (_ROWS_DOF, _ROWS_COORD):
             starts = (model.joint_qd_start if kind == _ROWS_DOF else model.joint_q_start).numpy()
-            joint_articulation = model.joint_articulation.numpy()
-            articulation_world = model.articulation_world.numpy()
-            joint_world = np.where(
-                joint_articulation >= 0,
-                articulation_world[np.maximum(joint_articulation, 0)],
-                model.joint_world.numpy(),
-            )
-            values = canonical(np.repeat(joint_world, np.diff(starts)))
+            values = np.repeat(worlds(_ROWS_JOINT), np.diff(starts))
         elif kind == _ROWS_CONNECT:
             values = canonical(model.articulation_world.numpy()[solver._connect_art_np])
         else:
