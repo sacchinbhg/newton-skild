@@ -5138,8 +5138,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_weighted_split = False
         if self._propagation_cached_response_body_max < 1:
             raise ValueError("propagation_cached_response_body_max must be at least 1")
-        if propagation_color_order not in ("contact", "longest_first", "rotating", "compact", "split"):
-            raise ValueError(f"Unknown propagation_color_order={propagation_color_order!r}")
+        color_orders = ("contact", "longest_first", "rotating", "compact", "split")
+        if propagation_color_order not in color_orders:
+            raise ValueError(f"propagation_color_order must be one of {color_orders}, got {propagation_color_order!r}")
         self._propagation_color_order = propagation_color_order
         self._parallel_contact_rows = bool(parallel_contact_rows)
         self._propagation_grouped_pairs = bool(propagation_grouped_pairs)
