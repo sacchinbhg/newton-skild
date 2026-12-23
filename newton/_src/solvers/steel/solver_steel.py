@@ -13864,7 +13864,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._integrate_time_of_impact(state_in, state_aug, contacts, dt, self._qd_work)
             self._integrate(state_in, state_aug, state_out, dt, self._qd_work)
             if time_of_impact:
-                self._apply_time_of_impact(state_out)
+                self._apply_time_of_impact(state_out, state_aug)
             wp.launch(
                 update_qdd_from_velocity,
                 dim=model.joint_dof_count,
@@ -13899,7 +13899,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._integrate_time_of_impact(state_in, state_aug, contacts, dt, self._v_out)
             self._integrate(state_in, state_aug, state_out, dt, self._v_out)
             if time_of_impact:
-                self._apply_time_of_impact(state_out)
+                self._apply_time_of_impact(state_out, state_aug)
         if self._rod_material is not None and self._rod_material.carried:
             # Before stage 7 replaces the start-of-step motion subspaces.
             self._rod_material.carry(self, state_in, state_aug, state_out)
@@ -14160,11 +14160,18 @@ class SolverSteel(SolverBase, CouplingInterface):
             "velocity": wp.zeros_like(model.joint_qd),
             # The time-of-impact integration's own output, so the published state keeps the ordinary one.
             "state": SimpleNamespace(joint_q=wp.zeros_like(model.joint_q), joint_qd=wp.zeros_like(model.joint_qd)),
+            # The neighbour guard: each timed body's displacement bound and the default end poses of all bodies.
+            "root_body": wp.array(model.joint_child.numpy()[root_joint], dtype=wp.int32, device=device),
+            "body_extent": wp.array(_impact_timing.body_extents(model), dtype=wp.float32, device=device),
+            "displacement_bound": wp.zeros(count, dtype=wp.float32, device=device),
+            "neighbour_blocked": wp.zeros(count, dtype=wp.int32, device=device),
+            "impact_shape_min": wp.zeros(count, dtype=wp.int32, device=device),
+            "impact_shape_max": wp.zeros(count, dtype=wp.int32, device=device),
+            "end_pose": SimpleNamespace(body_q=wp.zeros_like(model.body_q), body_qd=wp.zeros_like(model.body_qd)),
         }
 
     def _time_of_impact_structs(self, state_in: State, contacts: Contacts):
         model = self.model
-        buffers = self._impact_timing_buffers
         geo = _impact_timing.ContactGeometry()
         geo.count = self._vmm_step_contact_count(contacts)
         geo.point0 = contacts.rigid_contact_point0
@@ -14177,13 +14184,16 @@ class SolverSteel(SolverBase, CouplingInterface):
         geo.path = self._contact_path
         geo.art_a = self._contact_art_a
         geo.art_b = self._contact_art_b
+        return geo, self._time_of_impact_bodies(), model.shape_body, state_in.body_q
+
+    def _time_of_impact_bodies(self):
         bodies = _impact_timing.FreeBodies()
-        bodies.eligible = buffers["eligible"]
+        bodies.eligible = self._impact_timing_buffers["eligible"]
         bodies.response_dof_count = self._articulation_response_dof_count
         bodies.origin = self._articulation_origin
         bodies.dof_start = self._articulation_dof_start
         bodies.anchor = self._free_root_anchor
-        return geo, bodies, model.shape_body, state_in.body_q
+        return bodies
 
     def _time_of_impact_rebound(self, state_in: State, state_aug: State, contacts: Contacts, dt: float) -> None:
         """Time this step's isolated impacts and give their free-body rows the time-of-impact rebound target.
@@ -14197,7 +14207,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             _impact_timing.reset_time_of_impact,
             dim=model.articulation_count,
             inputs=[],
-            outputs=[*split, buffers["fraction"]],
+            outputs=[*split, buffers["fraction"], buffers["impact_shape_min"], buffers["impact_shape_max"]],
             device=model.device,
         )
         geo, bodies, shape_body, body_q = self._time_of_impact_structs(state_in, contacts)
@@ -14228,6 +14238,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             dim=model.articulation_count,
             inputs=[buffers["eligible"], *split, _impact_timing.TIME_OF_IMPACT_SPREAD],
             outputs=[buffers["fraction"]],
+            device=model.device,
+        )
+        wp.launch(
+            _impact_timing.record_time_of_impact_shapes,
+            dim=contacts.rigid_contact_max,
+            inputs=[geo, bodies, shape_body, buffers["contact_split"], buffers["fraction"]],
+            outputs=[buffers["impact_shape_min"], buffers["impact_shape_max"]],
             device=model.device,
         )
         if self._mf_rows_possible:
@@ -14276,6 +14293,23 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=model.device,
         )
         wp.launch(
+            _impact_timing.time_of_impact_displacement_bound,
+            dim=model.articulation_count,
+            inputs=[
+                bodies,
+                buffers["root_body"],
+                body_q,
+                model.body_com,
+                buffers["body_extent"],
+                self._v_hat,
+                velocity,
+                buffers["fraction"],
+                dt,
+            ],
+            outputs=[buffers["displacement_bound"], buffers["neighbour_blocked"]],
+            device=model.device,
+        )
+        wp.launch(
             _impact_timing.time_of_impact_position_velocity,
             dim=model.joint_dof_count,
             inputs=[buffers["dof_art"], self._kinematic_dof_mask, buffers["fraction"], self._v_hat, velocity],
@@ -14284,10 +14318,52 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._integrate(state_in, state_aug, buffers["state"], dt, buffers["velocity"])
 
-    def _apply_time_of_impact(self, state_out: State) -> None:
-        """Replace the integrated root coordinates of the timed bodies by their time-of-impact ones."""
+    def _apply_time_of_impact(self, state_out: State, state_aug: State) -> None:
+        """Replace the integrated root coordinates of the timed bodies by their time-of-impact ones.
+
+        First returns to the default law every timed body that its timing could bring into contact with a
+        neighbouring body, from the default end poses of all bodies (see
+        :func:`~.impact_timing.block_time_of_impact_neighbours`); this needs no reported contact.
+        """
         model = self.model
         buffers = self._impact_timing_buffers
+        if model.shape_count:
+            end_pose = buffers["end_pose"]
+            eval_fk(model, state_out.joint_q, state_out.joint_qd, end_pose)
+            bodies = self._time_of_impact_bodies()
+            wp.launch(
+                _impact_timing.block_time_of_impact_neighbours,
+                dim=model.shape_count,
+                inputs=[
+                    bodies,
+                    model.shape_body,
+                    model.shape_world,
+                    model.shape_world_start,
+                    model.world_count,
+                    model.shape_type,
+                    model.shape_flags,
+                    model.shape_transform,
+                    model.shape_collision_aabb_lower,
+                    model.shape_collision_aabb_upper,
+                    model.shape_margin,
+                    self._body_to_articulation,
+                    state_aug._body_v_s,
+                    end_pose.body_q,
+                    buffers["partner_min"],
+                    buffers["impact_shape_min"],
+                    buffers["impact_shape_max"],
+                    buffers["displacement_bound"],
+                ],
+                outputs=[buffers["neighbour_blocked"]],
+                device=model.device,
+            )
+            wp.launch(
+                _impact_timing.untime_time_of_impact_neighbours,
+                dim=model.articulation_count,
+                inputs=[buffers["neighbour_blocked"], buffers["partner_min"]],
+                outputs=[buffers["fraction"]],
+                device=model.device,
+            )
         wp.launch(
             _impact_timing.apply_time_of_impact_positions,
             dim=model.articulation_count,

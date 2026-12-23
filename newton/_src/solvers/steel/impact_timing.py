@@ -36,13 +36,23 @@ An impact is isolated when:
 
 Everything else keeps the default law, including resting, pressed, sliding, articulated and multi-partner
 contacts. A body found to reach another contact only with its solved velocity keeps its timed rebound target and
-the whole-step position integration. This is not continuous collision detection: the contacts come from the
-step's collision pass, and an impact the pass misses is still missed.
+the whole-step position integration.
+
+The timing moves a body's end pose by at most ``alpha dt (|v_free - v| + 2 |w_free - w| r)`` from its default
+end pose (``r`` the body's reach from its origin). This can bring it into contact with a shape without any reported
+contact (a contact gap smaller than the displacement), so a timed body also keeps the whole-step position
+integration, with its impact partner, when any other colliding shape ends, by the default law, within the sum of
+the two bounds of it (static and ground shapes have none; the distance of the shape AABBs grown by the shape
+margins, a plane as a half-space). This needs no reported contact with that shape. Exempt is only what the timed
+impact is reported to hit: the timed partner body, which moves with the same fraction, and the ground shapes of
+the timed impact contacts, whose rows put the gap where the law does.
 """
 
 import numpy as np
 import warp as wp
 
+from ...geometry.flags import ShapeFlags
+from ...geometry.types import GeoType
 from .kernels import (
     _CONTACT_END_GAP_SLOP,
     WARP_DETERMINISM_OFF,
@@ -63,6 +73,12 @@ TIME_OF_IMPACT_SPREAD = 1.0e-3
 _NO_PARTNER = wp.constant(-1)
 _UNSET_PARTNER = wp.constant(2147483647)
 _UNSET_PARTNER_MAX = wp.constant(-2)
+_PLANE = wp.constant(int(GeoType.PLANE))
+_COLLIDE_SHAPES = wp.constant(int(ShapeFlags.COLLIDE_SHAPES))
+
+# Extent of a body with an unbounded shape (a plane): large, so its timing displacement blocks every neighbour,
+# but finite, so a body whose velocity the contacts do not change still has none.
+UNBOUNDED_EXTENT = 1.0e15
 
 
 def eligible_free_articulations(model, plan) -> tuple[np.ndarray, np.ndarray]:
@@ -168,8 +184,12 @@ def reset_time_of_impact(
     split_partner_min: wp.array[int],
     split_partner_max: wp.array[int],
     split_fraction: wp.array[float],
+    impact_shape_min: wp.array[int],
+    impact_shape_max: wp.array[int],
 ):
     art = wp.tid()
+    impact_shape_min[art] = _UNSET_PARTNER
+    impact_shape_max[art] = _UNSET_PARTNER_MAX
     split_events[art] = 0
     split_blocked[art] = 0
     split_alpha_min[art] = 1.0e30
@@ -559,6 +579,270 @@ def block_time_of_impact_after_solve(
             split_fraction[art] = 0.0
             if partner >= 0:
                 split_fraction[partner] = 0.0
+
+
+def body_extents(model) -> np.ndarray:
+    """Return, per body, the largest distance of its shapes (local AABB corners plus surface margin) from its
+    center of mass, in the body frame; :data:`UNBOUNDED_EXTENT` for a body with a plane or an unbounded shape."""
+    extent = np.zeros(max(model.body_count, 1), dtype=np.float64)
+    if not model.shape_count:
+        return extent.astype(np.float32)
+    shape_body = model.shape_body.numpy()
+    shape_type = model.shape_type.numpy()
+    lower = model.shape_collision_aabb_lower.numpy().astype(np.float64)
+    upper = model.shape_collision_aabb_upper.numpy().astype(np.float64)
+    margin = model.shape_margin.numpy().astype(np.float64)
+    xform = model.shape_transform.numpy().astype(np.float64)
+    com = model.body_com.numpy().astype(np.float64)
+    corners = np.array([[i, j, k] for i in (0, 1) for j in (0, 1) for k in (0, 1)], dtype=np.float64)
+    for s in np.flatnonzero(shape_body >= 0):
+        b = int(shape_body[s])
+        if shape_type[s] == int(GeoType.PLANE) or not (np.all(np.isfinite(lower[s])) and np.all(np.isfinite(upper[s]))):
+            extent[b] = UNBOUNDED_EXTENT
+            continue
+        points = lower[s] + corners * (upper[s] - lower[s])
+        x, y, z, w = xform[s, 3:7]
+        rotation = np.array(
+            [
+                [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+            ]
+        )
+        points = points @ rotation.T + xform[s, :3]
+        reach = float(np.max(np.linalg.norm(points - com[b], axis=1))) + float(margin[s])
+        extent[b] = min(max(extent[b], reach), UNBOUNDED_EXTENT)
+    return extent.astype(np.float32)
+
+
+@wp.kernel
+def time_of_impact_displacement_bound(
+    bodies: FreeBodies,
+    root_body: wp.array[int],
+    body_q: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    body_extent: wp.array[float],
+    free_velocity: wp.array[float],
+    velocity: wp.array[float],
+    split_fraction: wp.array[float],
+    dt: float,
+    # outputs
+    displacement_bound: wp.array[float],
+    neighbour_blocked: wp.array[int],
+):
+    """Bound, per timed articulation, how far any point of its body ends from where the default law puts it.
+
+    The timed positions follow ``v_pos = v + alpha (v_free - v)``, so they differ from the default ones by the
+    integration of ``alpha (v_free - v)`` over the step. A point at distance ``r`` from the step-start origin moves
+    by at most ``alpha dt (|dv| + 2 |dw| r)``; the factor 2 covers the nonlinearity of the rotation update.
+    """
+    art = wp.tid()
+    neighbour_blocked[art] = 0
+    displacement_bound[art] = 0.0
+    alpha = split_fraction[art]
+    if alpha <= 0.0 or bodies.eligible[art] == 0:
+        return
+    d = bodies.dof_start[art]
+    dv = wp.vec3(
+        free_velocity[d + 0] - velocity[d + 0],
+        free_velocity[d + 1] - velocity[d + 1],
+        free_velocity[d + 2] - velocity[d + 2],
+    )
+    dw = wp.vec3(
+        free_velocity[d + 3] - velocity[d + 3],
+        free_velocity[d + 4] - velocity[d + 4],
+        free_velocity[d + 5] - velocity[d + 5],
+    )
+    body = root_body[art]
+    com = wp.transform_point(body_q[body], body_com[body])
+    radius = wp.length(com - bodies.origin[art]) + body_extent[body]
+    displacement_bound[art] = alpha * dt * (wp.length(dv) + 2.0 * wp.length(dw) * radius)
+
+
+@wp.func
+def _shape_world_transform(s: int, body: int, body_q: wp.array[wp.transform], shape_transform: wp.array[wp.transform]):
+    if body < 0:
+        return shape_transform[s]
+    return wp.transform_multiply(body_q[body], shape_transform[s])
+
+
+@wp.func
+def _shape_world_box(
+    s: int,
+    body: int,
+    body_q: wp.array[wp.transform],
+    shape_transform: wp.array[wp.transform],
+    shape_lower: wp.array[wp.vec3],
+    shape_upper: wp.array[wp.vec3],
+    shape_margin: wp.array[float],
+):
+    """Center and half extents of the world AABB of a shape at the pose ``body_q``, grown by its surface margin."""
+    xform = _shape_world_transform(s, body, body_q, shape_transform)
+    lower = shape_lower[s]
+    upper = shape_upper[s]
+    half_local = 0.5 * (upper - lower)
+    rotation = wp.quat_to_matrix(wp.transform_get_rotation(xform))
+    center = wp.transform_point(xform, 0.5 * (lower + upper))
+    half = wp.vec3(0.0)
+    for i in range(3):
+        h = float(0.0)
+        for j in range(3):
+            h += wp.abs(rotation[i, j]) * half_local[j]
+        half[i] = h + shape_margin[s]
+    return center, half
+
+
+@wp.func
+def _bounded_shape(s: int, shape_type: wp.array[int], shape_lower: wp.array[wp.vec3], shape_upper: wp.array[wp.vec3]):
+    if shape_type[s] == _PLANE:
+        return False
+    extent = shape_upper[s] - shape_lower[s]
+    return wp.isfinite(extent[0] + extent[1] + extent[2] + shape_lower[s][0] + shape_lower[s][1] + shape_lower[s][2])
+
+
+@wp.kernel
+def record_time_of_impact_shapes(
+    geo: ContactGeometry,
+    bodies: FreeBodies,
+    shape_body: wp.array[int],
+    contact_split: wp.array[int],
+    split_fraction: wp.array[float],
+    # outputs
+    impact_shape_min: wp.array[int],
+    impact_shape_max: wp.array[int],
+):
+    """Record, per timed articulation, the lowest and highest index of the ground shapes its timed impact hits."""
+    c = wp.tid()
+    if c >= geo.count[0] or contact_split[c] == 0:
+        return
+    _body_a, _body_b, resp_a, resp_b, _free_a, _free_b = _contact_sides(c, geo, bodies, shape_body)
+    if resp_a and not resp_b and geo.shape1[c] >= 0 and split_fraction[geo.art_a[c]] > 0.0:
+        wp.atomic_min(impact_shape_min, geo.art_a[c], geo.shape1[c])
+        wp.atomic_max(impact_shape_max, geo.art_a[c], geo.shape1[c])
+    if resp_b and not resp_a and geo.shape0[c] >= 0 and split_fraction[geo.art_b[c]] > 0.0:
+        wp.atomic_min(impact_shape_min, geo.art_b[c], geo.shape0[c])
+        wp.atomic_max(impact_shape_max, geo.art_b[c], geo.shape0[c])
+
+
+@wp.kernel
+def block_time_of_impact_neighbours(
+    bodies: FreeBodies,
+    shape_body: wp.array[int],
+    shape_world: wp.array[int],
+    shape_world_start: wp.array[int],
+    world_count: int,
+    shape_type: wp.array[int],
+    shape_flags: wp.array[int],
+    shape_transform: wp.array[wp.transform],
+    shape_lower: wp.array[wp.vec3],
+    shape_upper: wp.array[wp.vec3],
+    shape_margin: wp.array[float],
+    body_to_articulation: wp.array[int],
+    body_v_s: wp.array[wp.spatial_vector],
+    end_body_q: wp.array[wp.transform],
+    split_partner_min: wp.array[int],
+    impact_shape_min: wp.array[int],
+    impact_shape_max: wp.array[int],
+    displacement_bound: wp.array[float],
+    # outputs
+    neighbour_blocked: wp.array[int],
+):
+    """Block the timing of a body that could reach any other shape, whether or not a contact was reported.
+
+    ``end_body_q`` holds every body's end pose by the default law. Timing moves a body by at most its
+    ``displacement_bound`` from that pose (other timed bodies likewise; static and ground shapes do not move), so
+    it can only be brought into contact with a shape whose distance from it at the default end poses (AABBs grown
+    by the shape margins; a plane as a half-space) is at most the sum of the two bounds. Such a body keeps the
+    default law. Exempt are only what the body's timed impact is reported to hit: its timed impact partner (both
+    move with one fraction) or the ground shapes of its timed impact contacts, whose rows put the gap where the law
+    does. Shapes that do not collide with shapes are skipped.
+    """
+    s = wp.tid()
+    body = shape_body[s]
+    if body < 0 or (shape_flags[s] & _COLLIDE_SHAPES) == 0:
+        return
+    art = body_to_articulation[body]
+    if art < 0:
+        return
+    reach = displacement_bound[art]
+    if reach <= 0.0:
+        return
+    bounded = _bounded_shape(s, shape_type, shape_lower, shape_upper)
+    center = wp.vec3(0.0)
+    half = wp.vec3(0.0)
+    if bounded:
+        center, half = _shape_world_box(s, body, end_body_q, shape_transform, shape_lower, shape_upper, shape_margin)
+    world = shape_world[s]
+    first_start = int(0)
+    first_end = shape_world_start[world_count + 1]
+    second_start = int(0)
+    second_end = int(0)
+    if world >= 0:
+        first_start = shape_world_start[world]
+        first_end = shape_world_start[world + 1]
+        second_start = shape_world_start[world_count]
+        second_end = shape_world_start[world_count + 1]
+    partner = split_partner_min[art]
+    for k in range(2):
+        start = first_start
+        end = first_end
+        if k == 1:
+            start = second_start
+            end = second_end
+        for other in range(start, end):
+            other_body = shape_body[other]
+            if other_body == body or (shape_flags[other] & _COLLIDE_SHAPES) == 0:
+                continue
+            other_art = int(-1)
+            if other_body >= 0:
+                other_art = body_to_articulation[other_body]
+            if other_art >= 0 and other_art == art:
+                continue
+            other_reach = float(0.0)
+            if other_art >= 0:
+                other_reach = displacement_bound[other_art]
+                if other_reach > 0.0 and other_art == partner and split_partner_min[other_art] == art:
+                    continue
+            responding = other_art >= 0 and bodies.response_dof_count[other_art] > 0
+            ground = not responding and not _moving_body(other_body, other_art, body_v_s)
+            if ground and (other == impact_shape_min[art] or other == impact_shape_max[art]):
+                continue
+            close = True
+            if bounded and shape_type[other] == _PLANE:
+                # A plane bounds the half-space behind it: the distance of the AABB from its surface.
+                xform = _shape_world_transform(other, other_body, end_body_q, shape_transform)
+                n = wp.quat_rotate(wp.transform_get_rotation(xform), wp.vec3(0.0, 0.0, 1.0))
+                distance = wp.dot(n, center - wp.transform_get_translation(xform))
+                distance -= wp.abs(n[0]) * half[0] + wp.abs(n[1]) * half[1] + wp.abs(n[2]) * half[2]
+                close = distance - shape_margin[other] <= reach + other_reach
+            elif bounded and _bounded_shape(other, shape_type, shape_lower, shape_upper):
+                other_center, other_half = _shape_world_box(
+                    other, other_body, end_body_q, shape_transform, shape_lower, shape_upper, shape_margin
+                )
+                gap = wp.vec3(0.0)
+                for i in range(3):
+                    gap[i] = wp.max(wp.abs(other_center[i] - center[i]) - half[i] - other_half[i], 0.0)
+                close = wp.length(gap) <= reach + other_reach
+            if close:
+                neighbour_blocked[art] = 1
+                return
+
+
+@wp.kernel
+def untime_time_of_impact_neighbours(
+    neighbour_blocked: wp.array[int],
+    split_partner_min: wp.array[int],
+    # in/out
+    split_fraction: wp.array[float],
+):
+    """Return a blocked body, and its impact partner, to the default law's whole-step positions."""
+    art = wp.tid()
+    if neighbour_blocked[art] == 0:
+        return
+    split_fraction[art] = 0.0
+    partner = split_partner_min[art]
+    if partner >= 0:
+        split_fraction[partner] = 0.0
 
 
 @wp.kernel

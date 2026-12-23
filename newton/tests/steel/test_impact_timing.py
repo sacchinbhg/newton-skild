@@ -501,6 +501,142 @@ def test_time_of_impact_neighbours_timed_at_different_phases_keep_their_gap(test
     np.testing.assert_array_equal(ends[True].body_qd.numpy(), ends[False].body_qd.numpy())
 
 
+def _two_landing_boxes(device, spacing, box_gap, ground_gap):
+    """Two boxes sliding along +x side by side above the ground, at gaps of 9 mm and 1 mm, ``spacing`` apart."""
+    half = 0.05
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    box_cfg = _material(1.0, 1.0)
+    box_cfg.gap = box_gap
+    boxes = []
+    for k, height in enumerate((9.0e-3, 1.0e-3)):
+        box = builder.add_body(
+            xform=wp.transform(wp.vec3(k * (2.0 * half + spacing), 0.0, half + height), wp.quat_identity()),
+            mass=1.0,
+            inertia=_diagonal_inertia(1.0 / 6.0 * 4.0 * half * half),
+            lock_inertia=True,
+        )
+        builder.add_shape_box(box, hx=half, hy=half, hz=half, cfg=box_cfg)
+        boxes.append(box)
+    ground_cfg = _material(1.0, 1.0)
+    ground_cfg.gap = ground_gap
+    builder.add_ground_plane(cfg=ground_cfg)
+    return builder.finalize(device=device), boxes, half
+
+
+def _box_shapes(model, boxes):
+    shape_body = model.shape_body.numpy()
+    return [int(np.flatnonzero(shape_body == box)[0]) for box in boxes]
+
+
+def test_time_of_impact_neighbours_without_a_reported_contact_keep_their_gap(test, device):
+    """Keep two boxes timed at different phases apart when the collision pass reports no contact between them.
+
+    The boxes are 3 mm apart with a shape gap of 1 mm, so no side contact is reported: nothing in the step that
+    the contacts see brings them together. Timed alone, the trailing box would move 9 mm and the leading one 1 mm
+    along x (their friction stops them), which would end them 5 mm into each other. The guard must not need a
+    reported contact: the boxes are close enough for the timing to reach, so both keep the default law.
+    """
+    dt, spacing = 1.0e-2, 3.0e-3
+    model, boxes, half = _two_landing_boxes(device, spacing, 1.0e-3, 0.02)
+    joint_qd = np.zeros(12)
+    joint_qd[[0, 6]] = 1.0
+    joint_qd[[2, 8]] = -1.0
+    # Non-vacuity: the collision pass reports the ground contacts but none between the boxes.
+    state = model.state()
+    state.joint_qd.assign(joint_qd.astype(np.float32))
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    pipeline = newton.CollisionPipeline(model, broad_phase="nxn")
+    contacts = pipeline.contacts()
+    pipeline.collide(state, contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertGreater(count, 0)
+    pairs = {
+        frozenset((int(a), int(b)))
+        for a, b in zip(
+            contacts.rigid_contact_shape0.numpy()[:count], contacts.rigid_contact_shape1.numpy()[:count], strict=True
+        )
+    }
+    test.assertNotIn(frozenset(_box_shapes(model, boxes)), pairs)
+    ends = {timed: _run(model, joint_qd, timed, dt, iterations=64, run_to_run=True)[1] for timed in (False, True)}
+    for timed, end in ends.items():
+        q = end.body_q.numpy().astype(np.float64)
+        separation = q[boxes[1]][0] - q[boxes[0]][0] - 2.0 * half
+        test.assertAlmostEqual(separation, spacing, delta=1.0e-5, msg=f"timed={timed}: boxes pushed together")
+    np.testing.assert_array_equal(ends[True].body_q.numpy(), ends[False].body_q.numpy())
+    np.testing.assert_array_equal(ends[True].body_qd.numpy(), ends[False].body_qd.numpy())
+
+
+def test_time_of_impact_keeps_a_timed_box_off_an_unreported_static_wall(test, device):
+    """Keep a timed box out of a static wall that the collision pass reports no contact with.
+
+    The box slides at 1 m/s along +x toward the wall, 3 mm away, and lands from a gap of 9 mm; the shape gaps of
+    1 mm report no wall contact. Timed, its friction-stopped motion would carry it 9 mm along x, 6 mm into the wall.
+    The ground it lands on is what its impact hits, so only the wall untimes it; a wall-free scene stays timed.
+    """
+    dt, half, spacing = 1.0e-2, 0.05, 3.0e-3
+    joint_qd = np.array([1.0, 0.0, -1.0, 0.0, 0.0, 0.0])
+    for with_wall in (True, False):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        cfg = _material(1.0, 1.0)
+        cfg.gap = 1.0e-3
+        box = builder.add_body(
+            xform=wp.transform(wp.vec3(0.0, 0.0, half + 9.0e-3), wp.quat_identity()),
+            mass=1.0,
+            inertia=_diagonal_inertia(1.0 / 6.0 * 4.0 * half * half),
+            lock_inertia=True,
+        )
+        builder.add_shape_box(box, hx=half, hy=half, hz=half, cfg=cfg)
+        if with_wall:
+            wall = wp.transform(wp.vec3(half + spacing + 0.05, 0.0, 0.5), wp.quat_identity())
+            builder.add_shape_box(-1, xform=wall, hx=0.05, hy=0.5, hz=0.5, cfg=cfg)
+        ground_cfg = _material(1.0, 1.0)
+        ground_cfg.gap = 0.02
+        builder.add_ground_plane(cfg=ground_cfg)
+        model = builder.finalize(device=device)
+        label = f"with_wall={with_wall}"
+        if with_wall:
+            # Non-vacuity: the ground contacts are reported, the wall contact is not.
+            state = model.state()
+            state.joint_qd.assign(joint_qd.astype(np.float32))
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+            pipeline = newton.CollisionPipeline(model, broad_phase="nxn")
+            contacts = pipeline.contacts()
+            pipeline.collide(state, contacts)
+            count = int(contacts.rigid_contact_count.numpy()[0])
+            test.assertGreater(count, 0)
+            wall_shape = int(np.flatnonzero(model.shape_type.numpy() == int(newton.GeoType.BOX))[-1])
+            touched = set(contacts.rigid_contact_shape0.numpy()[:count]) | set(
+                contacts.rigid_contact_shape1.numpy()[:count]
+            )
+            test.assertNotIn(wall_shape, touched)
+        ends = {timed: _run(model, joint_qd, timed, dt, iterations=64, run_to_run=True)[1] for timed in (False, True)}
+        q_default = ends[False].body_q.numpy().astype(np.float64)
+        q_timed = ends[True].body_q.numpy().astype(np.float64)
+        if with_wall:
+            # The wall's face is at x = half + spacing, the box's at its center + half.
+            clearance = (half + spacing) - (q_timed[box][0] + half)
+            test.assertAlmostEqual(clearance, spacing, delta=1.0e-5, msg=f"{label}: box pushed into the wall")
+            np.testing.assert_array_equal(q_timed, q_default, err_msg=label)
+        else:
+            test.assertLess(q_timed[box][2], q_default[box][2] - 1.0e-3, label)
+
+
+def test_time_of_impact_times_neighbours_out_of_reach(test, device):
+    """Still time the same two landings when the boxes are too far apart for the timing to bring them together."""
+    dt, spacing = 1.0e-2, 0.5
+    model, boxes, _half = _two_landing_boxes(device, spacing, 1.0e-3, 0.02)
+    joint_qd = np.zeros(12)
+    joint_qd[[0, 6]] = 1.0
+    joint_qd[[2, 8]] = -1.0
+    ends = {timed: _run(model, joint_qd, timed, dt, iterations=64, run_to_run=True)[1] for timed in (False, True)}
+    q_default = ends[False].body_q.numpy().astype(np.float64)
+    q_timed = ends[True].body_q.numpy().astype(np.float64)
+    for box in boxes:
+        test.assertFalse(np.array_equal(q_timed[box], q_default[box]), f"box {box} was not timed")
+    # Each box ends lower than by the default law, which ends (1 + e) phi farther out.
+    test.assertLess(q_timed[boxes[0]][2], q_default[boxes[0]][2] - 1.0e-3)
+
+
 def test_time_of_impact_cuda_graph_replay_matches_eager(test, device):
     """Replay a captured timed step over several bounces bit for bit like eager stepping."""
     dt, steps = 1.0 / 120.0, 120
@@ -560,6 +696,9 @@ for _fn in (
     test_time_of_impact_elastic_bounces_stay_on_the_exact_bounce_without_double_bounces,
     test_time_of_impact_leaves_impacts_on_moving_kinematic_bodies_on_the_default_law,
     test_time_of_impact_neighbours_timed_at_different_phases_keep_their_gap,
+    test_time_of_impact_neighbours_without_a_reported_contact_keep_their_gap,
+    test_time_of_impact_times_neighbours_out_of_reach,
+    test_time_of_impact_keeps_a_timed_box_off_an_unreported_static_wall,
 ):
     add_function_test(TestSteelImpactTiming, _fn.__name__, _fn, devices=get_test_devices())
 add_function_test(
