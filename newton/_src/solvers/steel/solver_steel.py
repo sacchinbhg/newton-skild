@@ -23634,7 +23634,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._momentum_delta,
                 self._propagation_max_constraints,
                 *(
-                    []
+                    [None, None, 0, True]
                     if self._ordered_rows
                     else [
                         self._propagation_row_contact,
