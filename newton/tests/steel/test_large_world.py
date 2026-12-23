@@ -1469,6 +1469,37 @@ class TestSteelLocalD6(unittest.TestCase):
 
 
 class TestSteelRuntimeMembership(unittest.TestCase):
+    def test_activity_compact_history(self):
+        """Removal clears the full slot map and only the stored patch rows."""
+        b = newton.ModelBuilder()
+        b.add_shape_sphere(b.add_body(), radius=0.1)
+        m = b.finalize(device="cpu")
+        newton.CollisionPipeline(m, rigid_contact_max=4096, contact_matching="latest")
+        solver = SolverSteel(
+            m,
+            contact_warmstart=True,
+            friction_anchor_beta=0.1,
+            friction_history_compact=True,
+            friction_locations_max=32,
+        )
+        previous = solver._friction_patches.previous
+        previous.valid.fill_(1)
+        previous.body_a.zero_()
+        solver._ws_prev_dense_slot.fill_(3)
+        active = wp.zeros(1, dtype=wp.bool, device=m.device)
+        launch = wp.launch
+
+        def checked(kernel, *args, **kwargs):
+            if any(a is previous.valid for a in kwargs.get("inputs", ())):
+                self.assertEqual(kwargs["dim"], previous.valid.shape[0])
+            return launch(kernel, *args, **kwargs)
+
+        state = m.state()
+        with patch.object(wp, "launch", checked):
+            solver.set_articulation_activity(state, active)
+        np.testing.assert_array_equal(previous.valid.numpy(), 0)
+        np.testing.assert_array_equal(solver._ws_prev_dense_slot.numpy(), -1)
+
     def test_reinsert_refreshes_only_the_returning_tree(self):
         """Rebuild the inserted tree at its assigned pose while its neighbor stays on cadence."""
         for device in ("cpu", "cuda:0") if wp.get_cuda_device_count() else ("cpu",):

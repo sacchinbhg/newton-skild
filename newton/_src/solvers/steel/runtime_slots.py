@@ -71,22 +71,27 @@ def _discard_contacts(
     dense: wp.array[int],
     free: wp.array[int],
     propagation: wp.array[int],
+):
+    """Cut the links to old rows without touching unrelated contacts or the step clock."""
+    i = wp.tid()
+    # These endpoints and slot maps still refer to the last solved contact set.
+    a = art_a[i]
+    b = art_b[i]
+    if (a >= 0 and active[a] == 0) or (b >= 0 and active[b] == 0):
+        dense[i] = -1
+        free[i] = -1
+        propagation[i] = -1
+
+
+@wp.kernel
+def _discard_patches(
     bodies: wp.array[int],
     patch_a: wp.array[int],
     patch_b: wp.array[int],
     valid: wp.array[int],
 ):
-    """Cut the links to old rows without touching unrelated contacts or the step clock."""
     i = wp.tid()
-    if dense:
-        # These endpoints and slot maps still refer to the last solved contact set.
-        a = art_a[i]
-        b = art_b[i]
-        if (a >= 0 and active[a] == 0) or (b >= 0 and active[b] == 0):
-            dense[i] = -1
-            free[i] = -1
-            propagation[i] = -1
-    if valid and valid[i] != 0:
+    if valid[i] != 0:
         x = patch_a[i]
         y = patch_b[i]
         if (x >= 0 and bodies[x] == 0) or (y >= 0 and bodies[y] == 0):
@@ -135,9 +140,7 @@ def apply_membership(solver, state, active):
         ],
         device=m.device,
     )
-    warm = solver._contact_warmstart
-    patches = solver._friction_patches.previous if solver._friction_anchors_enabled else None
-    if warm or patches is not None:
+    if solver._contact_warmstart:
         wp.launch(
             _discard_contacts,
             dim=solver._max_contacts_alloc,
@@ -145,14 +148,19 @@ def apply_membership(solver, state, active):
                 solver._slot_arts,
                 solver._contact_art_a,
                 solver._contact_art_b,
-                solver._ws_prev_dense_slot if warm else None,
-                solver._ws_prev_mf_slot if warm else None,
-                solver._ws_prev_propagation_slot if warm else None,
-                solver._slot_bodies,
-                patches.body_a if patches is not None else None,
-                patches.body_b if patches is not None else None,
-                patches.valid if patches is not None else None,
+                solver._ws_prev_dense_slot,
+                solver._ws_prev_mf_slot,
+                solver._ws_prev_propagation_slot,
             ],
+            device=m.device,
+        )
+    if solver._friction_anchors_enabled:
+        patches = solver._friction_patches
+        previous = patches.previous
+        wp.launch(
+            _discard_patches,
+            dim=patches._active_capacity if patches._vmm_enabled else previous.valid.shape[0],
+            inputs=[solver._slot_bodies, previous.body_a, previous.body_b, previous.valid],
             device=m.device,
         )
     if solver._local_joints is not None:
