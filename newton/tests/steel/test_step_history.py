@@ -777,6 +777,87 @@ def test_world_source_swaps_worlds(test, device):
             np.testing.assert_array_equal(values, want[name])
 
 
+def test_world_source_moves_limit_coordinates(test, device):
+    """Swapped worlds driven into their joint limits replay each other: the limit rows name the target's coordinates."""
+    model = _contact_scene(device, BRANCH_WORLDS)
+    rows = _state_rows(model)
+    options, pipeline_options, _scene = CONTACT_CONFIGS["sticky_report"]
+    # Targets past the +-0.6 rad limits, so the limit rows act on every step.
+    swapped = [SOURCE_TARGET, -1.2, 1.2, OTHER_TARGET]
+    reference = _Sim(model, options, pipeline_options)
+    _set_arm_targets(reference, swapped)
+    reference.run(24)
+    expected = _outputs(reference, 8)
+
+    sim = _Sim(model, options, pipeline_options)
+    _set_arm_targets(sim, [SOURCE_TARGET, 1.2, -1.2, OTHER_TARGET])
+    sim.run(24)
+    history = sim.solver.step_history(sim.pipeline)
+    test.assertIn("membership.limit_q_index", history.buffer_names)
+    sim.solver.save_step_history(history, state=sim.state_in)
+    for name, array in _state_arrays(sim.state_in).items():
+        values = array.numpy()
+        one, two = values[rows[name] == 1].copy(), values[rows[name] == 2].copy()
+        values[rows[name] == 1], values[rows[name] == 2] = two, one
+        array.assign(values)
+    sim.solver.restore_step_history(history, state=sim.state_in, world_source=np.array([-1, 2, 1, -1]))
+    np.testing.assert_array_equal(sim.solver._slot_limit_q_index.numpy(), sim.solver._joint_limit_q_index.numpy())
+    _set_arm_targets(sim, swapped)
+    for want, got in zip(expected, _outputs(sim, 8), strict=True):
+        for name, values in got.items():
+            np.testing.assert_array_equal(values, want[name])
+
+
+def test_world_source_moves_local_joint_bodies(test, device):
+    """A world branched from another keeps its standalone D6 joints on its own bodies, and the source stays put."""
+    env = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for _ in range(3):
+        env.add_shape_sphere(env.add_body(), radius=0.1)
+    env.add_joint_d6(0, 1, collision_filter_parent=False)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.replicate(env, 3)
+    model = builder.finalize(device=device)
+    body_world = model.body_world.numpy()
+
+    def run(branch, steps=8, warmup=12):
+        solver = SolverSteel(
+            model, local_d6="ordered", articulated_contact_response="propagation", friction_anchor_beta=0.0
+        )
+        states = [model.state(), model.state()]
+        newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+
+        def step(tick, per_world):
+            forces = np.zeros((model.body_count, 6), dtype=np.float32)
+            for world, (fx, fy) in enumerate(per_world):
+                first = np.flatnonzero(body_world == world)
+                forces[first[0], 0], forces[first[2], 1] = fx, fy
+            states[tick % 2].body_f.assign(forces)
+            solver.step(states[tick % 2], states[(tick + 1) % 2], None, None, DT)
+
+        source, other = (1.0, 0.3), (-0.7, 0.2)
+        # The reference gives world 2 world 0's forces from the start.
+        for tick in range(warmup):
+            step(tick, [source, (0.4, -0.6), source if branch is None else other])
+        if branch is not None:
+            history = solver.step_history()
+            solver.save_step_history(history)
+            rows = _state_rows(model)
+            _copy_world_rows(states[warmup % 2], 0, 2, rows)
+            solver.restore_step_history(history, world_source=np.array(branch))
+            local = solver._local_joints
+            np.testing.assert_array_equal(local.parents.numpy(), model.joint_parent.numpy())
+            np.testing.assert_array_equal(local.children.numpy(), model.joint_child.numpy())
+        outputs = []
+        for tick in range(warmup, warmup + steps):
+            step(tick, [source, (0.4, -0.6), source])
+            outputs.append(_read_state(states[(tick + 1) % 2]))
+        return outputs
+
+    for want, got in zip(run(None), run([-1, -1, 0]), strict=True):
+        for name, values in got.items():
+            np.testing.assert_array_equal(values, want[name])
+
+
 def test_world_source_under_graph_capture(test, device):
     """A branch replays exactly with the steps, and the restore itself, captured in CUDA graphs.
 
@@ -1494,6 +1575,8 @@ for _fn in (
     test_masked_restore_maps_global_closures,
     test_world_source_branches_like_replay,
     test_world_source_swaps_worlds,
+    test_world_source_moves_limit_coordinates,
+    test_world_source_moves_local_joint_bodies,
     test_world_source_restores_contact_history_of_selected_worlds,
     test_world_source_rejects_unsplittable_history,
     test_world_source_rejects_contact_overflow,

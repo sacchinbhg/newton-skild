@@ -1,0 +1,1 @@
+Fix per-world `SolverSteel` history restores with joint and local rows, friction anchors and joint limits. Restoring from a different world now maps joint coordinates and local joint bodies to the destination world.

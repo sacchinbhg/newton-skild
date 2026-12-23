@@ -99,6 +99,8 @@ class WorldLayout:
         self.shape = _Ranks(model.shape_world.numpy(), self.world_count, device)
         self.body = _Ranks(model.body_world.numpy(), self.world_count, device)
         self.shape_body = model.shape_body.numpy()
+        # Articulations by world, for the contact rows' articulation ids (warm_start.contact_art_a/b).
+        self.articulation = _Ranks(model.articulation_world.numpy(), self.world_count, device)
         # Row kinds of the history's world-local buffers, plus world rows; no reference to the solver is kept.
         self._kinds = {kind: _Ranks(_kind_worlds(solver, kind), self.world_count, device) for kind in {*kinds, "world"}}
         self.signature = self._signatures()
@@ -184,12 +186,14 @@ def _words(array: wp.array, words: int) -> wp.array:
 
 
 # What the gather does to a contact row after moving it (see _gather_rows).
-_OP_COPY, _OP_KEYS, _OP_BODY, _OP_SHAPE, _OP_OWNER, _OP_VALID = range(6)
+_OP_COPY, _OP_KEYS, _OP_BODY, _OP_SHAPE, _OP_OWNER, _OP_VALID, _OP_ARTICULATION = range(7)
 
 
 def _gather_op(name: str) -> int:
     if name == "contact_matcher.prev_sorted_keys":
         return _OP_KEYS
+    if name in ("warm_start.contact_art_a", "warm_start.contact_art_b"):
+        return _OP_ARTICULATION
     if name.startswith(_PATCH_FRAMES):
         suffix = name.rsplit(".", 1)[1]
         if suffix in ("body_a", "body_b"):
@@ -212,6 +216,7 @@ class WorldMerge:
         # [merged contact count, merge status, kept count, empty live tags]
         self.status = self._buffer("status", 4, fill=0)
         self._world_copies = []
+        self._world_moves = []
         # Entries naming no world (or past world_count) keep the live history.
         self.source = self._buffer("source", layout.world_count)
         wp.launch(
@@ -275,15 +280,34 @@ class WorldMerge:
             array.fill_(fill)
         return array
 
-    def copy_world_rows(self, saved: wp.array, live: wp.array, ranks: _Ranks) -> None:
-        """Queue ``live[i] = saved[j]`` for each live row ``i`` of a target world, ``j`` its source world's row."""
+    def copy_world_rows(self, saved: wp.array, live: wp.array, ranks: _Ranks, values: _Ranks | None = None) -> None:
+        """Queue ``live[i] = saved[j]`` for each live row ``i`` of a target world, ``j`` its source world's row.
+
+        With ``values``, the buffer holds global indices of those entities: each copied one moves to the target's.
+        """
         rows = min(live.shape[0], ranks.world.shape[0])
         if rows:
             self._world_copies.append((saved, live, rows, ranks))
+            if values is not None:
+                if live.dtype != wp.int32 or live.ndim != 1:
+                    raise AssertionError("entity values must be one int32 per row")
+                self._world_moves.append((live, rows, ranks, values))
 
     def flush_world_rows(self) -> None:
-        """Copy every queued world-row buffer in one launch."""
+        """Copy every queued world-row buffer in one launch, then move the copied entity indices."""
         copies, self._world_copies = self._world_copies, []
+        moves, self._world_moves = self._world_moves, []
+        self._flush_copies(copies)
+        for live, rows, ranks, values in moves:
+            wp.launch(
+                _move_row_values,
+                dim=rows,
+                inputs=[ranks.arrays[0], self.source, self.layout.world_count, self.status, *values.arrays],
+                outputs=[live],
+                device=self.device,
+            )
+
+    def _flush_copies(self, copies) -> None:
         if not copies:
             return
         entries = []
@@ -522,7 +546,8 @@ class WorldMerge:
             for prefix in _PATCH_FRAMES:
                 self._rebuild_patch_order(prefix)
             # Rows past the merged count hold bytes of other frames; the next build resets them.
-            self.patches._clean_from.fill_(self.patches._active_capacity)
+            self.patches._current_extent.fill_(self.patches._active_capacity)
+            self.patches._previous_extent.fill_(self.patches._active_capacity)
 
     def adopt_saved_tags(self) -> None:
         """Take the saved frame tags if a live one names no frame (see the module docstring); after every write."""
@@ -570,6 +595,7 @@ class WorldMerge:
                 self.status,
                 *layout.body.arrays,
                 *layout.shape.arrays,
+                *layout.articulation.arrays,
             ],
             device=self.device,
         )
@@ -644,6 +670,28 @@ def _move_entity(
     if world[entity] >= start.shape[0] - 1:
         return entity
     return order[start[target] + rank[entity]]
+
+
+@wp.kernel(enable_backward=False)
+def _move_row_values(
+    row_world: wp.array[wp.int32],
+    source: wp.array[wp.int32],
+    world_count: int,
+    status: wp.array[wp.int32],
+    world: wp.array[wp.int32],
+    rank: wp.array[wp.int32],
+    order: wp.array[wp.int32],
+    start: wp.array[wp.int32],
+    values: wp.array[wp.int32],
+):
+    """A target world's copied row names its source's entity by global index; name the target's of that rank."""
+    i = wp.tid()
+    if _merge_failed(status):
+        return
+    w = row_world[i]
+    if w >= world_count or source[w] < 0:
+        return
+    values[i] = _move_entity(values[i], w, world, rank, order, start)
 
 
 @wp.kernel(enable_backward=False)
@@ -1088,6 +1136,10 @@ def _gather_rows(
     shape_rank: wp.array[wp.int32],
     shape_order: wp.array[wp.int32],
     shape_start: wp.array[wp.int32],
+    art_world: wp.array[wp.int32],
+    art_rank: wp.array[wp.int32],
+    art_order: wp.array[wp.int32],
+    art_start: wp.array[wp.int32],
 ):
     """Merged row ``j`` of buffer ``f`` into scratch: its entry's live or saved row, ids and owners moved.
 
@@ -1119,6 +1171,8 @@ def _gather_rows(
         value[0] = _move_entity(value[0], entry_target[e], body_world, body_rank, body_order, body_start)
     elif o == 3 and moved:
         value[0] = _move_entity(value[0], entry_target[e], shape_world, shape_rank, shape_order, shape_start)
+    elif o == 6 and moved:
+        value[0] = _move_entity(value[0], entry_target[e], art_world, art_rank, art_order, art_start)
     elif o == 4:
         # A patch row's owner names a row of its own frame and world; move it to that row's merged place.
         owner = value[0]
