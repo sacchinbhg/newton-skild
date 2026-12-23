@@ -1130,6 +1130,7 @@ class TestSteelLocalD6(unittest.TestCase):
                 articulated_contact_response="propagation",
                 local_d6="ordered",
                 local_d6_warmstart_decay=decay,
+                nesterov_momentum=False,
                 contact_warmstart=True,
                 substeps=4,
                 iterations=iterations,

@@ -3689,19 +3689,20 @@ def test_colored_contact_order_changes_the_result_no_more_than_on_immediate(test
 
 def test_colored_serial_tail_hosts_the_group_after_its_members(test, device):
     """Solve a group whose members overflow a two-color cap in the serial tail, host last, on each variant."""
-    for initial_spin in (1.0, 10.0):
-        uncapped, reference, *_ = fixture(0.01, device=device, spin=initial_spin, **_COLORED_TORSION)
+    for initial_spin, momentum in ((10.0, False), (1.0, True), (10.0, True)):
+        options = dict(_COLORED_TORSION, nesterov_momentum=momentum)
+        uncapped, reference, *_ = fixture(0.01, device=device, spin=initial_spin, **options)
         reference_spin = next(iter(_propagation_torsion_rows(reference)))
         expected = float(reference._propagation_impulses.numpy()[0, reference_spin])
         if initial_spin == 1.0:
             # Sliding can consume the whole torsion budget at the higher speed.
             test.assertGreater(abs(expected), 1.0e-6)
         for variant in ("packed", "block"):
-            with test.subTest(variant=variant, initial_spin=initial_spin):
+            with test.subTest(variant=variant, initial_spin=initial_spin, momentum=momentum):
                 with patch.object(solver_steel, "PROPAGATION_COLOR_TAIL", 2):
                     with _colored_variant(variant):
                         _, solver, model, state, contacts = fixture(
-                            0.01, device=device, spin=initial_spin, step=False, **_COLORED_TORSION
+                            0.01, device=device, spin=initial_spin, step=False, **options
                         )
                     output = model.state()
                     solver.step(state, output, model.control(), contacts, 0.0025)
@@ -3717,7 +3718,10 @@ def test_colored_serial_tail_hosts_the_group_after_its_members(test, device):
                 test.assertEqual(spin, _spare_rows(solver, count)[host])
                 # The tail solves its units in slot order, which places the host's rows after its members'.
                 test.assertEqual(int(slots[host]), max(int(slots[c]) for c in tail))
-                test.assertAlmostEqual(float(solver._propagation_impulses.numpy()[0, spin]), expected, delta=1.0e-7)
+                actual = float(solver._propagation_impulses.numpy()[0, spin])
+                if not momentum:
+                    test.assertNotEqual(actual, 0.0)
+                test.assertAlmostEqual(actual, expected, delta=1.0e-7)
                 np.testing.assert_allclose(output.body_qd.numpy(), uncapped["body_qd"], rtol=0.0, atol=1.0e-5)
 
 

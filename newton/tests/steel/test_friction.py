@@ -247,9 +247,10 @@ class TestSteelFrictionAnchors(unittest.TestCase):
 
     def test_anchors_stop_tangential_drift_of_a_held_box(self):
         """Bound tangential drift in a tilted pinch while leaving flat-jaw behavior unaffected."""
-        for momentum in (False, True):
-            with self.subTest(momentum=momentum):
-                self._check_anchor_drift(momentum)
+        self._check_anchor_drift(momentum=False)
+
+    def test_anchors_stop_tangential_drift_with_momentum(self):
+        self._check_anchor_drift(momentum=True)
 
     def _check_anchor_drift(self, momentum):
         squeeze = functools.partial(_run_squeeze, nesterov_momentum=momentum)
