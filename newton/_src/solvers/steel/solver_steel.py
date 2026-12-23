@@ -46,10 +46,10 @@ from ...sim.articulation import (
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
 from ...utils.deprecation import warn_deprecation
 from ..constraint_schedule import WorldRowSchedule, can_capture_condition, launch_color_passes, wide_color_blocks
-from ..grid_coloring import GridColoring, IslandColors
 from ..contact_gather import _find_body_ranges, gather_contact_side_wrenches
 from ..coupled.interface import CouplingInterface
 from ..coupled.model_view import ModelView
+from ..grid_coloring import GridColoring, IslandColors
 from ..solver import SolverBase
 from . import (
     blocked_cholesky,
@@ -130,9 +130,6 @@ from .implicit_velocity import (
     store_velocity_derivative_correction,
 )
 from .kernels import (
-    accumulate_temporal_velocity,
-    advance_temporal_contacts,
-    apply_temporal_restitution,
     _OVERFLOW_CAUSE_CONTACT_VIEW,
     _OVERFLOW_CAUSE_CONTACTS,
     _OVERFLOW_CAUSE_COUNT,
@@ -176,10 +173,10 @@ from .kernels import (
     PGS_LOCAL_SOLVE_OWNER_PAIR_RESIDUAL,
     PGS_LOCAL_SOLVE_OWNER_SINGLE,
     PREELIM_MAX_ROWS,
-    PROPAGATION_GRID_MIN_ROWS,
     PROPAGATION_COLOR_TAIL,
     PROPAGATION_CONTACT_RESPONSE_BLOCKS,
     PROPAGATION_CONTACT_UNIT_BLOCKS,
+    PROPAGATION_GRID_MIN_ROWS,
     PROPAGATION_UNIT_META,
     PROPAGATION_UNIT_RING,
     ROW_SLOTS_ATOMIC,
@@ -208,9 +205,11 @@ from .kernels import (
     accumulate_propagation_warmstart_body_impulses_ordered,
     accumulate_row_watermarks,
     accumulate_sparse_diagonal_response_diag,
+    accumulate_temporal_velocity,
     accumulate_torsion_wrenches_from_impulses,
     add_torsion_couples_to_contact_f,
     advance_propagation_connect_counter,
+    advance_temporal_contacts,
     advance_world_contact_counters,
     allocate_connect_slots,
     allocate_joint_velocity_limit_slots,
@@ -224,6 +223,7 @@ from .kernels import (
     apply_free_root_velocity_corrections,
     apply_mf_warmstart_impulses,
     apply_sparse_diagonal_contact_restitution,
+    apply_temporal_restitution,
     apply_world_contact_restitution,
     apply_world_impulses_to_velocity,
     assign_world_contact_slots,
@@ -268,8 +268,6 @@ from .kernels import (
     compute_propagation_effective_mass_and_rhs,
     compute_propagation_tree_body_response_for_size,
     compute_propagation_velocity_rhs,
-    distribute_free_load,
-    finish_temporal_impulses,
     compute_spatial_inertia,
     compute_velocity_predictor,
     compute_world_contact_velocity_bias,
@@ -281,6 +279,7 @@ from .kernels import (
     detect_coupled_mimic_rows,
     diag_from_JY_par_art,
     diag_from_JY_world,
+    distribute_free_load,
     eval_body_relative_poses,
     eval_body_relative_poses_shared,
     eval_joint_friction_load,
@@ -298,6 +297,7 @@ from .kernels import (
     finalize_world_constraint_counts,
     find_contact_family_segments,
     find_shared_model_mismatch,
+    finish_temporal_impulses,
     flag_invalid_joint_friction,
     flatten_propagation_joint_S,
     flush_propagation_free_body_qd_to_vout,
@@ -355,8 +355,8 @@ from .kernels import (
     refine_same_articulation_propagation_rows_paths,
     refresh_masked_body_inertia,
     refresh_propagation_free_body_qd_from_vout,
-    refresh_split_contacts,
     refresh_propagation_tree_body_qd_for_size,
+    refresh_split_contacts,
     remove_free_root_transport_from_qdd,
     reserve_propagation_connect_rows,
     reserve_propagation_connect_rows_ordered,
