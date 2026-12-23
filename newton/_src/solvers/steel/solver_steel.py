@@ -390,6 +390,7 @@ from .kernels import (
     vmm_record_mf_overflow,
     vmm_reduce_mf_demand,
     vmm_reduce_pair_demand,
+    warmstart_free_pairs,
     warp_momentum,
     zero_unattached_parent_wrenches,
 )
@@ -22830,6 +22831,27 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _apply_propagation_warmstart_velocity(self, impulses: wp.array | None = None) -> None:
         """Install the velocity of the propagation ``impulses`` into the twists and ``v_out``."""
         self._snapshot_propagation_cache_twists()
+        if self._split_tail is not None and self._friction_anchors_enabled:
+            wp.launch(
+                warmstart_free_pairs,
+                dim=(self._grid_coloring.capacity, 6),
+                inputs=[
+                    self._propagation_constraint_count,
+                    self._propagation_body_a,
+                    self._propagation_body_b,
+                    self._propagation_MiJt_a,
+                    self._propagation_MiJt_b,
+                    self._propagation_impulses if impulses is None else impulses,
+                    self._color_world_offsets,
+                    self._color_world_row_order,
+                    self._split_tail.first,
+                    None,
+                ],
+                outputs=[self._propagation_body_qd],
+                device=self.model.device,
+            )
+            self._propagation_propagate_impulses()
+            return
         inputs = [
             self._propagation_constraint_count,
             self._propagation_body_a,

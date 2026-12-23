@@ -14814,6 +14814,51 @@ def compute_propagation_velocity_rhs(
         propagation_rhs[world, i] = bias - target_velocity
 
 
+@wp.kernel(enable_backward=False)
+def warmstart_free_pairs(
+    count: wp.array[int],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    ma: wp.array3d[float],
+    mb: wp.array3d[float],
+    impulses: wp.array2d[float],
+    offsets: wp.array[int],
+    starts: wp.array[int],
+    first_split: int,
+    degree: wp.array[int],
+    velocity: wp.array2d[float],
+):
+    """Accumulate each grouped pair once per twist component before splitting mass."""
+    pair, k = wp.tid()
+    pairs = offsets[offsets.shape[0] - 1]
+    if pair >= pairs:
+        return
+    first = starts[pair]
+    end = wp.min(count[0], impulses.shape[1])
+    if first >= end:
+        return
+    if pair + 1 < pairs:
+        end = wp.min(end, starts[pair + 1])
+    a = body_a[0, first]
+    b = body_b[0, first]
+    va = float(0.0)
+    vb = float(0.0)
+    for row in range(first, end):
+        impulse = impulses[0, row]
+        va += ma[0, row, k] * impulse
+        vb += mb[0, row, k] * impulse
+    # The cached response already includes the split. Warm starts use physical mass.
+    if degree and pair >= offsets[first_split]:
+        if a >= 0:
+            va /= float(degree[a])
+        if b >= 0:
+            vb /= float(degree[b])
+    if a >= 0:
+        wp.atomic_add(velocity, a, k, va)
+    if b >= 0:
+        wp.atomic_add(velocity, b, k, vb)
+
+
 @wp.kernel
 def accumulate_propagation_warmstart_body_impulses(
     propagation_constraint_count: wp.array[int],
