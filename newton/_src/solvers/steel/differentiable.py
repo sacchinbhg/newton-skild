@@ -1323,7 +1323,7 @@ class DifferentiableStep:
         from .solver_steel import (  # noqa: PLC0415
             _CONTACT_BUILD_THREAD_CAP,
             _ROW_SLOT_UNBOUNDED,
-            _clear_dense_row_state,
+            _clear_row_allocation,
             _finalize_constraint_status,
         )
 
@@ -1354,24 +1354,28 @@ class DifferentiableStep:
         ):
             wp.copy(dst, src)
         threads = min(c.capacity, _CONTACT_BUILD_THREAD_CAP)
-        self.status.cross_world_contacts.zero_()
 
         # Topology: integer bookkeeping, frozen for the derivative and kept off the tape.
         wp.launch(
-            _clear_dense_row_state,
+            _clear_row_allocation,
             dim=solver._world_count,
-            inputs=[c.slot_counter, c.dense_world_flag, self.status.row_dropped_all],
+            outputs=[
+                c.slot_counter,
+                c.dense_world_flag,
+                self.status.row_dropped_all,
+                self.status.dense_first_rejected_slot,
+                c.mf_slot_counter,
+                c.mf_first_rejected,
+                c.propagation_slot_counter,
+                c.propagation_first_rejected,
+                self.status.cross_world_contacts,
+            ],
             device=device,
             record_tape=False,
         )
-        self.status.dense_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
         # Free-body contacts reserve matrix-free slots first and take dense rows after the articulated ones,
         # the order in which the matrix-free kernel sweeps the two families.
         free_rows = int(solver._has_free_rigid_bodies)
-        c.mf_slot_counter.zero_()
-        c.mf_first_rejected.fill_(_ROW_SLOT_UNBOUNDED)
-        c.propagation_slot_counter.zero_()
-        c.propagation_first_rejected.fill_(_ROW_SLOT_UNBOUNDED)
         ordered = int(solver._ordered_rows)
         rows = c.rows
         for size in solver._size_groups:
@@ -4232,6 +4236,7 @@ class DifferentiableStep:
                     model.joint_target_ke,
                     model.joint_target_kd,
                     solver._art_to_world,
+                    solver._constraint_art_active,
                     c.max_rows,
                 ],
                 outputs=[c.drive_slot, c.slot_counter, mode, solver._row_cursor],
@@ -4780,6 +4785,7 @@ class DifferentiableStep:
                     model.body_flags,
                     b.body_q,
                     model.body_com,
+                    None,
                     model.body_mass,
                     model.body_inertia,
                     b.articulation_origin,
@@ -5105,6 +5111,8 @@ class DifferentiableStep:
                 model.shape_body,
                 b.body_q,
                 b.body_v_s,
+                None if contacts is None else contacts.rigid_contact_surface_velocity,
+                solver._contact_surface_normal_velocity,
                 solver._prescribed_articulation,
                 b.articulation_origin,
                 solver._shape_restitution,
@@ -7254,6 +7262,8 @@ def _dense_contact_rows(
     shape_body: wp.array[int],
     body_q: wp.array[wp.transform],
     body_v_s: wp.array[wp.spatial_vector],
+    contact_surface_velocity: wp.array[wp.vec3],
+    contact_surface_normal_velocity: bool,
     prescribed_articulation: wp.array[int],
     articulation_origin: wp.array[wp.vec3],
     shape_material_restitution: wp.array[float],
@@ -7295,6 +7305,9 @@ def _dense_contact_rows(
             restitution = mixed_contact_restitution(
                 shape0[c], shape1[c], shape_material_restitution, restitution_combine
             )
+            normal_target = (
+                surface_contact_target(contact_surface_velocity, c, normal) if contact_surface_normal_velocity else 0.0
+            )
             row_rebound_velocity[world, slot] = contact_rebound_velocity(
                 restitution,
                 body_a,
@@ -7307,12 +7320,13 @@ def _dense_contact_rows(
                 articulation_origin,
                 body_v_s,
                 restitution_velocity_threshold,
+                normal_target,
             )
             row_max_depenetration[world, slot] = contact_max_depenetration_velocity(
                 body_a, body_b, max_depenetration_velocity
             )
             row_phi[world, slot] = wp.dot(normal, point_a - point_b)
-            row_target_velocity[world, slot] = prescribed_relative_contact_target(
+            row_target_velocity[world, slot] = normal_target + prescribed_relative_contact_target(
                 body_a,
                 contact_art_a[c],
                 body_b,
