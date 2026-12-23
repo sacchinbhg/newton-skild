@@ -2134,6 +2134,28 @@ def eval_rigid_fk_kinematics_shared(
     valid_out[index] = 1
 
 
+@wp.func
+def _world_joint_translation(X_pj: wp.transform, X_j: wp.transform):
+    """Return a world joint pivot and the translation lost when rounding to float32."""
+    frame_t = wp.transform_get_translation(X_pj)
+    move_t = wp.quat_rotate(wp.transform_get_rotation(X_pj), wp.transform_get_translation(X_j))
+    ref_t = frame_t + move_t
+    # Two-sum: frame_t + move_t == ref_t + residual exactly, so a small joint translation that the
+    # rounded reference loses far from the origin stays in the offsets.
+    move_rounded = ref_t - frame_t
+    residual = (frame_t - (ref_t - move_rounded)) + (move_t - move_rounded)
+    return ref_t, residual
+
+
+@wp.func
+def _relative_joint_transform(parent: int, X_wpj: wp.transform, X_j: wp.transform, ref_t: wp.vec3):
+    if parent < 0:
+        # Combine the two world translations before subtracting the nearby reference.
+        pivot, error = _world_joint_translation(X_wpj, X_j)
+        return wp.transform((pivot - ref_t) + error, wp.transform_get_rotation(X_wpj) * wp.transform_get_rotation(X_j))
+    return X_wpj * X_j
+
+
 @wp.kernel(module=_KINEMATICS_KERNEL_MODULE, enable_backward=False)
 def eval_body_relative_poses_shared(
     template_joint_count: int,
@@ -2183,11 +2205,7 @@ def eval_body_relative_poses_shared(
     )
     X_pj = joint_X_p[joint_base]
     X_cinv = wp.transform_inverse(joint_X_c[source_joint])
-    frame_t = wp.transform_get_translation(X_pj)
-    move_t = wp.quat_rotate(wp.transform_get_rotation(X_pj), wp.transform_get_translation(X_j))
-    ref_t = frame_t + move_t
-    move_rounded = ref_t - frame_t
-    residual = (frame_t - (ref_t - move_rounded)) + (move_t - move_rounded)
+    ref_t, residual = _world_joint_translation(X_pj, X_j)
     root_rel = residual + wp.quat_rotate(
         wp.transform_get_rotation(X_pj) * wp.transform_get_rotation(X_j), wp.transform_get_translation(X_cinv)
     )
@@ -2200,8 +2218,6 @@ def eval_body_relative_poses_shared(
         if p >= 0:
             parent = p + body_base
             X_wpj = wp.transform(body_rel_t[parent], wp.transform_get_rotation(body_q[parent])) * X_wpj
-        else:
-            X_wpj = wp.transform(wp.transform_get_translation(X_wpj) - ref_t, wp.transform_get_rotation(X_wpj))
         X_j = jcalc_transform(
             t_joint_type[k],
             joint_axis,
@@ -2211,9 +2227,10 @@ def eval_body_relative_poses_shared(
             joint_q,
             t_joint_q_start[k] + q_base,
         )
-        joint_pivot_rel_t[joint_base + k] = wp.transform_point(X_wpj, wp.transform_get_translation(X_j))
+        X_rel = _relative_joint_transform(p, X_wpj, X_j, ref_t)
+        joint_pivot_rel_t[joint_base + k] = wp.transform_get_translation(X_rel)
         body_rel_t[t_joint_child[k] + body_base] = wp.transform_get_translation(
-            X_wpj * X_j * wp.transform_inverse(joint_X_c[source_joint + k])
+            X_rel * wp.transform_inverse(joint_X_c[source_joint + k])
         )
 
 
@@ -2277,13 +2294,7 @@ def eval_body_relative_poses(
     X_pj = joint_X_p[seed]
     X_cinv = wp.transform_inverse(joint_X_c[seed])
     if root_parent < 0:
-        frame_t = wp.transform_get_translation(X_pj)
-        move_t = wp.quat_rotate(wp.transform_get_rotation(X_pj), wp.transform_get_translation(X_j))
-        ref_t = frame_t + move_t
-        # Two-sum: frame_t + move_t == ref_t + residual exactly, so a small joint translation that the
-        # rounded reference loses far from the origin stays in the offsets.
-        move_rounded = ref_t - frame_t
-        residual = (frame_t - (ref_t - move_rounded)) + (move_t - move_rounded)
+        ref_t, residual = _world_joint_translation(X_pj, X_j)
         pivot_rel = residual
         # The root body's offset from the reference: the residual plus the child-frame lever, rotated by the
         # parent frame and joint.
@@ -2316,9 +2327,6 @@ def eval_body_relative_poses(
                 wp.transform(wp.transform_get_translation(X_parent) - ref_t, wp.transform_get_rotation(X_parent))
                 * X_wpj
             )
-        else:
-            # Another root joint to the world: its parent frame is held exactly in world coordinates.
-            X_wpj = wp.transform(wp.transform_get_translation(X_wpj) - ref_t, wp.transform_get_rotation(X_wpj))
         X_j = jcalc_transform(
             joint_type[i],
             joint_axis,
@@ -2328,8 +2336,11 @@ def eval_body_relative_poses(
             joint_q,
             joint_q_start[i],
         )
-        joint_pivot_rel_t[i] = wp.transform_point(X_wpj, wp.transform_get_translation(X_j))
-        body_rel_t[joint_child[i]] = wp.transform_get_translation(X_wpj * X_j * wp.transform_inverse(joint_X_c[i]))
+        X_rel = _relative_joint_transform(parent, X_wpj, X_j, ref_t)
+        joint_pivot_rel_t[i] = wp.transform_get_translation(X_rel)
+        body_rel_t[joint_child[i]] = wp.transform_get_translation(
+            X_rel * wp.transform_inverse(joint_X_c[i])
+        )
 
 
 @wp.kernel(module=_KINEMATICS_KERNEL_MODULE, enable_backward=False)
@@ -4196,11 +4207,7 @@ def _get_tree_body_relative_poses_kernel(lanes: int):
             X_pj0 = joint_X_p[seed]
             X_cinv0 = wp.transform_inverse(joint_X_c[seed])
             if joint_parent[seed] < 0:
-                frame_t = wp.transform_get_translation(X_pj0)
-                move_t = wp.quat_rotate(wp.transform_get_rotation(X_pj0), wp.transform_get_translation(X_j0))
-                ref_t = frame_t + move_t
-                move_rounded = ref_t - frame_t
-                root_pivot = (frame_t - (ref_t - move_rounded)) + (move_t - move_rounded)
+                ref_t, root_pivot = _world_joint_translation(X_pj0, X_j0)
                 root_rel = root_pivot + wp.quat_rotate(
                     wp.transform_get_rotation(X_pj0) * wp.transform_get_rotation(X_j0),
                     wp.transform_get_translation(X_cinv0),
@@ -4235,10 +4242,6 @@ def _get_tree_body_relative_poses_kernel(lanes: int):
                                 )
                                 * X_wpj
                             )
-                        else:
-                            X_wpj = wp.transform(
-                                wp.transform_get_translation(X_wpj) - ref_t, wp.transform_get_rotation(X_wpj)
-                            )
                         X_j = jcalc_transform(
                             joint_type[i],
                             joint_axis,
@@ -4252,10 +4255,11 @@ def _get_tree_body_relative_poses_kernel(lanes: int):
                             body_rel_t[joint_child[i]] = root_rel
                             joint_pivot_rel_t[i] = root_pivot
                         else:
+                            X_rel = _relative_joint_transform(parent, X_wpj, X_j, ref_t)
+                            joint_pivot_rel_t[i] = wp.transform_get_translation(X_rel)
                             body_rel_t[joint_child[i]] = wp.transform_get_translation(
-                                X_wpj * X_j * wp.transform_inverse(joint_X_c[i])
+                                X_rel * wp.transform_inverse(joint_X_c[i])
                             )
-                            joint_pivot_rel_t[i] = wp.transform_point(X_wpj, wp.transform_get_translation(X_j))
                     segment += lanes
             if wp.static(lanes > 1):
                 _tree_warp_sync()
@@ -4603,11 +4607,7 @@ def _get_tree_body_relative_poses_shared_kernel(lanes: int):
             )
             X_pj0 = joint_X_p[joint_base]
             X_cinv0 = wp.transform_inverse(joint_X_c[source_joint])
-            frame_t = wp.transform_get_translation(X_pj0)
-            move_t = wp.quat_rotate(wp.transform_get_rotation(X_pj0), wp.transform_get_translation(X_j0))
-            ref_t = frame_t + move_t
-            move_rounded = ref_t - frame_t
-            root_pivot = (frame_t - (ref_t - move_rounded)) + (move_t - move_rounded)
+            ref_t, root_pivot = _world_joint_translation(X_pj0, X_j0)
             root_rel = root_pivot + wp.quat_rotate(
                 wp.transform_get_rotation(X_pj0) * wp.transform_get_rotation(X_j0),
                 wp.transform_get_translation(X_cinv0),
@@ -4626,10 +4626,6 @@ def _get_tree_body_relative_poses_shared_kernel(lanes: int):
                         if p >= 0:
                             parent = p + body_base
                             X_wpj = wp.transform(body_rel_t[parent], wp.transform_get_rotation(body_q[parent])) * X_wpj
-                        else:
-                            X_wpj = wp.transform(
-                                wp.transform_get_translation(X_wpj) - ref_t, wp.transform_get_rotation(X_wpj)
-                            )
                         X_j = jcalc_transform(
                             t_joint_type[k],
                             joint_axis,
@@ -4643,11 +4639,10 @@ def _get_tree_body_relative_poses_shared_kernel(lanes: int):
                             body_rel_t[t_joint_child[k] + body_base] = root_rel
                             joint_pivot_rel_t[joint_base] = root_pivot
                         else:
+                            X_rel = _relative_joint_transform(p, X_wpj, X_j, ref_t)
+                            joint_pivot_rel_t[joint_base + k] = wp.transform_get_translation(X_rel)
                             body_rel_t[t_joint_child[k] + body_base] = wp.transform_get_translation(
-                                X_wpj * X_j * wp.transform_inverse(joint_X_c[source_joint + k])
-                            )
-                            joint_pivot_rel_t[joint_base + k] = wp.transform_point(
-                                X_wpj, wp.transform_get_translation(X_j)
+                                X_rel * wp.transform_inverse(joint_X_c[source_joint + k])
                             )
                     segment += lanes
             if wp.static(lanes > 1):
