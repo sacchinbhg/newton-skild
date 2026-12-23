@@ -237,6 +237,7 @@ def test_overflow_causes_accumulate_until_reset(test, device):
         (free, "free", world_and_global, "grow MF virtual memory"),
         (dense, "dense", world_and_global, "grow dense virtual memory"),
         (contacts, "view", all_worlds, "recapture CUDA graphs after the Contacts buffer grows"),
+        (propagation, "propagation", world_and_global, "grow propagation virtual memory"),
     )
     test.assertEqual(len(cases), solver._overflow_causes.shape[1])
 
@@ -261,6 +262,7 @@ def test_overflow_causes_accumulate_until_reset(test, device):
                 1,
                 int(clamped != "free"),
                 1,
+                int(clamped != "propagation"),
                 1,
                 int(clamped != "view"),
                 int(clamped != "patch"),
