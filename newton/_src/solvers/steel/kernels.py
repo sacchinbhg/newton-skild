@@ -13318,7 +13318,7 @@ def build_propagation_contact_rows(
 @wp.kernel
 def rotate_propagation_rows_to_free_root_anchor(
     propagation_constraint_count: wp.array[int],
-    propagation_max_constraints: int,
+    row_lanes: int,
     body_to_articulation: wp.array[int],
     free_root_anchor: wp.array[wp.quat],
     propagation_body_a: wp.array2d[int],
@@ -13332,17 +13332,14 @@ def rotate_propagation_rows_to_free_root_anchor(
     Their propagation velocity and response are plain copies of the generalized ones, so only the rows rotate.
     Articulated links and world-aligned anchors are skipped.
     """
-    tid = wp.tid()
-    world = tid // propagation_max_constraints
-    row = tid - world * propagation_max_constraints
-    if row >= wp.min(propagation_constraint_count[world], propagation_max_constraints):
-        return
-    body_a = propagation_body_a[world, row]
-    if body_a >= 0 and body_to_articulation[body_a] >= 0:
-        _rotate_row_to_anchor(propagation_J_a, world, row, free_root_anchor[body_to_articulation[body_a]])
-    body_b = propagation_body_b[world, row]
-    if body_b >= 0 and body_to_articulation[body_b] >= 0:
-        _rotate_row_to_anchor(propagation_J_b, world, row, free_root_anchor[body_to_articulation[body_b]])
+    world, lane = wp.tid()
+    for row in range(lane, propagation_constraint_count[world], row_lanes):
+        body_a = propagation_body_a[world, row]
+        if body_a >= 0 and body_to_articulation[body_a] >= 0:
+            _rotate_row_to_anchor(propagation_J_a, world, row, free_root_anchor[body_to_articulation[body_a]])
+        body_b = propagation_body_b[world, row]
+        if body_b >= 0 and body_to_articulation[body_b] >= 0:
+            _rotate_row_to_anchor(propagation_J_b, world, row, free_root_anchor[body_to_articulation[body_b]])
 
 
 @wp.kernel
@@ -14490,7 +14487,7 @@ def compute_propagation_effective_mass_and_rhs(
     contact_w: float,
     dt: float,
     contact_speculative_scale: float,
-    propagation_max_constraints: int,
+    row_lanes: int,
     propagation_row_contact: wp.array2d[int],
     contact_unit_response: wp.array[int],
     contact_unit_phi: wp.array[float],
@@ -14520,103 +14517,99 @@ def compute_propagation_effective_mass_and_rhs(
     Patch friction rows get their anchor bias. ``propagation_row_w`` receives the
     regularization weight when regularization is on.
     """
-    tid = wp.tid()
-    world = tid // propagation_max_constraints
-    i = tid - world * propagation_max_constraints
-    if i >= propagation_constraint_count[world]:
-        return
+    world, lane = wp.tid()
+    for i in range(lane, propagation_constraint_count[world], row_lanes):
+        ba = propagation_body_a[world, i]
+        bb = propagation_body_b[world, i]
+        d = pgs_cfm
+        d_unsplit = pgs_cfm
+        # Mass splitting: a sweep sees only each body's own response, so the step uses the split
+        # response, which scales each joint's share of the mobility by the row-bearing bodies sharing it.
+        # A contact unit's rows read their Jacobians from the unit and store their responses there.
+        ja = propagation_row_J(propagation_J_a, propagation_row_contact, contact_units, world, i, 0)
+        jb = propagation_row_J(propagation_J_b, propagation_row_contact, contact_units, world, i, 1)
+        if ba >= 0:
+            exact_a = _response_apply(propagation_body_response, ba, ja)
+            value_a = _response_apply(propagation_body_response_split, ba, ja)
+            for r in range(6):
+                d_unsplit += ja[r] * exact_a[r]
+                d += ja[r] * value_a[r]
+            propagation_store_M(
+                propagation_MiJt_a, propagation_row_contact, contact_unit_response, contact_responses, world, i, 0, value_a
+            )
+        if bb >= 0:
+            exact_b = _response_apply(propagation_body_response, bb, jb)
+            value_b = _response_apply(propagation_body_response_split, bb, jb)
+            for r in range(6):
+                d_unsplit += jb[r] * exact_b[r]
+                d += jb[r] * value_b[r]
+            propagation_store_M(
+                propagation_MiJt_b, propagation_row_contact, contact_unit_response, contact_responses, world, i, 1, value_b
+            )
+        eff = float(0.0)
+        if d > 0.0:
+            eff = 1.0 / d
+        propagation_eff_mass_inv[world, i] = eff
+        rc = propagation_row_unit(propagation_row_contact, world, i)
+        if rc >= 0 and (rc & 3) == 0:
+            contact_unit_set_word(contact_units, 0, rc >> 2, 3, eff)
 
-    ba = propagation_body_a[world, i]
-    bb = propagation_body_b[world, i]
-    d = pgs_cfm
-    d_unsplit = pgs_cfm
-    # Mass splitting: a sweep sees only each body's own response, so the step uses the split
-    # response, which scales each joint's share of the mobility by the row-bearing bodies sharing it.
-    # A contact unit's rows read their Jacobians from the unit and store their responses there.
-    ja = propagation_row_J(propagation_J_a, propagation_row_contact, contact_units, world, i, 0)
-    jb = propagation_row_J(propagation_J_b, propagation_row_contact, contact_units, world, i, 1)
-    if ba >= 0:
-        exact_a = _response_apply(propagation_body_response, ba, ja)
-        value_a = _response_apply(propagation_body_response_split, ba, ja)
-        for r in range(6):
-            d_unsplit += ja[r] * exact_a[r]
-            d += ja[r] * value_a[r]
-        propagation_store_M(
-            propagation_MiJt_a, propagation_row_contact, contact_unit_response, contact_responses, world, i, 0, value_a
-        )
-    if bb >= 0:
-        exact_b = _response_apply(propagation_body_response, bb, jb)
-        value_b = _response_apply(propagation_body_response_split, bb, jb)
-        for r in range(6):
-            d_unsplit += jb[r] * exact_b[r]
-            d += jb[r] * value_b[r]
-        propagation_store_M(
-            propagation_MiJt_b, propagation_row_contact, contact_unit_response, contact_responses, world, i, 1, value_b
-        )
-    eff = float(0.0)
-    if d > 0.0:
-        eff = 1.0 / d
-    propagation_eff_mass_inv[world, i] = eff
-    rc = propagation_row_unit(propagation_row_contact, world, i)
-    if rc >= 0 and (rc & 3) == 0:
-        contact_unit_set_word(contact_units, 0, rc >> 2, 3, eff)
-
-    bias = float(0.0)
-    restitution_bias = float(0.0)
-    row_w = float(1.0)
-    row_type = propagation_row_type_of(propagation_row_type, world, i)
-    target_velocity = propagation_target_velocity[world, i]
-    if row_type == PGS_CONSTRAINT_TYPE_CONTACT:
-        phi = float(0.0)
-        rebound_velocity = float(0.0)
-        bound = float(wp.inf)
-        if rc >= 0:
-            phi = contact_unit_phi[rc >> 2]
-            rebound_velocity = contact_unit_rebound[rc >> 2]
-            bound = contact_unit_max_depenetration_velocity[rc >> 2]
-        else:
-            phi = propagation_phi[world, i]
-            rebound_velocity = propagation_row_rebound_velocity[world, i]
-            bound = propagation_row_max_depenetration_velocity[world, i]
-        if phi <= 0.0:
-            # Speculative rows stay rigid so a closing contact reaches the surface.
-            row_w = contact_w
-        if phi < 0.0:
-            bias = pgs_beta * phi / dt
-            if wp.isfinite(bound):
-                bias = wp.max(bias, -bound)
-        else:
-            bias = contact_speculative_scale * phi / dt
-        if rebound_velocity > 0.0:
-            relative_incident = _spatial_row_dot(ja, jb, propagation_body_qd, ba, bb) - target_velocity
-            if contact_restitution_fires(phi, relative_incident, dt):
-                bias = -rebound_velocity
-                restitution_bias = bias
-                # An impact is impulsive, not a spring: keep the rebound exact.
-                row_w = 1.0
-    elif row_type == PGS_CONSTRAINT_TYPE_FRICTION:
-        if rc < 0:
-            bias = propagation_phi[world, i] / dt
-    elif row_type == PGS_CONSTRAINT_TYPE_CONNECT:
-        # A rigid closure corrects its drift with the Baumgarte term; a rod closure (compliance gamma in the
-        # row's mu) keeps its material bias and steps as a soft row, weight d / (d + gamma).
-        gamma = propagation_row_mu[world, i]
-        if gamma > 0.0:
-            bias = propagation_phi[world, i]
-            row_w = d / (d + gamma)
-        else:
-            bias = pgs_beta * propagation_phi[world, i] / dt
-    propagation_rhs[world, i] = bias - target_velocity
-    # A one-element stand-in without velocity-only iterations.
-    if world < propagation_restitution_bias.shape[0] and i < propagation_restitution_bias.shape[1]:
-        propagation_restitution_bias[world, i] = restitution_bias
-    if row_type == PGS_CONSTRAINT_TYPE_CONNECT:
-        propagation_row_w[world, i] = row_w
-    elif contact_w < 1.0:
-        if row_w < 1.0 and d != d_unsplit:
-            # Regularize against the unsplit diagonal so splitting changes the step, not the fixed point.
-            row_w = contact_w * d / (contact_w * d + (1.0 - contact_w) * d_unsplit)
-        propagation_row_w[world, i] = row_w
+        bias = float(0.0)
+        restitution_bias = float(0.0)
+        row_w = float(1.0)
+        row_type = propagation_row_type_of(propagation_row_type, world, i)
+        target_velocity = propagation_target_velocity[world, i]
+        if row_type == PGS_CONSTRAINT_TYPE_CONTACT:
+            phi = float(0.0)
+            rebound_velocity = float(0.0)
+            bound = float(wp.inf)
+            if rc >= 0:
+                phi = contact_unit_phi[rc >> 2]
+                rebound_velocity = contact_unit_rebound[rc >> 2]
+                bound = contact_unit_max_depenetration_velocity[rc >> 2]
+            else:
+                phi = propagation_phi[world, i]
+                rebound_velocity = propagation_row_rebound_velocity[world, i]
+                bound = propagation_row_max_depenetration_velocity[world, i]
+            if phi <= 0.0:
+                # Speculative rows stay rigid so a closing contact reaches the surface.
+                row_w = contact_w
+            if phi < 0.0:
+                bias = pgs_beta * phi / dt
+                if wp.isfinite(bound):
+                    bias = wp.max(bias, -bound)
+            else:
+                bias = contact_speculative_scale * phi / dt
+            if rebound_velocity > 0.0:
+                relative_incident = _spatial_row_dot(ja, jb, propagation_body_qd, ba, bb) - target_velocity
+                if contact_restitution_fires(phi, relative_incident, dt):
+                    bias = -rebound_velocity
+                    restitution_bias = bias
+                    # An impact is impulsive, not a spring: keep the rebound exact.
+                    row_w = 1.0
+        elif row_type == PGS_CONSTRAINT_TYPE_FRICTION:
+            if rc < 0:
+                bias = propagation_phi[world, i] / dt
+        elif row_type == PGS_CONSTRAINT_TYPE_CONNECT:
+            # A rigid closure corrects its drift with the Baumgarte term; a rod closure (compliance gamma in the
+            # row's mu) keeps its material bias and steps as a soft row, weight d / (d + gamma).
+            gamma = propagation_row_mu[world, i]
+            if gamma > 0.0:
+                bias = propagation_phi[world, i]
+                row_w = d / (d + gamma)
+            else:
+                bias = pgs_beta * propagation_phi[world, i] / dt
+        propagation_rhs[world, i] = bias - target_velocity
+        # A one-element stand-in without velocity-only iterations.
+        if world < propagation_restitution_bias.shape[0] and i < propagation_restitution_bias.shape[1]:
+            propagation_restitution_bias[world, i] = restitution_bias
+        if row_type == PGS_CONSTRAINT_TYPE_CONNECT:
+            propagation_row_w[world, i] = row_w
+        elif contact_w < 1.0:
+            if row_w < 1.0 and d != d_unsplit:
+                # Regularize against the unsplit diagonal so splitting changes the step, not the fixed point.
+                row_w = contact_w * d / (contact_w * d + (1.0 - contact_w) * d_unsplit)
+            propagation_row_w[world, i] = row_w
 
 
 @wp.kernel(enable_backward=False)
@@ -14781,7 +14774,7 @@ def compute_propagation_velocity_rhs(
     propagation_restitution_bias: wp.array2d[float],
     position_body_qd: wp.array2d[float],
     dt: float,
-    propagation_max_constraints: int,
+    row_lanes: int,
     # outputs
     propagation_rhs: wp.array2d[float],
 ):
@@ -14792,37 +14785,33 @@ def compute_propagation_velocity_rhs(
     ``phi / dt`` and an impacting contact keeps the rebound target frozen before the
     position solve. ``position_body_qd`` holds the body twists after the position solve.
     """
-    tid = wp.tid()
-    world = tid // propagation_max_constraints
-    i = tid - world * propagation_max_constraints
-    if i >= propagation_constraint_count[world]:
-        return
-
-    target_velocity = propagation_target_velocity[world, i]
-    bias = float(0.0)
-    if propagation_row_type[world, i] == PGS_CONSTRAINT_TYPE_CONTACT:
-        restitution_bias = propagation_restitution_bias[world, i]
-        phi = propagation_phi[world, i]
-        if restitution_bias != 0.0:
-            bias = restitution_bias
-        elif phi > 0.0:
-            jv_position = propagation_contact_row_dot(
-                propagation_J_a,
-                propagation_J_b,
-                position_body_qd,
-                world,
-                i,
-                propagation_body_a[world, i],
-                propagation_body_b[world, i],
-            )
-            end_gap = phi + dt * (jv_position - target_velocity)
-            if end_gap > _CONTACT_END_GAP_SLOP:
-                bias = phi / dt
-    elif propagation_row_type[world, i] == PGS_CONSTRAINT_TYPE_CONNECT:
-        # A rod closure's material bias (compliance gamma in the row's mu) is its elastic force, not drift.
-        if propagation_row_mu.shape[1] > 1 and propagation_row_mu[world, i] > 0.0:
-            bias = propagation_phi[world, i]
-    propagation_rhs[world, i] = bias - target_velocity
+    world, lane = wp.tid()
+    for i in range(lane, propagation_constraint_count[world], row_lanes):
+        target_velocity = propagation_target_velocity[world, i]
+        bias = float(0.0)
+        if propagation_row_type[world, i] == PGS_CONSTRAINT_TYPE_CONTACT:
+            restitution_bias = propagation_restitution_bias[world, i]
+            phi = propagation_phi[world, i]
+            if restitution_bias != 0.0:
+                bias = restitution_bias
+            elif phi > 0.0:
+                jv_position = propagation_contact_row_dot(
+                    propagation_J_a,
+                    propagation_J_b,
+                    position_body_qd,
+                    world,
+                    i,
+                    propagation_body_a[world, i],
+                    propagation_body_b[world, i],
+                )
+                end_gap = phi + dt * (jv_position - target_velocity)
+                if end_gap > _CONTACT_END_GAP_SLOP:
+                    bias = phi / dt
+        elif propagation_row_type[world, i] == PGS_CONSTRAINT_TYPE_CONNECT:
+            # A rod closure's material bias (compliance gamma in the row's mu) is its elastic force, not drift.
+            if propagation_row_mu.shape[1] > 1 and propagation_row_mu[world, i] > 0.0:
+                bias = propagation_phi[world, i]
+        propagation_rhs[world, i] = bias - target_velocity
 
 
 @wp.kernel
@@ -15670,6 +15659,7 @@ def compute_propagation_body_com_rel(
 
 @wp.kernel
 def flatten_propagation_joint_S(
+    joints: wp.array[int],
     joint_child: wp.array[int],
     joint_qd_start: wp.array[int],
     joint_S_s: wp.array[wp.spatial_vector],
@@ -15678,7 +15668,7 @@ def flatten_propagation_joint_S(
     propagation_joint_S_flat: wp.array2d[float],
 ):
     """Re-reference each joint motion subspace from the articulation origin to the child's center of mass."""
-    joint = wp.tid()
+    joint = joints[wp.tid()]
     child = joint_child[joint]
     if child < 0:
         return

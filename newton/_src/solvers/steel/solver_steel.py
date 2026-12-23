@@ -420,6 +420,7 @@ if TYPE_CHECKING:
 # Only the differentiable step needs adjoints, and it rebuilds the kernels it records with them.
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
+_PROPAGATION_ROW_THREADS = 1 << 19
 _WIDE_PAIR_COLORS = 24
 # Largest island, in grouped jobs, that the per-island tail of parallel contact rows and
 # local D6 joints solves in one block.
@@ -5549,6 +5550,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             closure_rows = np.zeros(self._world_count, dtype=np.int64)
             np.add.at(closure_rows, self._connect_world.numpy(), self._connect_rows_np)
             self._propagation_max_constraints += int(closure_rows.max())
+        lanes = -(-_PROPAGATION_ROW_THREADS // max(self._world_count, 1))
+        self._propagation_row_lanes = max(1, min(self._propagation_max_constraints, max(32, lanes)))
         self._build_preelimination_plan(model)
         self._symmetric_momentum = bool(
             self._nesterov_momentum
@@ -20131,6 +20134,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         joint_parent = model.joint_parent.numpy()
         joint_child = model.joint_child.numpy()
         joint_qd_start = model.joint_qd_start.numpy()
+        tree_mask = np.zeros(model.joint_count, dtype=bool)
+        for art in np.flatnonzero(responding_non_free):
+            tree_mask[articulation_start[art] : plan.articulation_joint_end[art]] = True
+        self._propagation_tree_joints = wp.array(np.flatnonzero(tree_mask), dtype=int, device=model.device)
         rigid_links = []
         joint_type = model.joint_type.numpy() if self._temporal_iterations and np.any(responding_non_free) else None
         for size in self._size_groups:
@@ -21812,8 +21819,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         wp.launch(
             flatten_propagation_joint_S,
-            dim=model.joint_count,
-            inputs=[model.joint_child, model.joint_qd_start, state_aug._joint_S_s, self._propagation_body_com_rel],
+            dim=len(self._propagation_tree_joints),
+            inputs=[
+                self._propagation_tree_joints,
+                model.joint_child,
+                model.joint_qd_start,
+                state_aug._joint_S_s,
+                self._propagation_body_com_rel,
+            ],
             outputs=[self._propagation_joint_S_flat],
             device=model.device,
         )
@@ -21979,10 +21992,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Free rigid bodies' rows are built in world axes; their velocity is in the FREE-joint anchor frame.
             wp.launch(
                 rotate_propagation_rows_to_free_root_anchor,
-                dim=self._world_count * self._propagation_max_constraints,
+                dim=(self._world_count, self._propagation_row_lanes),
                 inputs=[
                     self._propagation_constraint_count,
-                    self._propagation_max_constraints,
+                    self._propagation_row_lanes,
                     self._body_to_articulation,
                     self._free_root_anchor,
                     self._propagation_body_a,
@@ -22191,7 +22204,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_refresh_twists(force=True)
         wp.launch(
             compute_propagation_effective_mass_and_rhs,
-            dim=self._world_count * self._propagation_max_constraints,
+            dim=(self._world_count, self._propagation_row_lanes),
             inputs=[
                 self._propagation_constraint_count,
                 self._propagation_body_a,
@@ -22212,7 +22225,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._contact_w,
                 dt,
                 self._contact_speculative_scale,
-                self._propagation_max_constraints,
+                self._propagation_row_lanes,
                 self._propagation_row_contact,
                 self._contact_unit_response,
                 self._contact_unit_phi,
@@ -22858,7 +22871,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_refresh_twists(force=True)
         wp.launch(
             compute_propagation_velocity_rhs,
-            dim=self._world_count * self._propagation_max_constraints,
+            dim=(self._world_count, self._propagation_row_lanes),
             inputs=[
                 self._propagation_constraint_count,
                 self._propagation_body_a,
@@ -22872,7 +22885,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._propagation_restitution_bias,
                 self._propagation_body_qd,
                 dt,
-                self._propagation_max_constraints,
+                self._propagation_row_lanes,
             ],
             outputs=[self._propagation_rhs_unbiased],
             device=self.model.device,
