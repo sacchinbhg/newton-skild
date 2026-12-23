@@ -20890,6 +20890,20 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._propagation_refresh_kernels[size] = _get_refresh_propagation_tree_body_qd_warp_kernel(
                 size, max_joints, device_arch, levels=level
             )
+        if (
+            self._world_count == 1
+            and self._local_joints is None
+            and self._rod_material is None
+            and self._response_provider is None
+            and not self._propagation_cached_response
+            and not self._ordered_rows
+            and len(self._propagation_tree_sizes) > 1
+            and all(size in self._propagation_refresh_kernels for size in self._propagation_tree_sizes)
+        ):
+            # Twist refresh reads each tree's DOF ranges and shares scratch sized for the longest tree.
+            longest = max(self._propagation_tree_sizes, key=self._propagation_max_joints.get)
+            arts = np.concatenate([group.numpy() for group in self._propagation_tree_arts.values()])
+            self._propagation_refresh_arts = {longest: wp.array(arts, dtype=int, device=model.device)}
         if self._mixed_tree_caps:
             self._propagation_propagate_kernels[-1] = _get_propagate_tree_impulses_revolute_kernel(
                 -1, 0, device_arch, mixed=self._mixed_tree_caps
