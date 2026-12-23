@@ -9,7 +9,7 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_CONTACT
+from newton._src.solvers.steel.kernels import PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 _G = 9.81
@@ -178,6 +178,87 @@ def test_support_seed_off_is_the_plain_warm_start(test, device):
     np.testing.assert_array_equal(sa.body_q.numpy(), sb.body_q.numpy())
 
 
+def _pushed_articulated_box(device, decay):
+    """A 10 cm box on a three-axis prismatic joint, resting on the ground under a sideways gravity component."""
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.7))
+    xform = wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity())
+    body = builder.add_link(xform=xform)
+    axes = [newton.ModelBuilder.JointDofConfig(axis=axis) for axis in ((1, 0, 0), (0, 1, 0), (0, 0, 1))]
+    joint = builder.add_joint_d6(-1, body, linear_axes=axes, parent_xform=xform)
+    builder.add_articulation([joint])
+    builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(density=1000.0, mu=0.7))
+    model = builder.finalize(device=device)
+    model.set_gravity((3.0, 0.0, -_G))
+    solver = newton.solvers.SolverSteel(
+        model,
+        iterations=12,
+        contact_warmstart=True,
+        contact_warmstart_decay=decay,
+        contact_warmstart_support_sweeps=4,
+    )
+    return model, solver
+
+
+def test_support_seed_keeps_articulated_anchor_friction(test, device):
+    """With the support seed, articulated rows carry their impulses fully, the friction anchors' seed included.
+
+    The box sits on dense rows with friction anchors (the default). With no sweep (``iterations = 0``) the solved
+    impulses are the seeds, so the normal and the friction seeds must both equal the previous step's impulses.
+    """
+    for decay in (0.5, 0.0):
+        with test.subTest(decay=decay):
+            model, solver = _pushed_articulated_box(device, decay)
+            test.assertTrue(solver._friction_anchors_enabled)
+            pipeline = _pipeline(model, wp.DeterministicMode.RUN_TO_RUN)
+            contacts = pipeline.contacts()
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            control = model.control()
+            dt = 1.0 / 120.0
+            for _ in range(60):
+                pipeline.collide(state_0, contacts)
+                solver.step(state_0, state_1, control, contacts, dt)
+                state_0, state_1 = state_1, state_0
+            n = int(solver._constraint_count.numpy()[0])
+            row_type = solver._row_type.numpy()[0, :n]
+            normal = row_type == PGS_CONSTRAINT_TYPE_CONTACT
+            friction = row_type == PGS_CONSTRAINT_TYPE_FRICTION
+            test.assertTrue(normal.any() and friction.any())
+            previous = solver._impulses.numpy()[0, :n].copy()
+            # The sideways load is held by friction.
+            test.assertGreater(
+                float(np.linalg.norm(previous[friction])), 0.5 * 3.0 * float(model.body_mass.numpy()[0]) * dt
+            )
+
+            solver._iterations = 0
+            pipeline.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, dt)
+            test.assertEqual(int(solver._constraint_count.numpy()[0]), n)
+            seeded = solver._impulses.numpy()[0, :n]
+            np.testing.assert_allclose(seeded[normal], previous[normal], rtol=1.0e-5, atol=1.0e-8)
+            test.assertAlmostEqual(
+                float(np.linalg.norm(seeded[friction])) / float(np.linalg.norm(previous[friction])), 1.0, delta=1.0e-4
+            )
+
+
+def test_support_body_radius_follows_shape_properties(test, device):
+    """Resizing a shape and notifying ``SHAPE_PROPERTIES`` resizes the body radius of the 1 % touch tolerance."""
+    model = _tall_stack(device, n=2)
+    solver = newton.solvers.SolverSteel(model, contact_warmstart=True, contact_warmstart_support_sweeps=2)
+    radius = solver._ws_support_body_radius.numpy().copy()
+    np.testing.assert_allclose(radius[:2], model.shape_collision_radius.numpy()[1:3], rtol=1.0e-6)
+    grown = model.shape_collision_radius.numpy()
+    grown[2] *= 2.0
+    model.shape_collision_radius.assign(grown)
+    solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    np.testing.assert_allclose(solver._ws_support_body_radius.numpy()[:2], [radius[0], 2.0 * radius[1]], rtol=1.0e-6)
+    # The friction patches size their bodies the same way.
+    np.testing.assert_array_equal(
+        solver._ws_support_body_radius.numpy()[:2], solver._friction_patches.body_radius.numpy()[:2]
+    )
+
+
 class TestSteelWarmstartSupport(unittest.TestCase):
     pass
 
@@ -189,6 +270,8 @@ for _fn in (
     test_support_seed_settles_a_tall_stack,
     test_support_seed_rests_a_box_without_sinking,
     test_support_seed_off_is_the_plain_warm_start,
+    test_support_seed_keeps_articulated_anchor_friction,
+    test_support_body_radius_follows_shape_properties,
 ):
     add_function_test(TestSteelWarmstartSupport, _fn.__name__, _fn, devices=get_test_devices())
 

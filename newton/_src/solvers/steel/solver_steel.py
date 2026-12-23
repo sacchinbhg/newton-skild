@@ -6512,6 +6512,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._refresh_shared_model_sources()
         if self._friction_anchors_enabled and flags & ModelFlags.SHAPE_PROPERTIES:
             self._friction_patches.update_geometry(self.model)
+        if flags & ModelFlags.SHAPE_PROPERTIES and hasattr(self, "_ws_support_body_radius"):
+            self._refresh_support_body_radius()
         if self._device_torsion is not None and flags & ModelFlags.SHAPE_TYPE_AND_SOURCE:
             self._device_torsion.update_shape_types(self.model)
         if (
@@ -11608,14 +11610,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._mf_support_velocity = wp.zeros((worlds, 6 * self._max_mf_bodies), dtype=wp.float32, device=device)
                 self._mf_support_touching_rows = wp.zeros((worlds, rows), dtype=wp.int32, device=device)
                 self._ws_support_body_radius = wp.zeros(max(model.body_count, 1), dtype=wp.float32, device=device)
-                if model.shape_body.shape[0]:
-                    wp.launch(
-                        _accumulate_body_radius,
-                        dim=model.shape_body.shape[0],
-                        inputs=[model.shape_body, model.shape_collision_radius, model.shape_transform],
-                        outputs=[self._ws_support_body_radius],
-                        device=device,
-                    )
+                self._refresh_support_body_radius()
         if not self._has_free_rigid_bodies:
             self._rigid_velocity_limit_slot = None
             self._rigid_velocity_limit_sign = None
@@ -14737,14 +14732,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._gather_warmstart(contacts, route=0, dt=dt)
             if self._support_warmstart_active:
                 self._seed_support_warmstart(contacts, state_aug, dt)
-        if (
-            self._friction_anchors_enabled
-            and has_contacts
-            and self._contact_warmstart
-            and self._contact_warmstart_decay > 0.0
-        ):
-            # Carried anchors replace the identity-matched tangent impulses of their rows.
+        if self._friction_anchors_enabled and has_contacts and self._contact_warmstart:
+            # Carried anchors replace the identity-matched tangent impulses of their rows, with the same per-route
+            # decay as the gather (articulated rows do not decay when the support seed is on).
             for route, parents, mu, impulses in self._patch_row_arrays():
+                decay = self._warmstart_route_decay(route)
+                if decay <= 0.0:
+                    continue
                 wp.launch(
                     seed_patch_impulses,
                     dim=contacts.rigid_contact_max,
@@ -14761,7 +14755,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         parents,
                         mu,
                         impulses,
-                        self._contact_warmstart_decay,
+                        decay,
                         dt,
                         self._ws_history_dt,
                     ],
@@ -17249,6 +17243,20 @@ class SolverSteel(SolverBase, CouplingInterface):
                 dim=self._world_count,
                 inputs=support_inputs,
                 outputs=support_outputs,
+                device=model.device,
+            )
+
+    def _refresh_support_body_radius(self) -> None:
+        """Size each body's bounding radius for the support touch tolerance (again on a ``SHAPE_PROPERTIES``
+        notification, like the friction patches' copy)."""
+        model = self.model
+        self._ws_support_body_radius.zero_()
+        if model.shape_body.shape[0]:
+            wp.launch(
+                _accumulate_body_radius,
+                dim=model.shape_body.shape[0],
+                inputs=[model.shape_body, model.shape_collision_radius, model.shape_transform],
+                outputs=[self._ws_support_body_radius],
                 device=model.device,
             )
 
