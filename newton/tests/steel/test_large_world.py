@@ -152,12 +152,6 @@ class TestSteelLargeWorldSleeping(unittest.TestCase):
 
 
 class TestSteelSubsteps(unittest.TestCase):
-    @unittest.skipUnless(
-        wp.get_cuda_device_count()
-        and wp.is_conditional_graph_supported()
-        and hasattr(wp.utils, "array_scan_temp_storage_size"),
-        "Requires conditional graphs with scan scratch storage",
-    )
     def test_substep_impulse_carry(self):
         """Reused rows carry solved impulses and seed friction only on the first substep."""
         b = newton.ModelBuilder()
@@ -193,6 +187,12 @@ class TestSteelSubsteps(unittest.TestCase):
         seeds = [call for call in launches.call_args_list if call.args and call.args[0].key == "seed_patch_impulses"]
         self.assertEqual(len(seeds), len(list(solver._patch_row_arrays())))
 
+    @unittest.skipUnless(
+        wp.get_cuda_device_count()
+        and wp.is_conditional_graph_supported()
+        and hasattr(wp.utils, "array_scan_temp_storage_size"),
+        "Requires conditional graphs with scan scratch storage",
+    )
     def test_coupled_history_replay(self):
         """The row-reuse branch must save the incoming patch history for coupling restarts."""
         m = split_platforms(0.199)
