@@ -3734,7 +3734,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 loads and integrating the mean velocity. Free bodies include floating trees with
                 only fixed descendants. Articulated dynamics keep their substep rate.
                 Requires all contacts on the propagation path, interleaved rows, friction in every
-                sweep and no torsion.
+                sweep and no torsion. Momentum defaults to off and explicit acceleration raises.
             contact_damping_ratio: Damping ratio of the frequency-based normal spring.
                 Zero gives an undamped spring and one gives critical damping.
                 Non-default values require contact_hertz. This is a runtime solver setting.
@@ -4176,7 +4176,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 preserves the selected mass factorization, row ownership, scheduling and propagation fusion.
                 Under ``articulated_contact_response="propagation"`` on rod models the propagation rows take
                 their own momentum step at each tree propagation instead, which holds a tied cable's grips;
-                the generalized and free-body rows keep this one. ``None`` (default) enables it on CUDA, and on
+                the generalized and free-body rows keep this one. ``None`` enables it on CUDA outside temporal iterations, and on
                 rod models only that propagation-row step (Nesterov on their generalized rows lowered no arm
                 task's budget). ``True`` enables both on rod models, ``False`` neither. CPU uses plain sweeps, so at a fixed iteration count the
                 device defaults can produce different trajectories. Pass ``False`` for plain Gauss-Seidel
@@ -4556,6 +4556,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         """
         solve_mode, articulated_contact_response = _normalize_solve_mode(solve_mode, articulated_contact_response)
         _validate_solve_mode(solve_mode, articulated_contact_response)
+        if temporal_iterations:
+            if nesterov_momentum:
+                raise ValueError("temporal_iterations requires nesterov_momentum=False")
+            nesterov_momentum = False
         if differentiable_options is not None and not differentiable:
             raise ValueError("differentiable_options requires differentiable=True")
         production_forward = (differentiable_options or DifferentiableOptions()).forward == "production"

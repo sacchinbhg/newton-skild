@@ -535,6 +535,19 @@ class TestSteelSubsteps(unittest.TestCase):
                 expected = [] if detached else [root, tip]
                 np.testing.assert_array_equal(solver._temporal_load_bodies.numpy(), expected)
 
+    def test_temporal_momentum(self):
+        builder = newton.ModelBuilder()
+        builder.add_shape_sphere(builder.add_body(), radius=0.1)
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                model = builder.finalize(device=device)
+                options = dict(articulated_contact_response="propagation", contact_hertz=20.0)
+                self.assertEqual(SolverSteel(model, **options).nesterov_momentum, device.is_cuda)
+                solver = SolverSteel(model, temporal_iterations=True, **options)
+                self.assertFalse(solver.nesterov_momentum)
+                with self.assertRaisesRegex(ValueError, "temporal_iterations requires nesterov_momentum=False"):
+                    SolverSteel(model, temporal_iterations=True, nesterov_momentum=True, **options)
+
     def test_temporal_iterations(self):
         """Compare a spring and free fall to four implicit steps and check the net impulse."""
         b = newton.ModelBuilder()
