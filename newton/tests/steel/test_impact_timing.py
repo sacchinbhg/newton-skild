@@ -101,6 +101,12 @@ def test_time_of_impact_is_off_by_default_and_read_only(test, device):
     with test.assertRaises(AttributeError):
         solver.restitution_time_of_impact = True
     test.assertTrue(newton.solvers.SolverSteel(model, restitution_time_of_impact=True).restitution_time_of_impact)
+    # Without restitution nothing rebounds, so nothing is timed and no buffers are allocated.
+    test.assertIsNone(
+        newton.solvers.SolverSteel(
+            model, restitution_time_of_impact=True, enable_restitution=False
+        )._impact_timing_buffers
+    )
 
 
 def test_time_of_impact_lands_the_rebound_at_every_phase(test, device):
@@ -460,6 +466,41 @@ def test_time_of_impact_leaves_impacts_on_moving_kinematic_bodies_on_the_default
         test.assertAlmostEqual(float(qd[ball][2] - qd[paddle][2]), 1.5, delta=1.0e-4, msg=label)
 
 
+def test_time_of_impact_neighbours_timed_at_different_phases_keep_their_gap(test, device):
+    """Keep two sliding boxes apart when they land in one step at different impact phases.
+
+    The boxes are 2 mm apart and both move at 1 m/s along +x and downward, from gaps of 9 mm and 1 mm. Timed
+    alone, the trailing box would move with fraction 0.9 and the leading one with 0.1, which would end their
+    centres 6 mm closer than a box width. Their side contact, which neither motion reaches, must block both.
+    """
+    dt, restitution, half, gap = 1.0e-2, 1.0, 0.05, 2.0e-3
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    cfg = _material(restitution, 1.0)
+    cfg.gap = 0.02
+    boxes = []
+    for k, height in enumerate((9.0e-3, 1.0e-3)):
+        box = builder.add_body(
+            xform=wp.transform(wp.vec3(k * (2.0 * half + gap), 0.0, half + height), wp.quat_identity()),
+            mass=1.0,
+            inertia=_diagonal_inertia(1.0 / 6.0 * 4.0 * half * half),
+            lock_inertia=True,
+        )
+        builder.add_shape_box(box, hx=half, hy=half, hz=half, cfg=cfg)
+        boxes.append(box)
+    builder.add_ground_plane(cfg=cfg)
+    model = builder.finalize(device=device)
+    joint_qd = np.zeros(12)
+    joint_qd[[0, 6]] = 1.0
+    joint_qd[[2, 8]] = -1.0
+    ends = {timed: _run(model, joint_qd, timed, dt, iterations=64, run_to_run=True)[1] for timed in (False, True)}
+    for timed, end in ends.items():
+        q = end.body_q.numpy().astype(np.float64)
+        separation = q[boxes[1]][0] - q[boxes[0]][0] - 2.0 * half
+        test.assertAlmostEqual(separation, gap, delta=1.0e-5, msg=f"timed={timed}: boxes interpenetrate")
+    np.testing.assert_array_equal(ends[True].body_q.numpy(), ends[False].body_q.numpy())
+    np.testing.assert_array_equal(ends[True].body_qd.numpy(), ends[False].body_qd.numpy())
+
+
 def test_time_of_impact_cuda_graph_replay_matches_eager(test, device):
     """Replay a captured timed step over several bounces bit for bit like eager stepping."""
     dt, steps = 1.0 / 120.0, 120
@@ -518,6 +559,7 @@ for _fn in (
     test_time_of_impact_leaves_shared_and_articulated_contacts_on_the_default_law,
     test_time_of_impact_elastic_bounces_stay_on_the_exact_bounce_without_double_bounces,
     test_time_of_impact_leaves_impacts_on_moving_kinematic_bodies_on_the_default_law,
+    test_time_of_impact_neighbours_timed_at_different_phases_keep_their_gap,
 ):
     add_function_test(TestSteelImpactTiming, _fn.__name__, _fn, devices=get_test_devices())
 add_function_test(

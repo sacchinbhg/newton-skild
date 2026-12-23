@@ -14129,6 +14129,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise NotImplementedError("restitution_time_of_impact=True does not support rigid-body velocity limits")
         if self._ivt_buffers is not None:
             raise NotImplementedError("restitution_time_of_impact=True does not support velocity_terms_theta")
+        # Without restitution no contact rebounds, so no impact is ever timed.
+        if not self._enable_restitution:
+            return
         if not model.joint_count or not model.articulation_count or self._model_plan is None:
             return
         eligible, root_joint = _impact_timing.eligible_free_articulations(model, self._model_plan)

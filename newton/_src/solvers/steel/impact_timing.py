@@ -29,8 +29,8 @@ An impact is isolated when:
 - each responding side is a free rigid body (one FREE root joint, no other joint on the body), not prescribed,
   and the contact takes the free-body rows;
 - every contact of such a body that the step acts on (touching, or reaching the surface with the unconstrained
-  or the solved velocity) is a firing restitution contact with a positive gap, whose rebound separates and does
-  not return to the surface within the step;
+  or the solved velocity), and every contact with another responding body, is a firing restitution contact with
+  a positive gap, whose rebound separates and does not return to the surface within the step;
 - these contacts share one partner (the world, a shape without response DOFs, or one other such free body) and
   agree on ``alpha`` to within :data:`TIME_OF_IMPACT_SPREAD`.
 
@@ -358,8 +358,11 @@ def classify_time_of_impact_contacts(
             restitution_velocity_threshold,
         )
         fires = rebound > 0.0 and contact_restitution_fires(phi, u_free, dt)
-        if not fires and phi > _CONTACT_END_GAP_SLOP and phi + dt * u_free > _CONTACT_END_GAP_SLOP:
-            # A contact the free motion does not reach does not act; the post-solve check covers the solved motion.
+        ground = not resp_a or not resp_b
+        if not fires and ground and phi > _CONTACT_END_GAP_SLOP and phi + dt * u_free > _CONTACT_END_GAP_SLOP:
+            # A contact the free motion does not reach does not act. Against ground the timed body moves with a
+            # convex combination of its solved and free velocities, so the post-solve check of the solved motion
+            # covers it. Two bodies timed with different fractions do not, so such a contact blocks both.
             return
         # Only an impact that starts separated, on the free-body rows, has a time of impact inside the step.
         split = fires and phi > _CONTACT_END_GAP_SLOP and u_free < 0.0 and geo.path[c] == 1
