@@ -15515,6 +15515,8 @@ class SolverSteel(SolverBase, CouplingInterface):
     ) -> None:
         """Build the matrix-free responses and right-hand sides and run the fused solve into ``v_out``."""
         model = self.model
+        # Free-only split schedules route every contact to propagation.
+        dense_rows_possible = self._split_tail is None or bool(self._dense_row_sizes) or self._connect_count > 0
         self._closure_direct_dt = dt
         self._closure_direct_qd0 = state_in.joint_qd
         if self._limit_width:
@@ -15587,7 +15589,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._stage4_bilateral_preelim()
             if self._ds_sweep_size is not None and not self._jy_world_aliased:
                 closure_direct_sweep.launch_stage_rows(self)
-            self._stage4_compute_matrix_free_diag()
+            if dense_rows_possible:
+                self._stage4_compute_matrix_free_diag()
+            else:
+                self._diag.zero_()
         # Sparse row builders write the response diagonals directly.
         # Fused coalesced preparation: CFM diagonal, bounded bias, weight and impulse reset.
         wp.launch(
@@ -15611,7 +15616,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._diag, self._rhs, self._row_w, self._impulses],
             device=model.device,
         )
-        if self._contact_hertz is not None:
+        if dense_rows_possible and self._contact_hertz is not None:
             wp.launch(
                 _set_frequency_bias,
                 dim=self._world_count * self._articulation_constraint_max,
@@ -15653,7 +15658,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         # Stages 5 and 6: projected Gauss-Seidel in impulse space, starting from v_hat.
         has_contacts = contacts is not None and contacts.rigid_contact_max > 0
-        if self._contact_warmstart and has_contacts:
+        if dense_rows_possible and self._contact_warmstart and has_contacts:
             self._gather_warmstart(contacts, route=0, dt=dt)
         if (
             self._friction_anchors_enabled
@@ -15715,7 +15720,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     device=model.device,
                 )
         # An impact that touches or reaches the surface this step replaces its position bias by its rebound target.
-        if self._enable_restitution and not self._limit_width:
+        if dense_rows_possible and self._enable_restitution and not self._limit_width:
             if self._sparse_diagonal_contact_solve:
                 wp.launch(
                     apply_sparse_diagonal_contact_restitution,
