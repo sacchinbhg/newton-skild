@@ -680,6 +680,112 @@ def test_time_of_impact_cuda_graph_replay_matches_eager(test, device):
     test.assertTrue(np.all(graph_state.body_q.numpy()[:, 2] - RADIUS > 1.0e-3))
 
 
+def _spinning_ball_with_probe(device, probe_height, wall_face):
+    """A spinning ball landing on the ground, with a small probe sphere on it and an optional static wall along +x.
+
+    The probe is authored ``probe_height`` above the ball's center; the wall's face is at ``x = wall_face``.
+    """
+    dt = 1.0e-2
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    ball_cfg = _material(0.5, 1.0)
+    ball_cfg.gap = 0.02
+    side_cfg = _material(0.5, 1.0)
+    side_cfg.gap = 1.0e-3
+    body = builder.add_body(
+        xform=wp.transform(wp.vec3(0.0, 0.0, RADIUS + 0.8 * 3.0 * dt), wp.quat_identity()),
+        mass=1.0,
+        inertia=_sphere_inertia(1.0),
+        lock_inertia=True,
+    )
+    builder.add_shape_sphere(body, radius=RADIUS, cfg=ball_cfg)
+    probe = builder.add_shape_sphere(
+        body, xform=wp.transform(wp.vec3(0.0, 0.0, probe_height), wp.quat_identity()), radius=0.01, cfg=side_cfg
+    )
+    wall = None
+    if wall_face is not None:
+        wall_xform = wp.transform(wp.vec3(wall_face + 0.05, 0.0, 0.5), wp.quat_identity())
+        wall = builder.add_shape_box(-1, xform=wall_xform, hx=0.05, hy=0.5, hz=0.5, cfg=side_cfg)
+    builder.add_ground_plane(cfg=ball_cfg)
+    return builder.finalize(device=device), body, probe, wall, dt
+
+
+def _step_after_moving_probe(model, body, probe, wall, dt, timed, probe_height):
+    """Construct the solver, move the probe to ``probe_height``, notify, and take one step from a spinning landing.
+
+    Returns the probe's end position and whether the collision pass reported a wall contact.
+    """
+    mode = wp.DeterministicMode.RUN_TO_RUN
+    solver = _solver(model, timed, iterations=64, deterministic=mode)
+    xform = model.shape_transform.numpy()
+    xform[probe, :3] = (0.0, 0.0, probe_height)
+    model.shape_transform.assign(xform)
+    solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+    state_0, state_1 = model.state(), model.state()
+    state_0.joint_qd.assign(np.array([0.0, 0.0, -3.0, 0.0, 100.0, 0.0], dtype=np.float32))
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=mode)
+    contacts = pipeline.contacts()
+    contacts.clear()
+    pipeline.collide(state_0, contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    touched = set(contacts.rigid_contact_shape0.numpy()[:count]) | set(contacts.rigid_contact_shape1.numpy()[:count])
+    solver.step(state_0, state_1, model.control(), contacts, dt)
+    q = state_1.body_q.numpy()[body].astype(np.float64)
+    end = wp.transform(wp.vec3(*q[:3]), wp.quat(*q[3:]))
+    return np.array(wp.transform_point(end, wp.vec3(0.0, 0.0, probe_height))), wall is not None and wall in touched
+
+
+def test_time_of_impact_guard_follows_a_shape_moved_after_construction(test, device):
+    """Keep a timed body off an unreported wall when one of its shapes was moved outward after construction.
+
+    The probe is authored at the ball's center and moved 0.6 m above it after the solver was built, with a
+    SHAPE_PROPERTIES notification. The ball lands spinning at 100 rad/s, so its friction changes its spin and the
+    timing turns the probe about 0.3 m farther along +x than the default law. The guard bounds that turn by the
+    body's extent: an extent kept from construction (the ball alone) would let the probe end 74 mm inside the wall.
+    """
+    height, face = 0.6, 0.367
+    # Non-vacuity: without the wall, the moved probe is timed and ends past the wall's face.
+    model, body, probe, wall, dt = _spinning_ball_with_probe(device, 0.0, None)
+    default = _step_after_moving_probe(model, body, probe, wall, dt, False, height)[0]
+    timed = _step_after_moving_probe(model, body, probe, wall, dt, True, height)[0]
+    test.assertGreater(timed[0] + 0.01, face + 0.05)
+    test.assertLess(default[0] + 0.01, face - 0.2)
+    ends = {}
+    for is_timed in (False, True):
+        model, body, probe, wall, dt = _spinning_ball_with_probe(device, 0.0, face)
+        ends[is_timed], wall_contact = _step_after_moving_probe(model, body, probe, wall, dt, is_timed, height)
+        test.assertFalse(wall_contact, f"timed={is_timed}: the wall contact is reported")
+    penetration = ends[True][0] + 0.01 - face
+    test.assertLess(penetration, 0.0, "timed probe pushed into the wall")
+    np.testing.assert_array_equal(ends[True], ends[False])
+
+
+def test_time_of_impact_extent_follows_model_notifications(test, device):
+    """Refresh the guard's per-body extent on every notification that changes one of its inputs."""
+    model, body, probe, _wall, _dt = _spinning_ball_with_probe(device, 0.0, None)
+    solver = _solver(model, True)
+
+    def extent(s):
+        return s._impact_timing_buffers["body_extent"].numpy()[body]
+
+    built = extent(solver)
+    edits = (
+        ("shape_transform", newton.ModelFlags.SHAPE_PROPERTIES, lambda a: a.__setitem__((probe, 2), 0.5)),
+        ("shape_margin", newton.ModelFlags.SHAPE_PROPERTIES, lambda a: a.__setitem__(probe, 0.2)),
+        ("body_com", newton.ModelFlags.BODY_INERTIAL_PROPERTIES, lambda a: a.__setitem__(body, (0.0, 0.0, -0.3))),
+    )
+    for name, flag, edit in edits:
+        array = getattr(model, name)
+        values = array.numpy()
+        edit(values)
+        array.assign(values)
+        solver.notify_model_changed(flag)
+        fresh = extent(_solver(model, True))
+        test.assertGreater(fresh, built, name)
+        test.assertAlmostEqual(float(extent(solver)), float(fresh), delta=1.0e-6, msg=name)
+        built = fresh
+
+
 class TestSteelImpactTiming(unittest.TestCase):
     pass
 
@@ -699,6 +805,8 @@ for _fn in (
     test_time_of_impact_neighbours_without_a_reported_contact_keep_their_gap,
     test_time_of_impact_times_neighbours_out_of_reach,
     test_time_of_impact_keeps_a_timed_box_off_an_unreported_static_wall,
+    test_time_of_impact_guard_follows_a_shape_moved_after_construction,
+    test_time_of_impact_extent_follows_model_notifications,
 ):
     add_function_test(TestSteelImpactTiming, _fn.__name__, _fn, devices=get_test_devices())
 add_function_test(

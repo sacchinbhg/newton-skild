@@ -6488,6 +6488,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._refresh_shared_model_sources()
         if self._friction_anchors_enabled and flags & ModelFlags.SHAPE_PROPERTIES:
             self._friction_patches.update_geometry(self.model)
+        if self._impact_timing_buffers is not None and flags & (
+            ModelFlags.SHAPE_PROPERTIES | ModelFlags.SHAPE_TYPE_AND_SOURCE | ModelFlags.BODY_INERTIAL_PROPERTIES
+        ):
+            # The time-of-impact guard's per-body extent reads shape poses, margins, local AABBs and the COMs.
+            _impact_timing.refresh_body_extents(self.model, self._impact_timing_buffers["body_extent"])
         if self._device_torsion is not None and flags & ModelFlags.SHAPE_TYPE_AND_SOURCE:
             self._device_torsion.update_shape_types(self.model)
         if (
@@ -14162,13 +14167,14 @@ class SolverSteel(SolverBase, CouplingInterface):
             "state": SimpleNamespace(joint_q=wp.zeros_like(model.joint_q), joint_qd=wp.zeros_like(model.joint_qd)),
             # The neighbour guard: each timed body's displacement bound and the default end poses of all bodies.
             "root_body": wp.array(model.joint_child.numpy()[root_joint], dtype=wp.int32, device=device),
-            "body_extent": wp.array(_impact_timing.body_extents(model), dtype=wp.float32, device=device),
+            "body_extent": wp.zeros(max(model.body_count, 1), dtype=wp.float32, device=device),
             "displacement_bound": wp.zeros(count, dtype=wp.float32, device=device),
             "neighbour_blocked": wp.zeros(count, dtype=wp.int32, device=device),
             "impact_shape_min": wp.zeros(count, dtype=wp.int32, device=device),
             "impact_shape_max": wp.zeros(count, dtype=wp.int32, device=device),
             "end_pose": SimpleNamespace(body_q=wp.zeros_like(model.body_q), body_qd=wp.zeros_like(model.body_qd)),
         }
+        _impact_timing.refresh_body_extents(model, self._impact_timing_buffers["body_extent"])
 
     def _time_of_impact_structs(self, state_in: State, contacts: Contacts):
         model = self.model

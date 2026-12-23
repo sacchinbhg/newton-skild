@@ -79,6 +79,7 @@ _COLLIDE_SHAPES = wp.constant(int(ShapeFlags.COLLIDE_SHAPES))
 # Extent of a body with an unbounded shape (a plane): large, so its timing displacement blocks every neighbour,
 # but finite, so a body whose velocity the contacts do not change still has none.
 UNBOUNDED_EXTENT = 1.0e15
+_UNBOUNDED_EXTENT = wp.constant(UNBOUNDED_EXTENT)
 
 
 def eligible_free_articulations(model, plan) -> tuple[np.ndarray, np.ndarray]:
@@ -581,38 +582,69 @@ def block_time_of_impact_after_solve(
                 split_fraction[partner] = 0.0
 
 
-def body_extents(model) -> np.ndarray:
-    """Return, per body, the largest distance of its shapes (local AABB corners plus surface margin) from its
-    center of mass, in the body frame; :data:`UNBOUNDED_EXTENT` for a body with a plane or an unbounded shape."""
-    extent = np.zeros(max(model.body_count, 1), dtype=np.float64)
-    if not model.shape_count:
-        return extent.astype(np.float32)
-    shape_body = model.shape_body.numpy()
-    shape_type = model.shape_type.numpy()
-    lower = model.shape_collision_aabb_lower.numpy().astype(np.float64)
-    upper = model.shape_collision_aabb_upper.numpy().astype(np.float64)
-    margin = model.shape_margin.numpy().astype(np.float64)
-    xform = model.shape_transform.numpy().astype(np.float64)
-    com = model.body_com.numpy().astype(np.float64)
-    corners = np.array([[i, j, k] for i in (0, 1) for j in (0, 1) for k in (0, 1)], dtype=np.float64)
-    for s in np.flatnonzero(shape_body >= 0):
-        b = int(shape_body[s])
-        if shape_type[s] == int(GeoType.PLANE) or not (np.all(np.isfinite(lower[s])) and np.all(np.isfinite(upper[s]))):
-            extent[b] = UNBOUNDED_EXTENT
-            continue
-        points = lower[s] + corners * (upper[s] - lower[s])
-        x, y, z, w = xform[s, 3:7]
-        rotation = np.array(
-            [
-                [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
-                [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-                [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
-            ]
+@wp.kernel
+def accumulate_body_extent(
+    shape_body: wp.array[int],
+    shape_type: wp.array[int],
+    shape_transform: wp.array[wp.transform],
+    shape_lower: wp.array[wp.vec3],
+    shape_upper: wp.array[wp.vec3],
+    shape_margin: wp.array[float],
+    body_com: wp.array[wp.vec3],
+    # in/out, zeroed by the caller
+    body_extent: wp.array[float],
+):
+    """Raise a body's extent to the reach of one of its shapes: the farthest local AABB corner plus the surface
+    margin, from the body's center of mass; :data:`UNBOUNDED_EXTENT` for a plane or an unbounded shape."""
+    s = wp.tid()
+    body = shape_body[s]
+    if body < 0:
+        return
+    if not _bounded_shape(s, shape_type, shape_lower, shape_upper):
+        wp.atomic_max(body_extent, body, _UNBOUNDED_EXTENT)
+        return
+    lower = shape_lower[s]
+    upper = shape_upper[s]
+    xform = shape_transform[s]
+    com = body_com[body]
+    reach = float(0.0)
+    for i in range(8):
+        corner = wp.vec3(lower[0], lower[1], lower[2])
+        if i & 1:
+            corner[0] = upper[0]
+        if i & 2:
+            corner[1] = upper[1]
+        if i & 4:
+            corner[2] = upper[2]
+        reach = wp.max(reach, wp.length(wp.transform_point(xform, corner) - com))
+    wp.atomic_max(body_extent, body, wp.min(reach + shape_margin[s], _UNBOUNDED_EXTENT))
+
+
+def refresh_body_extents(model, body_extent: wp.array) -> None:
+    """Recompute ``body_extent`` on the device from the model's current shapes, margins and centers of mass.
+
+    Reads ``shape_transform``, ``shape_margin``, the shapes' local collision AABBs and ``body_com``, so call it
+    at construction and after :attr:`~newton.ModelFlags.SHAPE_PROPERTIES`,
+    :attr:`~newton.ModelFlags.SHAPE_TYPE_AND_SOURCE` or :attr:`~newton.ModelFlags.BODY_INERTIAL_PROPERTIES`
+    notifications. Graph-capture safe.
+    """
+    body_extent.zero_()
+    if model.shape_count:
+        wp.launch(
+            accumulate_body_extent,
+            dim=model.shape_count,
+            inputs=[
+                model.shape_body,
+                model.shape_type,
+                model.shape_transform,
+                model.shape_collision_aabb_lower,
+                model.shape_collision_aabb_upper,
+                model.shape_margin,
+                model.body_com,
+            ],
+            outputs=[body_extent],
+            device=model.device,
         )
-        points = points @ rotation.T + xform[s, :3]
-        reach = float(np.max(np.linalg.norm(points - com[b], axis=1))) + float(margin[s])
-        extent[b] = min(max(extent[b], reach), UNBOUNDED_EXTENT)
-    return extent.astype(np.float32)
 
 
 @wp.kernel
