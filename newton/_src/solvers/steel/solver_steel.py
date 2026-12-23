@@ -11216,8 +11216,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._has_rigid_body_velocity_limits = self._free_rigid_bodies_have_velocity_limits()
         free_bodies = np.asarray(self._model_plan.response_free_rigid_body_indices, dtype=np.int64)
+        self._free_dofs_in_body_order = False
         if free_bodies.size:
             body_art = self._body_to_articulation.numpy()
+            self._free_dofs_in_body_order = model.joint_dof_count == 6 * model.body_count and np.array_equal(
+                self._model_plan.articulation_dof_start[body_art[free_bodies]], 6 * free_bodies
+            )
             worlds = self._model_plan.articulation_world[body_art[free_bodies]]
             self._max_free_rigid_bodies_per_world = int(np.max(np.bincount(np.maximum(worlds, 0))))
         else:
@@ -12933,6 +12937,18 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mfgs_torsion_link_rows = None
         self._mfgs_worlds_per_warp = 1
         self._init_propagation_kernels(model)
+        self._skip_split_factor = (
+            self._split_tail is not None
+            and not self._dense_row_sizes
+            and not self._mf_rows_possible
+            and self._update_mass_matrix_interval == 1
+            and not self._enable_sleeping
+        )
+        if self._skip_split_factor:
+            self._split_angular_inertia = wp.empty(model.body_count, dtype=wp.mat33, device=model.device)
+        self._share_free_twists = self._split_tail is not None and self._free_dofs_in_body_order
+        if self._share_free_twists:
+            self._propagation_body_qd = self._v_out.reshape((model.body_count, 6))
         if (
             self._propagation_grouped_pairs
             or self._parallel_contact_rows
@@ -13346,7 +13362,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             h.twist = self._propagation_body_qd
             h.prev_twist = wp.empty_like(h.twist)
             if self._grid_coloring is not None and not self._propagation_needs_body_map:
-                h.body_start = wp.array([0, model.body_count], dtype=int, device=device)
+                # Shared twists receive momentum through the generalized velocities.
+                count = 0 if self._share_free_twists else model.body_count
+                h.body_start = wp.array([0, count], dtype=int, device=device)
                 h.bodies = wp.array(np.arange(model.body_count, dtype=np.int32), dtype=int, device=device)
             else:
                 h.body_start, h.bodies = self._propagation_world_body_start, self._propagation_world_bodies
@@ -14624,53 +14642,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             and self._sleeping is None
             and not self._double_buffered
         )
-        if not shared_mass or state_in is batch_input:
-            self._stage1_crba(state_aug, dt, shared_mass=shared_mass)
-
-        # Stage 2: factor the augmented mass matrix of every articulation group.
-        self._profile_stage("factor")
-        for size in (() if shared_mass and state_in is not batch_input else self._for_sizes()):
-            if size in self._sparse_mass_matrix_sizes or size == self._sparse_diagonal_response_size:
-                continue
-            if size in self._tree_dynamics_sizes:
-                continue
-            if size in self._articulated_body_sizes:
-                self._stage2_factor_articulated_body(size, state_aug)
-                continue
-            # Fused groups were assembled and factored in stage 1.
-            if self._crba_cholesky_kernels_by_size[size] or self._crba_cholesky_warp_kernels_by_size[size]:
-                pass
-            elif self._execution_plan.use_diagonal_mass(size):
-                self._stage2_factor_diagonal(size)
-            elif self._execution_plan.use_tiled_cholesky(size):
-                self._stage2_cholesky_tiled(size)
-            elif (
-                self._rod_material is not None
-                and model.device.is_cuda
-                and size > 64
-                and self._cholesky_kernel == "auto"
-            ):
-                blocked_cholesky.factor(
-                    self._H_by_size[size],
-                    self._R_by_size[size],
-                    self._group_to_art[size],
-                    self._mass_update_mask,
-                    self._L_by_size[size],
-                    single_block=self._kernel_overrides.get("rod_cholesky", "single_block") == "single_block",
-                )
-            else:
-                self._stage2_cholesky_loop(size)
-            if size in self._Linv_by_size:
-                self._stage2_invert_lower_factor(size)
-            if self._inverse_cholesky_kernels_by_size[size] is not None:
-                wp.launch(
-                    self._inverse_cholesky_kernels_by_size[size],
-                    dim=self._n_arts_by_size[size] * 32,
-                    inputs=[self._L_by_size[size], self._group_to_art[size], self._mass_update_mask],
-                    outputs=[self._Hinv_by_size[size]],
-                    block_dim=256,
-                    device=model.device,
-                )
+        if not self._skip_split_factor and (not shared_mass or state_in is batch_input):
+            self._factor_mass(state_aug, dt, shared_mass)
 
         # Stage 3: unconstrained acceleration and velocity prediction.
         self._profile_stage("unconstrained_velocity")
@@ -17264,6 +17237,54 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Neighbouring threads solve rows of one articulation and share its factor reads.
             block_dim=32,
         )
+
+    def _factor_mass(self, state_aug: State, dt: float, shared_mass: bool):
+        """Assemble and factor the augmented mass matrices."""
+        model = self.model
+        self._stage1_crba(state_aug, dt, shared_mass=shared_mass)
+        self._profile_stage("factor")
+        for size in self._for_sizes():
+            if size in self._sparse_mass_matrix_sizes or size == self._sparse_diagonal_response_size:
+                continue
+            if size in self._tree_dynamics_sizes:
+                continue
+            if size in self._articulated_body_sizes:
+                self._stage2_factor_articulated_body(size, state_aug)
+                continue
+            # Fused groups were assembled and factored in stage 1.
+            if self._crba_cholesky_kernels_by_size[size] or self._crba_cholesky_warp_kernels_by_size[size]:
+                pass
+            elif self._execution_plan.use_diagonal_mass(size):
+                self._stage2_factor_diagonal(size)
+            elif self._execution_plan.use_tiled_cholesky(size):
+                self._stage2_cholesky_tiled(size)
+            elif (
+                self._rod_material is not None
+                and model.device.is_cuda
+                and size > 64
+                and self._cholesky_kernel == "auto"
+            ):
+                blocked_cholesky.factor(
+                    self._H_by_size[size],
+                    self._R_by_size[size],
+                    self._group_to_art[size],
+                    self._mass_update_mask,
+                    self._L_by_size[size],
+                    single_block=self._kernel_overrides.get("rod_cholesky", "single_block") == "single_block",
+                )
+            else:
+                self._stage2_cholesky_loop(size)
+            if size in self._Linv_by_size:
+                self._stage2_invert_lower_factor(size)
+            if self._inverse_cholesky_kernels_by_size[size] is not None:
+                wp.launch(
+                    self._inverse_cholesky_kernels_by_size[size],
+                    dim=self._n_arts_by_size[size] * 32,
+                    inputs=[self._L_by_size[size], self._group_to_art[size], self._mass_update_mask],
+                    outputs=[self._Hinv_by_size[size]],
+                    block_dim=256,
+                    device=model.device,
+                )
 
     def _stage1_crba(self, state_aug: State, dt: float, *, shared_mass=False):
         """Build the joint-space mass matrix of articulations due for a refresh and add drive terms."""
@@ -22472,7 +22493,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     device=model.device,
                     block_dim=self._serial_block_dim(n_arts),
                 )
-        if self._has_free_rigid_bodies:
+        if self._has_free_rigid_bodies and not self._share_free_twists:
             wp.launch(
                 refresh_propagation_free_body_qd_from_vout,
                 dim=self._free_rigid_body_count,
@@ -22618,7 +22639,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     device=model.device,
                     block_dim=self._serial_block_dim(n_arts),
                 )
-        if flush_free and self._has_free_rigid_bodies:
+        if flush_free and self._has_free_rigid_bodies and not self._share_free_twists:
             wp.launch(
                 flush_propagation_free_body_qd_to_vout,
                 dim=self._free_rigid_body_count,
