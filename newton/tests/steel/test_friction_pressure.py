@@ -182,6 +182,16 @@ def test_sliding_center_of_pressure_moves_forward(test, device):
     test.assertAlmostEqual(float(pressure[0, 0]), 0.025, delta=0.0025)
     test.assertAlmostEqual(float(pressure[0, 1]), 0.0, delta=1.0e-3)
 
+    # Restoring the pressure after reset also restores which bodies can use it.
+    history = solver.step_history()
+    solver.save_step_history(history, state=states[0])
+    regions = patches.body_regions.numpy().copy()
+    test.assertTrue(np.any(regions == 1))
+    solver.reset(states[0])
+    np.testing.assert_array_equal(patches.body_regions.numpy(), 0)
+    solver.restore_step_history(history, state=states[0])
+    np.testing.assert_array_equal(patches.body_regions.numpy(), regions)
+
 
 def _pinch(device, options, factor, roll):
     """Two pads on x sliders squeeze a 0.2 kg box with 4 N each; the box carries its weight and a torque about x of
