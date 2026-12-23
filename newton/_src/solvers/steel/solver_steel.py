@@ -3494,14 +3494,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                 serial immediate sweep.
             friction_patch_center_of_pressure: Where a two-anchor region's friction resultant and twist pivot
                 sit. ``"com"`` (the default) uses the projection of the center of mass of a body held by contacts
-                alone against static geometry, else the anchors' midpoint. ``"solved"`` (experimental) uses, for
-                every region, the center of pressure of the previous step's solved normal impulses of that region
-                (their first moment, which redundant coplanar contacts do not change), carried in the frame of the
-                smaller body. So a sliding body's friction moment loads its front edge, a pushed or tipping load
-                moves the center, and grasps and stacks get the same estimate. Use it with
-                ``friction_patch_limit_surface="ellipsoid"``: then the region's limit surface is centered there and
-                does not depend on which footprint diagonal holds the anchors. A region's first step uses the
-                ``"com"`` estimate.
+                alone against static geometry, else the anchors' midpoint. ``"solved"`` (experimental) uses the
+                center of pressure of the previous step's solved normal impulses of the region (their first moment,
+                which redundant coplanar contacts do not change), carried in the frame of the smaller body, where
+                one body of the pair is held by contacts alone and this region was its only loaded region in the
+                previous step. Its own balance then fixes the center, so a sliding body's friction moment loads
+                its front edge and a pushed or tipping load moves the center. Other regions keep the ``"com"``
+                estimate: a pinch, and a body with more than one loaded region (on two supports, or with a load on
+                top), since a common shift of their centers does not change the solve. A region's first step, and
+                the first step after :meth:`reset` of its world, also use the ``"com"`` estimate. Requires
+                ``friction_patch_limit_surface="ellipsoid"``: the region's limit surface is then centered there and
+                does not depend on which footprint diagonal holds the anchors. With ``friction_anchor_beta=0`` the
+                option has no effect.
             friction_history_compact: Carry the friction-anchor history as a packed table of the
                 live friction locations (the carried fields only, in key order) instead of
                 mirroring the whole contact frame. While no record is dropped the carried history,
@@ -4651,6 +4655,18 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise ValueError(
                 "friction_patch_center_of_pressure must be 'com' or 'solved', "
                 f"got {friction_patch_center_of_pressure!r}"
+            )
+        if friction_patch_center_of_pressure == "solved" and friction_patch_limit_surface != "ellipsoid":
+            raise ValueError(
+                'friction_patch_center_of_pressure="solved" requires friction_patch_limit_surface="ellipsoid", '
+                f"got {friction_patch_limit_surface!r}"
+            )
+        if friction_patch_center_of_pressure == "solved" and not self._friction_anchors_enabled:
+            warnings.warn(
+                'friction_patch_center_of_pressure="solved" places friction patches; with friction_anchor_beta=0 '
+                "the solver uses point friction and the option has no effect.",
+                NewtonWarning,
+                stacklevel=2,
             )
         self._friction_patch_center_of_pressure = friction_patch_center_of_pressure
         self._friction_patch_solved_pressure = (

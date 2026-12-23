@@ -236,19 +236,101 @@ def test_pinch_holds_twist_inside_the_limit(test, device):
             test.assertGreater(_pinch(device, _SOLVED, 1.1, roll), 0.3)
 
 
+def _reset_run(device, options, slide, mask, reset=True):
+    """One resting cube per world, 1 m apart. The cubes with ``slide`` set slide at 1 m/s for 6 steps; the cubes of
+    the worlds ``mask`` selects (every world for None) are then put back at rest and, with ``reset``, the solver is
+    reset with ``mask``; every cube is pushed with 4 N at 2 cm beside its center of mass for 3 steps. Returns the
+    final body poses and velocities."""
+    template = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, mu_torsional=0.0, mu_rolling=0.0, density=1000.0)
+    body = template.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity()))
+    template.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    SolverSteel.register_custom_attributes(builder)
+    builder.add_ground_plane(cfg=cfg)
+    builder.replicate(template, len(slide), spacing=(0.0, 1.0, 0.0))
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, **options)
+    solver._default_angular_damping.fill_(0.0)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    states = [model.state(), model.state()]
+    control = model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+
+    def step(wrenches=None):
+        pipeline.collide(states[0], contacts)
+        states[0].clear_forces()
+        if wrenches is not None:
+            states[0].body_f.assign(wrenches)
+        solver.step(states[0], states[1], control, contacts, 1.0 / 240.0)
+        states.reverse()
+
+    for _ in range(24):
+        step()
+    names = ("body_q", "body_qd", "joint_q", "joint_qd")
+    rest = {name: getattr(states[0], name).numpy().copy() for name in names}
+    _launch(states, [[1.0 if moving else 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] for moving in slide])
+    for _ in range(6):
+        step()
+    selected = np.ones(len(slide), dtype=bool) if mask is None else np.asarray(mask[: len(slide)], dtype=bool)
+    for name in names:
+        values = getattr(states[0], name).numpy()
+        rows = values.reshape(len(slide), -1)
+        rows[selected] = rest[name].reshape(len(slide), -1)[selected]
+        getattr(states[0], name).assign(values)
+    if reset:
+        solver.reset(states[0], None if mask is None else wp.array(mask, dtype=wp.bool, device=device))
+    wrenches = np.zeros((len(slide), 6), dtype=np.float32)
+    wrenches[:, 0] = 4.0
+    wrenches[:, 5] = -0.02 * 4.0
+    for _ in range(3):
+        step(wrenches)
+    return states[0].body_q.numpy(), states[0].body_qd.numpy()
+
+
+def test_reset_discards_the_solved_center(test, device):
+    """After a reset, a cube that slid and was put back at rest moves bit for bit like one that rested: the center of
+    pressure solved while it slid (2.5 cm ahead) is not used again. The ``"com"`` estimate does the same."""
+    for options in (_SOLVED, {"friction_patch_limit_surface": "ellipsoid"}):
+        with test.subTest(options=options):
+            slid = _reset_run(device, options, [True], None)
+            rested = _reset_run(device, options, [False], None)
+            np.testing.assert_array_equal(slid[0], rested[0])
+            np.testing.assert_array_equal(slid[1], rested[1])
+
+
+def test_masked_reset_keeps_other_worlds_centers(test, device):
+    """A reset of world 0 alone discards its solved center as a full reset does, and world 1, still sliding, keeps
+    its own: it moves bit for bit as without the reset."""
+    for options in (_SOLVED, {"friction_patch_limit_surface": "ellipsoid"}):
+        with test.subTest(options=options):
+            mask = [True, False, False]
+            reset = _reset_run(device, options, [True, True], mask)
+            rested = _reset_run(device, options, [False, True], mask)
+            kept = _reset_run(device, options, [True, True], mask, reset=False)
+            np.testing.assert_array_equal(reset[0][0], rested[0][0])
+            np.testing.assert_array_equal(reset[1][0], rested[1][0])
+            np.testing.assert_array_equal(reset[0][1], kept[0][1])
+            np.testing.assert_array_equal(reset[1][1], kept[1][1])
+
+
 def test_center_of_pressure_options(test, device):
-    """Option values, the combinations it rejects, and no extra buffers by default."""
+    """Option values, the combinations it rejects or ignores, and no extra buffers by default."""
     model, solver, _step, _states = _cubes(device, [0.0], {})
     test.assertEqual(solver.friction_patch_center_of_pressure, "com")
     test.assertEqual(solver._friction_patches.current.pressure.shape[0], 0)
     test.assertEqual(solver._friction_patches.body_regions.shape[0], 0)
     with test.assertRaisesRegex(ValueError, "friction_patch_center_of_pressure"):
         SolverSteel(model, friction_patch_center_of_pressure="middle")
+    with test.assertRaisesRegex(ValueError, "ellipsoid"):
+        SolverSteel(model, friction_patch_center_of_pressure="solved")
     with test.assertRaisesRegex(NotImplementedError, "friction_history_compact"):
-        SolverSteel(model, friction_patch_center_of_pressure="solved", friction_history_compact=True)
+        SolverSteel(model, **_SOLVED, friction_history_compact=True)
     solved = SolverSteel(model, **_SOLVED)
     test.assertGreater(solved._friction_patches.current.pressure.shape[0], 0)
-    point = SolverSteel(model, friction_patch_center_of_pressure="solved", friction_anchor_beta=0.0)
+    with test.assertWarnsRegex(newton.NewtonWarning, "friction_patch_center_of_pressure"):
+        point = SolverSteel(model, **_SOLVED, friction_anchor_beta=0.0)
     test.assertFalse(point._friction_patch_solved_pressure)
 
 
@@ -263,6 +345,8 @@ for _fn in (
     test_slope_holds_at_nine_tenths_of_the_slip_limit,
     test_sliding_center_of_pressure_moves_forward,
     test_pinch_holds_twist_inside_the_limit,
+    test_reset_discards_the_solved_center,
+    test_masked_reset_keeps_other_worlds_centers,
     test_center_of_pressure_options,
 ):
     add_function_test(TestSteelFrictionSolvedPressure, _fn.__name__, _fn, devices=get_test_devices())

@@ -1822,6 +1822,22 @@ def _reset_history(world_mask: wp.array[wp.bool], world_count: int, body_world: 
 
 
 @wp.kernel(enable_backward=False)
+def _reset_body_regions(
+    world_mask: wp.array[wp.bool], world_count: int, body_world: wp.array[int], body_regions: wp.array[int]
+):
+    """Forget the loaded regions of the selected worlds' bodies, or of every body without a mask.
+
+    ``friction_patch_center_of_pressure="solved"`` only. A body without a loaded region is not determinate, so the
+    first build after a reset takes the ``"com"`` estimate instead of the center carried from before it.
+    """
+    body = wp.tid()
+    if world_mask:
+        if not reset_world_selected(body_world[body], world_mask, world_count):
+            return
+    body_regions[body] = 0
+
+
+@wp.kernel(enable_backward=False)
 def _history_flags(count: wp.array[wp.int32], frame: _PatchFrame, flags: wp.array[int]):
     """1 at every sorted position below the contact count whose contact is a friction location carrying history."""
     i = wp.tid()
@@ -2732,13 +2748,24 @@ class _FrictionPatchState:
         )
 
     def reset(self, world_mask, world_count):
-        """Discard the carried anchors of the worlds selected by a ``(world_count + 1,)`` mask."""
+        """Discard the carried anchors of the worlds selected by a ``(world_count + 1,)`` mask.
+
+        With ``pressure`` it also forgets the selected bodies' loaded regions, so their carried centers of pressure
+        are not used again.
+        """
         wp.launch(
             _reset_history,
             dim=self._active_capacity if self._vmm_enabled else self.previous.valid.shape[0],
             inputs=[world_mask, world_count, self.body_world, self.previous],
             device=self.body_world.device,
         )
+        if self.body_regions.shape[0]:
+            wp.launch(
+                _reset_body_regions,
+                dim=self.body_regions.shape[0],
+                inputs=[world_mask, world_count, self.body_world, self.body_regions],
+                device=self.body_world.device,
+            )
 
 
 @wp.func
@@ -3137,7 +3164,8 @@ def _solved_pressure_kernel(kernel: wp.Kernel, **options) -> wp.Kernel:
     """Return a copy of ``kernel`` compiled with ``_SOLVED_PRESSURE = True``.
 
     The copy reads its globals from a snapshot of this module's with the switch set, so the default kernel keeps no
-    branch, argument load or register of ``friction_patch_center_of_pressure="solved"``.
+    branch, argument load or register of ``friction_patch_center_of_pressure="solved"``. A unique module does not get
+    this module's options, so the copy is given :data:`WARP_DETERMINISM_OFF` itself.
     """
     func = kernel.func
     module_globals = dict(func.__globals__)
@@ -3147,7 +3175,7 @@ def _solved_pressure_kernel(kernel: wp.Kernel, **options) -> wp.Kernel:
     copy.__qualname__ = func.__qualname__
     copy.__module__ = func.__module__
     copy.__doc__ = func.__doc__
-    return wp.kernel(enable_backward=False, module="unique", **options)(copy)
+    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF, **options)(copy)
 
 
 _build_solved_pressure = _solved_pressure_kernel(_build, cuda_max_registers=96)
