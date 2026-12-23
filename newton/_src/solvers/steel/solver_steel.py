@@ -23270,7 +23270,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._local_joints.solve(
                     self,
                     propagation_rhs is self._propagation_rhs,
-                    not self._propagation_only_sizes or last or temporal_input is not None,
+                    flush=True,
                     reverse=local_iter >= (iterations + 1) // 2,
                     merge_payloads=merge_payloads,
                 )
