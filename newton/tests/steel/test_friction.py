@@ -3787,6 +3787,66 @@ def test_ellipsoid_sliding_spinning_box_stops_both_motions_together(test, device
     test.assertGreater(math.degrees(abs(_yaw(states[0].body_q.numpy()[0]) - yaw0)), 33.0)
 
 
+def _split_box_spin(device, limit_surface, support_between):
+    """Slide and spin a 10 cm box made of two half boxes on a static box (1 m/s, 6 rad/s, mu 0.5) for 1 s at 60 Hz.
+
+    The support is added before both halves or between them; between them, the box's two anchors list the bodies in
+    opposite orders. Returns the final yaw [rad] and the peak velocity component.
+    """
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.rigid_gap = 0.005
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, mu_torsional=0.0, mu_rolling=0.0, density=1000.0)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity()))
+
+    def add_half(x):
+        xform = wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity())
+        builder.add_shape_box(body, xform=xform, hx=0.025, hy=0.05, hz=0.05, cfg=cfg)
+
+    def add_support():
+        xform = wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity())
+        builder.add_shape_box(-1, xform=xform, hx=1.0, hy=1.0, hz=0.1, cfg=cfg)
+
+    if not support_between:
+        add_support()
+    add_half(-0.025)
+    if support_between:
+        add_support()
+    add_half(0.025)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, friction_patch_limit_surface=limit_surface, iterations=12)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    states = [model.state(), model.state()]
+    control = model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
+    qd = np.array([[1.0, 0.0, 0.0, 0.0, 0.0, 6.0]], dtype=np.float32)
+    states[0].body_qd.assign(qd)
+    states[0].joint_qd.assign(qd[0])
+    peak = 0.0
+    for _ in range(60):
+        pipeline.collide(states[0], contacts)
+        states[0].clear_forces()
+        solver.step(states[0], states[1], control, contacts, 1.0 / 60.0)
+        states.reverse()
+        peak = max(peak, float(np.abs(states[0].body_qd.numpy()[0]).max()))
+    return _yaw(states[0].body_q.numpy()[0]), peak
+
+
+def test_ellipsoid_anchors_in_opposite_body_orders(test, device):
+    """A box of two shapes whose support's shape index lies between them moves as with the support added first.
+
+    Its two anchors then list the bodies in opposite orders. The coupled solve must act on each anchor's own side and
+    read the partner's tangents in the patch frame; otherwise the box spun up past its initial 6 rad/s.
+    """
+    for limit_surface in ("anchors", "ellipsoid"):
+        with test.subTest(limit_surface=limit_surface):
+            yaw_first, peak_first = _split_box_spin(device, limit_surface, False)
+            yaw_between, peak_between = _split_box_spin(device, limit_surface, True)
+            test.assertLessEqual(peak_first, 6.0 + 1.0e-3)
+            test.assertLessEqual(peak_between, 6.0 + 1.0e-3)
+            test.assertAlmostEqual(yaw_between, yaw_first, delta=1.0e-2)
+
+
 def _jointed_box(device, axes):
     """A 0.16 x 0.08 x 0.1 m box on a D6 joint with the linear ``axes`` free, resting on the ground (mu 0.5)."""
     builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
@@ -3975,6 +4035,7 @@ for _fn in (
     test_ellipsoid_holds_and_slips_at_the_exact_limit_surface,
     test_ellipsoid_sliding_spinning_box_stops_both_motions_together,
     test_ellipsoid_holds_a_box_jointed_without_a_tangent,
+    test_ellipsoid_anchors_in_opposite_body_orders,
     test_ellipsoid_without_anchors_warns,
     test_patch_ellipsoid_solve_bounds_friction_with_a_null_direction,
     test_patch_ellipsoid_solve_matches_a_reference,

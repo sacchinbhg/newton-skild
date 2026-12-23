@@ -2545,6 +2545,16 @@ def coupled_patch_partner(parents: wp.array2d[int], mu: wp.array2d[float], world
     return int(-1)
 
 
+@wp.func
+def mf_anchor_reversed(dof_a: wp.array2d[int], dof_b: wp.array2d[int], world: int, row: int, other: int):
+    """Whether free-body row ``other`` lists its two bodies in the opposite order of ``row`` (the same pair).
+
+    Both anchors of a patch join the same two bodies, but each takes its contact's shape order: when one body has
+    several shapes and the other body's shape index lies between them, the anchors' orders differ.
+    """
+    return dof_a[world, other] != dof_a[world, row] or dof_b[world, other] != dof_b[world, row]
+
+
 @wp.kernel(enable_backward=False)
 def seed_patch_impulses(
     count: wp.array[int],
