@@ -2746,6 +2746,26 @@ def refresh_masked_body_inertia(
 
 
 @wp.func
+def _net_wrench_at_com(
+    child: int,
+    f_t_s: wp.spatial_vector,
+    com_rel: wp.vec3,
+    body_fb_s: wp.array[wp.spatial_vector],
+    body_f_ext: wp.array[wp.spatial_vector],
+    body_flags: wp.array[wp.int32],
+):
+    """Subtract the external COM wrench in the articulation's origin frame."""
+    f_ext_com = wp.spatial_vector()
+    if (body_flags[child] & BodyFlags.KINEMATIC) == 0:
+        f_ext_com = body_f_ext[child]
+    f_ext_f = wp.spatial_bottom(f_ext_com)
+    f_ext_t = wp.spatial_top(f_ext_com)
+    tau_origin = f_ext_f + wp.cross(com_rel, f_ext_t)
+    f_ext_origin = wp.spatial_vector(f_ext_t, tau_origin)
+    return body_fb_s[child] + f_t_s - f_ext_origin
+
+
+@wp.func
 def _compute_body_net_wrench(
     child: int,
     f_t_s: wp.spatial_vector,
@@ -2757,16 +2777,8 @@ def _compute_body_net_wrench(
     body_com: wp.array[wp.vec3],
 ):
     """Subtract the external COM wrench in the articulation's origin frame."""
-    f_ext_com = wp.spatial_vector()
-    if (body_flags[child] & BodyFlags.KINEMATIC) == 0:
-        f_ext_com = body_f_ext[child]
-    f_ext_f = wp.spatial_bottom(f_ext_com)
-    f_ext_t = wp.spatial_top(f_ext_com)
-    com_world = wp.transform_point(body_q[child], body_com[child])
-    com_rel = com_world - origin
-    tau_origin = f_ext_f + wp.cross(com_rel, f_ext_t)
-    f_ext_origin = wp.spatial_vector(f_ext_t, tau_origin)
-    return body_fb_s[child] + f_t_s - f_ext_origin
+    com_rel = wp.transform_point(body_q[child], body_com[child]) - origin
+    return _net_wrench_at_com(child, f_t_s, com_rel, body_fb_s, body_f_ext, body_flags)
 
 
 _FLOAT32_MAX = wp.constant(3.4028234663852886e38)
@@ -5576,10 +5588,7 @@ def accumulate_connect_wrenches_from_impulses(
     applied, so a row impulse maps back to the force ``e * lambda * inv_norm / dt``: ``+`` on the parent and ``-`` on
     the child, at the points the row's Jacobian uses (the anchors' midpoint where the row builder set
     ``connect_at_midpoint``, otherwise each body's own anchor). A body of the closure's
-    articulation takes the row builder's anchor offset from its COM, ``connect_lever``, placed at
-    its COM about the articulation origin as the report's other terms are, so the reported torque
-    about the COM is the one the solved row applied. At a midpoint both reactions take the
-    parent's arm, so they add no couple. A prescribed parent outside the articulation takes its
+    articulation uses the row's lever about the root COM. A prescribed parent outside the articulation takes its
     world anchor. A REVOLUTE closure's two hinge rows and a FIXED closure's three rotation rows
     map back to the couple ``e_i * lambda * inv_norm / dt`` the same way.
     Given ``side_wrench``, sides ``connect_side_start + 2 * k`` (parent) and ``+ 1`` (child) hold the wrenches instead.
@@ -5601,14 +5610,8 @@ def accumulate_connect_wrenches_from_impulses(
     p_a = wp.transform_get_translation(joint_X_p[joint])
     if body_p >= 0 and not parent_in_articulation:
         p_a = wp.transform_point(body_q[body_p], p_a)
-    origin = articulation_origin[connect_art[k]]
-    arm_a = wp.vec3(0.0)
-    if parent_in_articulation:
-        arm_a = wp.transform_point(body_q[body_p], body_com[body_p]) - origin + connect_lever[k, 0]
-    arm_b = wp.transform_point(body_q[body_c], body_com[body_c]) - origin + connect_lever[k, 1]
-    if connect_at_midpoint[k] != 0:
-        # Both reactions act at the midpoint: one arm keeps their couple at zero.
-        arm_b = arm_a
+    arm_a = connect_lever[k, 0]
+    arm_b = connect_lever[k, 1]
     for axis in range(3):
         slot = base_slot + axis
         if slot >= world_constraint_count[world] or world_row_type[world, slot] != PGS_CONSTRAINT_TYPE_CONNECT:
@@ -5713,6 +5716,7 @@ def eval_post_solve_parent_wrenches(
     body_flags: wp.array[wp.int32],
     body_q: wp.array[wp.transform],
     body_com: wp.array[wp.vec3],
+    body_rel_t: wp.array[wp.vec3],
     body_mass: wp.array[float],
     body_inertia: wp.array[wp.mat33],
     articulation_origin: wp.array[wp.vec3],
@@ -5736,6 +5740,10 @@ def eval_post_solve_parent_wrenches(
     start = articulation_start[articulation]
     end = articulation_joint_end[articulation]
     origin = articulation_origin[articulation]
+    root_com = wp.vec3()
+    if body_rel_t and start < end:
+        root = joint_child[start]
+        root_com = body_rel_t[root] + wp.quat_rotate(wp.transform_get_rotation(body_q[root]), body_com[root])
     for i in range(start, end):
         parent = joint_parent[i]
         child = joint_child[i]
@@ -5755,23 +5763,27 @@ def eval_post_solve_parent_wrenches(
         parent = joint_parent[i]
         child = joint_child[i]
         X_wb = body_q[child]
-        com_world = wp.transform_point(X_wb, body_com[child])
-        com_rel = com_world - origin
+        # Match write_body_dynamics when combining the acceleration wrench with the saved bias.
+        solve_com = wp.transform_point(X_wb, body_com[child]) - origin
         mass = body_mass[child]
         com, inertia_origin = transform_com_inertia_terms(
-            wp.transform(com_rel, wp.transform_get_rotation(X_wb)), mass, body_inertia[child]
+            wp.transform(solve_com, wp.transform_get_rotation(X_wb)), mass, body_inertia[child]
         )
-        f_s = _compute_body_net_wrench(
+        inertial = mul_com_spatial_inertia(mass, com, inertia_origin, body_a_s[child])
+        com_rel = solve_com
+        if body_rel_t:
+            # Transport only this body's inertial and bias forces to the precise COM. Subtree
+            # and CONNECT moments already use the root-relative arms and must not shift again.
+            com_rel = body_rel_t[child] + wp.quat_rotate(wp.transform_get_rotation(X_wb), body_com[child]) - root_com
+            own_force = wp.spatial_top(body_fb_s[child] + inertial)
+            inertial += wp.spatial_vector(wp.vec3(), wp.cross(com_rel - solve_com, own_force))
+        f_s = _net_wrench_at_com(
             child,
-            body_ft_s[child]
-            + mul_com_spatial_inertia(mass, com, inertia_origin, body_a_s[child])
-            - body_contact_wrench[child],
-            origin,
+            body_ft_s[child] + inertial - body_contact_wrench[child],
+            com_rel,
             body_fb_s,
             body_f_ext,
             body_flags,
-            body_q,
-            body_com,
         )
         if parent >= 0:
             body_ft_s[parent] = body_ft_s[parent] + f_s
@@ -7145,8 +7157,7 @@ def populate_connect_J_for_size(
     gap of two nearby anchors would inherit and the normalization above would amplify. A rotation
     DOF turns the anchors about its joint's pivot from the same relative poses
     (``joint_pivot_rel_t``, or the child COM for FREE and DISTANCE joints), so an anchor on a hinge
-    axis stays inert there too. ``connect_lever`` keeps the parent and child anchors relative to
-    each body's COM, for the force report.
+    axis stays inert there too. ``connect_lever`` stores both row arms about the root COM.
     With ``defer`` nonzero every row is written unnormalized (the point rows and a FIXED
     closure's rotation rows along the world axes), and :func:`rebasis_connect_rows_for_size`
     rotates each row group into its eigenbasis and normalizes it. ``connect_row_dir`` keeps each
@@ -7211,12 +7222,8 @@ def populate_connect_J_for_size(
         rel_b = rel_a
     if r == 0:
         connect_at_midpoint[k] = int(at_midpoint)
-        # The force report places each lever at its body's COM, in the frame of its other terms.
-        if body_p >= 0 and not prescribed:
-            com_a = body_rel_t[body_p] + wp.quat_rotate(wp.transform_get_rotation(body_q[body_p]), body_com[body_p])
-            connect_lever[k, 0] = rel_a - (com_a - origin)
-        com_b = body_rel_t[body_c] + wp.quat_rotate(wp.transform_get_rotation(body_q[body_c]), body_com[body_c])
-        connect_lever[k, 1] = rel_b - (com_b - origin)
+        connect_lever[k, 0] = rel_a
+        connect_lever[k, 1] = rel_b
 
     if r < 3:
         axis = r

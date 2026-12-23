@@ -15282,6 +15282,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 model.body_flags,
                 state_in.body_q,
                 model.body_com,
+                self._body_rel_t if self._articulated_contact_response == "immediate" else None,
                 model.body_mass,
                 model.body_inertia,
                 self._articulation_origin,

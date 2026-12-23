@@ -4785,6 +4785,7 @@ class DifferentiableStep:
                     model.body_flags,
                     b.body_q,
                     model.body_com,
+                    None,
                     model.body_mass,
                     model.body_inertia,
                     b.articulation_origin,
