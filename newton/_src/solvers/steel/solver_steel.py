@@ -276,6 +276,7 @@ from .kernels import (
     copy_free_rigid_propagation_body_response,
     copy_unarticulated_body_state,
     count_propagation_joint_split,
+    count_temporal_joint_split,
     crba_fill_par_dof,
     detect_coupled_mimic_rows,
     diag_from_JY_par_art,
@@ -320,6 +321,7 @@ from .kernels import (
     mark_propagation_bodies,
     mask_passive_spring_stiffness,
     max_propagation_articulation_activity,
+    normalize_propagation_split,
     offset64,
     place_propagation_ring_overflow,
     populate_connect_J_for_size,
@@ -22138,7 +22140,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_prefactored = False
         self._propagation_body_split_seen.zero_()
         self._propagation_joint_split.zero_()
-        if self._propagation_weighted_split:
+        if self._propagation_weighted_split and self._temporal_steps == 1:
             self._propagation_body_activity.zero_()
             self._propagation_articulation_activity.zero_()
             wp.launch(
@@ -22175,22 +22177,43 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._propagation_body_split_weight],
                 device=model.device,
             )
-        wp.launch(
-            count_propagation_joint_split,
-            dim=self._world_count * self._propagation_max_constraints,
-            inputs=[
-                self._propagation_constraint_count,
-                self._propagation_body_a,
-                self._propagation_body_b,
-                self._propagation_max_constraints,
-                self._body_to_joint,
-                model.joint_parent,
-                self._propagation_split_max_depth,
-                self._propagation_body_split_weight,
-            ],
-            outputs=[self._propagation_body_split_seen, self._propagation_joint_split],
-            device=model.device,
-        )
+        if self._temporal_steps > 1:
+            if not self._free_only_response:
+                wp.launch(
+                    count_temporal_joint_split,
+                    dim=(self._world_count, self._propagation_row_lanes),
+                    inputs=[
+                        self._propagation_constraint_count,
+                        self._propagation_body_a,
+                        self._propagation_body_b,
+                        self._propagation_max_constraints,
+                        self._propagation_row_lanes,
+                        self._body_to_joint,
+                        model.joint_parent,
+                        self._propagation_split_max_depth,
+                        self._body_to_articulation,
+                        self._is_free_rigid,
+                    ],
+                    outputs=[self._propagation_body_split_seen, self._propagation_joint_split],
+                    device=model.device,
+                )
+        else:
+            wp.launch(
+                count_propagation_joint_split,
+                dim=self._world_count * self._propagation_max_constraints,
+                inputs=[
+                    self._propagation_constraint_count,
+                    self._propagation_body_a,
+                    self._propagation_body_b,
+                    self._propagation_max_constraints,
+                    self._body_to_joint,
+                    model.joint_parent,
+                    self._propagation_split_max_depth,
+                    self._propagation_body_split_weight,
+                ],
+                outputs=[self._propagation_body_split_seen, self._propagation_joint_split],
+                device=model.device,
+            )
         tree_sizes = self._propagation_tree_sizes
         if self._provider_propagation is not None:
             self._provider_propagation.project(self, state_aug)
@@ -22322,7 +22345,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._propagation_body_response, self._propagation_body_response_split],
                 device=model.device,
             )
-        if self._propagation_weighted_split:
+        if self._temporal_steps > 1 and not self._free_only_response:
+            wp.launch(
+                normalize_propagation_split,
+                dim=(model.body_count, 36),
+                inputs=[self._propagation_body_split_seen],
+                outputs=[self._propagation_body_response_split],
+                device=model.device,
+            )
+        elif self._propagation_weighted_split and self._temporal_steps == 1:
             wp.launch(
                 scale_propagation_split_response,
                 dim=model.body_count,

@@ -13492,6 +13492,58 @@ def scale_propagation_split_response(
 
 
 @wp.kernel
+def count_temporal_joint_split(
+    propagation_constraint_count: wp.array[int],
+    propagation_body_a: wp.array2d[int],
+    propagation_body_b: wp.array2d[int],
+    propagation_max_constraints: int,
+    row_lanes: int,
+    body_to_joint: wp.array[int],
+    joint_parent: wp.array[int],
+    max_depth: int,
+    body_to_articulation: wp.array[int],
+    temporal_free_rigid: wp.array[int],
+    # outputs
+    propagation_body_split_seen: wp.array[int],
+    propagation_joint_split: wp.array[int],
+):
+    """Count temporal rows on each link and each joint on its path to the root."""
+    world, lane = wp.tid()
+    for i in range(lane, wp.min(propagation_constraint_count[world], propagation_max_constraints), row_lanes):
+        for side in range(2):
+            body = propagation_body_a[world, i]
+            if side == 1:
+                body = propagation_body_b[world, i]
+            if body < 0:
+                continue
+            art = body_to_articulation[body]
+            if art < 0 or temporal_free_rigid[art] != 0:
+                continue
+            wp.atomic_add(propagation_body_split_seen, body, 1)
+            joint = body_to_joint[body]
+            for _depth in range(max_depth):
+                if joint < 0:
+                    break
+                wp.atomic_add(propagation_joint_split, joint, 1)
+                parent = joint_parent[joint]
+                joint = -1
+                if parent >= 0:
+                    joint = body_to_joint[parent]
+
+
+@wp.kernel
+def normalize_propagation_split(body_rows: wp.array[int], split: wp.array3d[float]):
+    """Scale each shared joint term by subtree rows / link rows, leaving private terms unchanged."""
+    body, element = wp.tid()
+    rows = body_rows[body]
+    if rows > 1:
+        # The reciprocal factors sum to one per joint, preserving the simultaneous impulse bound.
+        r = element // 6
+        c = element % 6
+        split[body, r, c] = split[body, r, c] / float(rows)
+
+
+@wp.kernel
 def count_propagation_joint_split(
     propagation_constraint_count: wp.array[int],
     propagation_body_a: wp.array2d[int],
