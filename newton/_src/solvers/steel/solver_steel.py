@@ -207,6 +207,7 @@ from .kernels import (
     accumulate_sparse_diagonal_response_diag,
     accumulate_temporal_velocity,
     accumulate_torsion_wrenches_from_impulses,
+    add_free_root_angular_velocity_offset,
     add_torsion_couples_to_contact_f,
     advance_propagation_connect_counter,
     advance_temporal_contacts,
@@ -219,6 +220,7 @@ from .kernels import (
     allocate_world_contact_slots,
     apply_augmented_mass_diagonal_grouped,
     apply_free_root_damping,
+    apply_free_root_midpoint_rotation,
     apply_free_root_transport_to_predictor,
     apply_free_root_velocity_corrections,
     apply_mf_warmstart_impulses,
@@ -2993,6 +2995,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     differentiable_options = _ConstructionOption()
     drive_stiffness_theta = _ConstructionOption()
     velocity_terms_theta = _ConstructionOption()
+    free_rigid_rotation = _ConstructionOption()
     closure_row_basis = _ConstructionOption()
     mass_solve = _ConstructionOption()
     parallel_tree_ab_factor_max_articulations = _ConstructionOption()
@@ -3327,6 +3330,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         nesterov_momentum: bool | None = None,
         drive_stiffness_theta: float = 1.0,
         velocity_terms_theta: float = 0.0,
+        free_rigid_rotation: Literal["end", "midpoint"] = "end",
         closure_row_basis: Literal["eig", "world"] = "eig",
         differentiable: bool = False,
         differentiable_options: DifferentiableOptions | None = None,
@@ -4361,6 +4365,24 @@ class SolverSteel(SolverBase, CouplingInterface):
                 articulations whose input velocity is, bitwise, the one the previous step published; a written
                 velocity or a :meth:`reset` of their world drops it. Single free rigid bodies keep their own
                 gyroscopic update. Construction-only.
+            free_rigid_rotation: How a single free rigid body's orientation and angular velocity advance over
+                a step. The body-frame gyroscopic update conserves kinetic energy and the magnitude of the
+                angular momentum. ``"end"`` (the default) turns the body by the end-of-step angular velocity.
+                The direction of the world angular momentum then drifts at first order in ``dt``: a
+                torque-free body with inertia ``diag(0.001, 0.02, 0.0205)`` spinning at ``(20, 4, 10)``
+                rad/s tilts its angular momentum by 0.64 rad in 2 s at 30 Hz and by 0.04 rad at 480 Hz.
+                Contact moments also turn the spin: a fast top on a frictionless plane falls over at every
+                step up to 960 Hz. ``"midpoint"`` turns the body by the product of the gyroscopic
+                microsteps' midpoint rotations, the rotation that carries the end-of-step body angular
+                momentum back onto the start-of-step one. It publishes the angular velocity that carries
+                the predicted angular momentum plus the constraint impulses' moment in the end-of-step pose,
+                scaled down if it would carry more kinetic energy than the prediction plus the impulses'
+                work. Torque-free, or under applied torques only, the world angular momentum then changes
+                by exactly the applied torque impulse (to the gyroscopic iteration tolerance) and the
+                energy is kept as before; in contact the fast top keeps its tilt at 120 Hz. Contact and joint impulses still
+                turn the body by their end-of-step velocity change. Bodies with isotropic inertia are
+                unaffected. Costs one small kernel per step over the free roots. Not supported with
+                ``differentiable=True``. Construction-only.
             closure_row_basis: Directions of a loop-closing joint's rows: its three point rows, a FIXED
                 closure's three rotation rows and a REVOLUTE closure's two hinge-alignment rows. Each row is
                 normalized, and a row whose norm is below ``1e-4`` is inert. ``"eig"`` (the default) builds each
@@ -4637,6 +4659,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     "nesterov_momentum": nesterov_momentum,
                     "reuse_kinematics": reuse_kinematics,
                     "velocity_terms_theta": velocity_terms_theta,
+                    "free_rigid_rotation": free_rigid_rotation,
                     "virtual_memory_buffers": virtual_memory_buffers,
                 },
             )
@@ -4838,6 +4861,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Above 0.5 the lagged step adds energy on fast loops and diverges sooner (see the docstring).
             raise ValueError(f"velocity_terms_theta must be in [0, 0.5], got {velocity_terms_theta}")
         self._velocity_terms_theta = velocity_terms_theta
+        if free_rigid_rotation not in ("end", "midpoint"):
+            raise ValueError(f"free_rigid_rotation must be 'end' or 'midpoint', got {free_rigid_rotation!r}")
+        self._free_rigid_rotation = free_rigid_rotation
         if virtual_memory_growth not in ("auto", "sync", "next_step"):
             raise ValueError(
                 f"virtual_memory_growth must be 'auto', 'sync' or 'next_step', got {virtual_memory_growth!r}"
@@ -11300,6 +11326,19 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._max_free_rigid_bodies_per_world = 0
         self._free_root_anchor = wp.empty(model.articulation_count, dtype=wp.quat, device=model.device)
         self._free_root_rotation = wp.empty(max(self._free_root_joint_count, 1), dtype=wp.quat, device=model.device)
+        self._free_root_midpoint_rotation = self._free_rigid_rotation == "midpoint" and bool(
+            self._free_rigid_body_count
+        )
+        # Per-root records of the midpoint turn (see apply_free_root_velocity_corrections).
+        midpoint_roots = max(self._free_root_joint_count, 1) if self._free_root_midpoint_rotation else 1
+        self._midpoint_offset = wp.zeros(midpoint_roots, dtype=wp.vec3, device=model.device)
+        self._midpoint_frame = wp.zeros(midpoint_roots, dtype=wp.quat, device=model.device)
+        self._midpoint_inertia = wp.zeros(midpoint_roots, dtype=wp.mat33, device=model.device)
+        self._midpoint_velocity = wp.zeros(midpoint_roots, dtype=wp.vec3, device=model.device)
+        self._midpoint_published_correction = wp.zeros(midpoint_roots, dtype=wp.vec3, device=model.device)
+        if self._free_root_midpoint_rotation:
+            self._midpoint_start_q = wp.empty_like(model.joint_q)
+            self._midpoint_start_qd = wp.empty_like(model.joint_qd)
         self._refresh_free_root_anchors()
 
     def _free_rigid_bodies_have_velocity_limits(self) -> bool:
@@ -14865,6 +14904,21 @@ class SolverSteel(SolverBase, CouplingInterface):
                     outputs=[self._v_out],
                     device=model.device,
                 )
+            if self._free_root_midpoint_rotation:
+                # Publish the velocity pass's result with the momentum correction of the position pass.
+                wp.launch(
+                    add_free_root_angular_velocity_offset,
+                    dim=self._predictor_root_count,
+                    inputs=[
+                        self._predictor_roots,
+                        model.joint_qd_start,
+                        self._kinematic_joint_mask,
+                        self._dynamics_joint_active,
+                        self._midpoint_published_correction,
+                    ],
+                    outputs=[self._v_out],
+                    device=model.device,
+                )
             wp.copy(state_out.joint_qd, self._v_out)
         else:
             self._integrate(state_in, state_aug, state_out, dt, self._v_out)
@@ -15120,6 +15174,15 @@ class SolverSteel(SolverBase, CouplingInterface):
             return
         # Invert the free-root transport of the integrator so it realizes the solved velocity.
         self._remove_free_root_transport(state_in.joint_qd, state_aug)
+        if self._free_root_midpoint_rotation:
+            # The correction needs both starting arrays after integration, even if just one aliases its output.
+            start_q, start_qd = state_in.joint_q, state_in.joint_qd
+            if start_q.ptr == state_out.joint_q.ptr:
+                wp.copy(self._midpoint_start_q, start_q)
+                start_q = self._midpoint_start_q
+            if start_qd.ptr == state_out.joint_qd.ptr:
+                wp.copy(self._midpoint_start_qd, start_qd)
+                start_qd = self._midpoint_start_qd
         wp.launch(
             kernel=integrate_generalized_joints,
             dim=model.joint_count,
@@ -15144,6 +15207,33 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[state_out.joint_q, state_out.joint_qd],
             device=model.device,
         )
+        if self._free_root_midpoint_rotation:
+            wp.launch(
+                apply_free_root_midpoint_rotation,
+                dim=self._predictor_root_count,
+                inputs=[
+                    self._predictor_roots,
+                    model.joint_q_start,
+                    model.joint_qd_start,
+                    model.joint_child,
+                    self._kinematic_joint_mask,
+                    model.body_com,
+                    model.joint_X_c,
+                    self._free_root_rotation,
+                    self._midpoint_offset,
+                    self._midpoint_frame,
+                    self._midpoint_inertia,
+                    self._midpoint_velocity,
+                    start_q,
+                    start_qd,
+                    state_aug._joint_qdd,
+                    velocity,
+                    dt,
+                    self._dynamics_joint_active,
+                ],
+                outputs=[state_out.joint_q, state_out.joint_qd, self._midpoint_published_correction],
+                device=model.device,
+            )
 
         if self._rod_material is not None and self._rod_material.world_twists:
             self._rod_material.integrate(self, state_in, state_aug, state_out, velocity, dt)
@@ -18286,8 +18376,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                     stage3_qd,
                     dt,
                     self._dynamics_joint_active,
+                    int(self._free_root_midpoint_rotation),
                 ],
-                outputs=[self._v_hat],
+                outputs=[
+                    self._v_hat,
+                    self._midpoint_offset,
+                    self._midpoint_frame,
+                    self._midpoint_inertia,
+                    self._midpoint_velocity,
+                ],
                 device=model.device,
             )
         else:

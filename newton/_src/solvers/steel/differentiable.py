@@ -191,6 +191,7 @@ def validate_differentiable_options(model: Model, production_forward: bool, opti
         (production_forward and options["reuse_kinematics"], "reuse_kinematics=False"),
         # The lagged velocity-product correction carries the solved velocity into the next step off the tape.
         (options["velocity_terms_theta"] != 0.0, "velocity_terms_theta=0"),
+        (options["free_rigid_rotation"] != "end", 'free_rigid_rotation="end"'),
         # The step's buffers are sized for the full capacities, which virtual-memory pools map on demand.
         (options["virtual_memory_buffers"], "virtual_memory_buffers=False"),
     )
