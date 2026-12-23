@@ -105,7 +105,7 @@ def test_friction_coefficient_gradient_matches_finite_difference(test, device):
     mu = [0.5, 0.7]
     eps = 1.0e-3
     for combine in ("average", "min", "max", "multiply"):
-        for adjoint in ("unrolled", "implicit"):
+        for adjoint in ("unrolled", "truncated", "implicit"):
             for regime, push in (("slide", [60.0, 20.0, 0.0]), ("stick", [2.0, 0.8, 0.0])):
                 tape = wp.Tape()
                 loss, model = _slider_rollout(device, mu, adjoint, push, combine=combine, tape=tape)
@@ -305,6 +305,15 @@ def test_torsion_friction_coefficient_gradient_matches_finite_difference(test, d
 def test_friction_gradients_rejects_unsupported(test, device):
     with test.assertRaisesRegex(ValueError, "friction_gradients requires pgs_adjoint other than 'barrier'"):
         steel.DifferentiableOptions(pgs_adjoint="barrier", friction_gradients=True)
+    with test.assertRaisesRegex(ValueError, 'friction_patch_limit_surface="anchors" with friction_gradients=True'):
+        SolverSteel(
+            _build_slider(device),
+            differentiable=True,
+            differentiable_options=steel.DifferentiableOptions(pgs_adjoint="implicit", friction_gradients=True),
+            friction_patch_limit_surface="ellipsoid",
+            friction_anchor_beta=0.2,
+            velocity_limit_mode="stateless",
+        )
 
 
 class TestSteelDifferentiableFriction(unittest.TestCase):
