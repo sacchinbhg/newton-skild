@@ -20463,6 +20463,23 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._ws_prev_propagation_impulses = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
             self._ws_prev_propagation_row_type = wp.full(layout_shape, -1, dtype=wp.int32, device=device)
             self._ws_prev_propagation_row_parent = wp.full(layout_shape, -1, dtype=wp.int32, device=device)
+        grid = (
+            self._propagation_colored
+            and self._world_count == 1
+            and self._max_propagation_bodies >= 1024
+            and rows >= PROPAGATION_GRID_MIN_ROWS
+            and self._max_contacts_alloc >= 32768
+            and not self._free_rigid_angular_rows
+            and not self._vmm_prop_enabled
+            and not self._connect_count
+            and self._propagation_color_order != "rotating"
+            and self._resolved_prop_unit_max == rows
+            and not self._contact_units_on
+        )
+        self._grid_capacity = min(rows, self._max_contacts_alloc) if grid else 0
+        self._grid_free_only = bool(
+            grid and self._compact_free and not self._propagation_tree_sizes and self._local_joints is None
+        )
         # Per body: exact and split 6x6 center-of-mass responses, live twist and the impulse accumulated in a sweep.
         # Free bodies and tree links own disjoint entries in the response array.
         self._propagation_body_response = (
@@ -20470,7 +20487,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._compact_free
             else wp.zeros((bodies, 6, 6), dtype=wp.float32, device=device)
         )
-        self._propagation_body_response_split = wp.zeros((bodies, 6, 6), dtype=wp.float32, device=device)
+        self._propagation_body_response_split = (
+            self._propagation_body_response if self._grid_free_only else wp.zeros_like(self._propagation_body_response)
+        )
         # Contact units (allocated with the colored sweep's units): none.
         self._contact_units = wp.zeros((PROPAGATION_CONTACT_UNIT_BLOCKS * 4,), dtype=wp.float32, device=device)
         self._contact_unit_response = wp.full((1,), -1, dtype=wp.int32, device=device)
@@ -20533,20 +20552,21 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._momentum_beta = wp.zeros(worlds if self._propagation_momentum else 1, dtype=wp.float32, device=device)
         self._momentum_dot = wp.zeros((worlds if self._propagation_momentum else 1, 2), dtype=wp.float32, device=device)
         # Articulated-body factorization and scratch of the tree passes.
-        self._propagation_joint_S_flat = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
-        reuse_inertia = self._compact_free and self._local_joints is None and all(self._propagation_native_tree.values())
-        self._propagation_tree_Ia = (
-            self._propagation_body_response if reuse_inertia else wp.zeros_like(self._propagation_body_response)
-        )
-        self._propagation_tree_U = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
-        self._propagation_tree_D_chol = wp.zeros((joints, 6, 6), dtype=wp.float32, device=device)
-        self._propagation_tree_D_inv = wp.zeros((joints, 6, 6), dtype=wp.float32, device=device)
-        if not reuse_inertia or self._propagation_same_articulation_any:
-            self._propagation_tree_pA = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
-        self._propagation_tree_u = wp.zeros((dofs,), dtype=wp.float32, device=device)
-        self._propagation_tree_u_basis = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
-        self._propagation_tree_qdd = wp.zeros((dofs,), dtype=wp.float32, device=device)
-        self._propagation_tree_body_delta = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
+        if not self._grid_free_only:
+            self._propagation_joint_S_flat = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
+            reuse_inertia = self._compact_free and self._local_joints is None and all(self._propagation_native_tree.values())
+            self._propagation_tree_Ia = (
+                self._propagation_body_response if reuse_inertia else wp.zeros_like(self._propagation_body_response)
+            )
+            self._propagation_tree_U = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
+            self._propagation_tree_D_chol = wp.zeros((joints, 6, 6), dtype=wp.float32, device=device)
+            self._propagation_tree_D_inv = wp.zeros((joints, 6, 6), dtype=wp.float32, device=device)
+            if not reuse_inertia or self._propagation_same_articulation_any:
+                self._propagation_tree_pA = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
+            self._propagation_tree_u = wp.zeros((dofs,), dtype=wp.float32, device=device)
+            self._propagation_tree_u_basis = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
+            self._propagation_tree_qdd = wp.zeros((dofs,), dtype=wp.float32, device=device)
+            self._propagation_tree_body_delta = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
         # Tree joints of each articulation, interleaved as [first, end) pairs: an articulation's joint range
         # can also hold loop-closing joints (appended after it), which the tree passes must not walk.
         plan_ends = self._model_plan.articulation_joint_end
@@ -20636,20 +20656,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_cache_art_eligible = wp.array(art_eligible, dtype=wp.int32, device=device)
         self._propagation_world_body_start = None
         self._propagation_world_bodies = None
-        if (
-            self._propagation_colored
-            and self._world_count == 1
-            and self._max_propagation_bodies >= 1024
-            and rows >= PROPAGATION_GRID_MIN_ROWS
-            and self._max_contacts_alloc >= 32768
-            and not self._propagation_tree_sizes
-            and not self._free_rigid_angular_rows
-            and not self._vmm_prop_enabled
-            and not self._connect_count
-            and self._propagation_color_order != "rotating"
-            and self._resolved_prop_unit_max == rows
-            and not self._contact_units_on
-        ):
+        if self._grid_capacity and not self._propagation_tree_sizes:
             self._propagation_needs_body_map = False
         elif self._nesterov_momentum or (self._ordered_rows and self._propagation_needs_body_map):
             # Ordered body-map construction and momentum both traverse the responding tree bodies.
@@ -20676,7 +20683,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Reuse the unit_max and color_order_stride resolved in _allocate_propagation_buffers before VMM planning.
         unit_max = self._resolved_prop_unit_max
         self._propagation_unit_max = unit_max
-        units = worlds * unit_max
+        units = self._grid_capacity or worlds * unit_max
         if self._contact_units_on:
             # Contact units (PROPAGATION_CONTACT_UNIT_BLOCKS float4 blocks per colored unit position, block-major),
             # each contact's unit position (map_propagation_contact_units), and each row's unit link (-1 elsewhere).
@@ -20706,14 +20713,15 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._contact_unit_phi = wp.zeros((units,), dtype=wp.float32, device=device)
             self._contact_unit_rebound = wp.zeros((units,), dtype=wp.float32, device=device)
             self._contact_unit_max_depenetration_velocity = wp.zeros((units,), dtype=wp.float32, device=device)
-        self._color_body_used_mask = wp.zeros(
-            (max(model.body_count, 1) * ((PROPAGATION_COLOR_TAIL + 31) // 32),), dtype=wp.int32, device=device
-        )
-        # The coloring sorts each world's units over a power-of-two stride (resolved with unit_max above).
-        self._color_order_stride = self._resolved_color_order_stride
-        self._color_unit_order = wp.zeros((worlds * self._color_order_stride,), dtype=wp.int32, device=device)
-        # Steps colored so far; with propagation_color_order="rotating" it sets each step's start and direction.
-        self._color_step = wp.zeros(1, dtype=wp.int32, device=device)
+        if not self._grid_capacity:
+            self._color_body_used_mask = wp.zeros(
+                (max(model.body_count, 1) * ((PROPAGATION_COLOR_TAIL + 31) // 32),), dtype=wp.int32, device=device
+            )
+            # The coloring sorts each world's units over a power-of-two stride (resolved with unit_max above).
+            self._color_order_stride = self._resolved_color_order_stride
+            self._color_unit_order = wp.zeros((worlds * self._color_order_stride,), dtype=wp.int32, device=device)
+            # Steps colored so far; with propagation_color_order="rotating" it sets each step's start and direction.
+            self._color_step = wp.zeros(1, dtype=wp.int32, device=device)
         self._color_unit_color = wp.zeros((units,), dtype=wp.int32, device=device)
         self._color_world_offsets = wp.zeros((worlds * (PROPAGATION_COLOR_TAIL + 2),), dtype=wp.int32, device=device)
         self._color_world_row_order = wp.zeros((units,), dtype=wp.int32, device=device)
@@ -20723,19 +20731,20 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._color_unit_len = wp.zeros((units,), dtype=wp.int32, device=device)
         self._color_unit_sorted = wp.zeros((units,), dtype=wp.int32, device=device)
         self._color_world_unit_cursor = wp.zeros((worlds,), dtype=wp.int32, device=device)
-        self._color_unit_meta = wp.zeros((units * PROPAGATION_UNIT_META,), dtype=wp.int32, device=device)
-        # Rows past a unit's stored ring, listed per world: rows, not units.
-        # Only friction patches chain contact rows into rings (link_patch_rows).
-        self._color_ring_overflow = wp.zeros(
-            (worlds * rows if self._friction_anchors_enabled else 1,), dtype=wp.int32, device=device
-        )
-        self._color_ring_overflow_count = wp.zeros((units,), dtype=wp.int32, device=device)
-        self._color_ring_overflow_offset = wp.zeros((units,), dtype=wp.int32, device=device)
-        self._color_ring_overflow_units = wp.full((1,), units, dtype=wp.int32, device=device)
-        self._color_ring_overflow_total = wp.zeros((1,), dtype=wp.int32, device=device)
-        self._color_ring_overflow_scratch = wp.zeros(_scan_scratch_size(units, device), dtype=wp.int64, device=device)
+        if not self._grid_capacity:
+            self._color_unit_meta = wp.zeros((units * PROPAGATION_UNIT_META,), dtype=wp.int32, device=device)
+            # Rows past a unit's stored ring, listed per world: rows, not units.
+            # Only friction patches chain contact rows into rings (link_patch_rows).
+            self._color_ring_overflow = wp.zeros(
+                (worlds * rows if self._friction_anchors_enabled else 1,), dtype=wp.int32, device=device
+            )
+            self._color_ring_overflow_count = wp.zeros((units,), dtype=wp.int32, device=device)
+            self._color_ring_overflow_offset = wp.zeros((units,), dtype=wp.int32, device=device)
+            self._color_ring_overflow_units = wp.full((1,), units, dtype=wp.int32, device=device)
+            self._color_ring_overflow_total = wp.zeros((1,), dtype=wp.int32, device=device)
+            self._color_ring_overflow_scratch = wp.zeros(_scan_scratch_size(units, device), dtype=wp.int64, device=device)
         self._color_unit_friction_setup = wp.zeros(
-            (units * PROPAGATION_UNIT_FRICTION_SETUP,), dtype=wp.float32, device=device
+            ((rows // 3 if self._grid_capacity else units) * PROPAGATION_UNIT_FRICTION_SETUP,), dtype=wp.float32, device=device
         )
         # Allocated with the packed sweep.
         self._color_unit_payload = None
@@ -20949,7 +20958,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         ):
             self._colored_block_threads = _COLORED_WIDE_BLOCK_THREADS
             self._colored_worlds_per_block = 1
-        if packed or staged:
+        if not self._grid_capacity and (packed or staged):
             self._check_index_range(model, colored_payload=True)
             self._color_unit_payload = wp.zeros(
                 (max(self._world_count, 1) * self._propagation_unit_max * PROPAGATION_UNIT_PAYLOAD,),
@@ -21000,7 +21009,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             head = 4
             grouped = False
             island_start = None
-            if self._world_count == 1 and rows >= PROPAGATION_GRID_MIN_ROWS and self._max_contacts_alloc >= 32768:
+            if self._grid_capacity:
                 # Dense manifolds can share one work item and one register load per
                 # ordered body pair. Coupled friction and torsion retain their own units.
                 grouped = (
@@ -21030,7 +21039,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     and self._iterations > 1
                 )
                 self._grid_coloring = GridColoring(
-                    min(self._max_contacts_alloc, rows),
+                    self._grid_capacity,
                     model.body_count,
                     entries - 2,
                     model.device,
@@ -21206,6 +21215,10 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _propagation_clear_rows(self) -> None:
         """Reset the per-step propagation row and body state before the rows are allocated."""
+        if self._split_tail is not None:
+            self._split_jobs.zero_()
+        if self._island_pass is not None and self._island_pass[3] is not self._grid_coloring.islands:
+            self._island_pass[3].jobs.zero_()
         if self._contact_units_on:
             self._contact_response_count.zero_()
         if self._propagation_active:
@@ -21811,6 +21824,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         (:mod:`.rod_tree`), which with ``tau`` also writes their unconstrained accelerations.
         """
         model = self.model
+        if self._grid_free_only:
+            return
         wp.launch(
             compute_propagation_body_com_rel,
             dim=model.body_count,
@@ -22186,7 +22201,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     device=model.device,
                     block_dim=self._serial_block_dim(n_arts),
                 )
-        if self._has_free_rigid_bodies:
+        if self._has_free_rigid_bodies and not self._grid_free_only:
             wp.launch(
                 copy_free_rigid_propagation_body_response,
                 dim=self._free_rigid_body_count,
@@ -22245,6 +22260,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             ],
             device=model.device,
         )
+        if self._grid_free_only:
+            return
         if self._propagation_same_articulation_any and self._propagation_path_joint is not None:
             self._propagation_same_row_count.zero_()
             wp.launch(
