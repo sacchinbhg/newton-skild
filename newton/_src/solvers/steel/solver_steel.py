@@ -7317,7 +7317,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._ws_history_dt.zero_()
             self._ws_history_generation.fill_(CONTACT_GENERATION_NONE)
             self._ws_history_stream.zero_()
-            if self._propagation_colored:
+            if self._propagation_colored and self._grid_coloring is None:
                 self._color_step.zero_()
         if self._compliance is not None:
             # The compliance status is solver-wide; a cause that persists latches again on the next step.
