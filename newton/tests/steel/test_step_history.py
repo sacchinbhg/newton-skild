@@ -465,6 +465,71 @@ def test_restore_replays_under_graph_capture(test, device):
     test.assertEqual(replay, reference)
 
 
+def test_restore_membership_and_bindings(test, device):
+    """Replay selected worlds after detaching a payload and reusing its slot."""
+    env = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for _ in range(3):
+        env.add_shape_sphere(env.add_body(), radius=0.1)
+    env.add_joint_d6(0, 1, collision_filter_parent=False)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.replicate(env, 2)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(
+        model, local_d6="ordered", articulated_contact_response="propagation", friction_anchor_beta=0.0
+    )
+    state, out = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    rows = model.joint_articulation.numpy() < 0
+    pairs = np.column_stack((model.joint_parent.numpy(), model.joint_child.numpy()))
+    pairs[rows, 1] += 1
+    targets = wp.array(pairs, dtype=wp.vec2i, device=device)
+    attached = solver.set_local_joint_endpoints(state, targets)
+    test.assertTrue(attached.numpy()[rows].all())
+    active = wp.ones(model.articulation_count, dtype=bool, device=device)
+    bodies = solver.set_articulation_activity(state, active)
+    history = solver.step_history()
+    solver.save_step_history(history)
+    forces = np.zeros((6, 6), dtype=np.float32)
+    forces[::3, 0] = 1.0
+    state.body_f.assign(forces)
+    solver.step(state, out, None, None, DT)
+    original = out.body_qd.numpy().copy()
+    test.assertGreater(original[2, 0], 0.0)
+
+    active.assign(np.array([True, True, False] * 2))
+    solver.set_articulation_activity(state, active)
+    pairs[rows, 1] -= 1
+    targets.assign(pairs)
+    solver.set_local_joint_endpoints(state, targets)
+    state.body_f.assign(forces)
+    solver.step(state, out, None, None, DT)
+    edited = out.body_qd.numpy().copy()
+    test.assertGreater(edited[4, 0], 0.0)
+
+    mask = wp.array([True, False, False], dtype=bool, device=device)
+    solver.restore_step_history(history, world_mask=mask)
+    np.testing.assert_array_equal(bodies.numpy(), [1, 1, 1, 1, 1, 0])
+    state.body_f.assign(forces)
+    solver.step(state, out, None, None, DT)
+    test.assertEqual(out.body_qd.numpy().tobytes(), np.vstack((original[:3], edited[3:])).tobytes())
+    solver.restore_step_history(history)
+    test.assertEqual(solver.step_history_mismatches(history), {})
+    state.body_f.assign(forces)
+    solver.step(state, out, None, None, DT)
+    test.assertEqual(out.body_qd.numpy().tobytes(), original.tobytes())
+
+
+def test_owned_matcher_history(test, device):
+    """Save the matcher that generates the solver's own contacts."""
+    model = _contact_scene(device)
+    pipeline = newton.CollisionPipeline(model, deterministic=RUN_TO_RUN, **LATEST)
+    sim = _Sim(model, {**WARM, "collision_pipeline": pipeline}, None)
+    history = _check_replay(test, sim, 30, 6)
+    test.assertIn("contact_matcher.prev_count", history.buffer_names)
+    test.assertIn("warm_start.contact_art_a", history.buffer_names)
+    test.assertIn("warm_start.contact_art_b", history.buffer_names)
+
+
 def test_masked_restore_selects_worlds(test, device):
     """Restore one world of an articulated scene: it replays, and the other worlds keep their own trajectory."""
     model = _four_bars(device)
@@ -894,6 +959,8 @@ for _fn in (
 for _fn in (
     test_restore_replays_contact_scenes,
     test_restore_replays_sleeping_islands,
+    test_restore_membership_and_bindings,
+    test_owned_matcher_history,
     test_masked_restore_selects_worlds,
     test_masked_restore_rejects_shared_history,
     test_masked_restore_maps_global_closures,
