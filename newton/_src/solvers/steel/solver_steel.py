@@ -3748,6 +3748,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 Tree-owned D6 joints retain their generalized coordinates.
                 With ``"islands"``, group later colors by shared links and defer tree propagation
                 until the batch ends. Different links of one tree may need more iterations.
+                Island mode rejects rod joints and virtual memory buffers at construction.
             local_d6_warmstart_decay: Experimental fraction of the previous locked-axis impulse
                 to seed on standalone joints between different trees or against the world.
                 Zero starts cold. Requires local D6 and contact warm starting. Values near one
@@ -4737,7 +4738,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise ValueError("substeps > 1 does not support differentiable=True")
         self._substep_state = model.state() if self._substeps > 1 else None
         self._temporal_iterations = bool(temporal_iterations)
-        if local_d6 == "islands" and (virtual_memory_buffers or getattr(model, "_has_rod_joints", False)):
+        if local_d6 == "islands" and (virtual_memory_buffers or model._has_rod_joints):
             raise ValueError("local_d6='islands' is incompatible with virtual memory or rod joints")
         self._differentiable = bool(differentiable)
         self._differentiable_options = differentiable_options
