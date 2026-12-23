@@ -1832,10 +1832,13 @@ def _mfgs_block_shared_bytes(
     torsion_links: bool = False,
     velocity_limit_units: bool = False,
     stream_mf_lambda: bool = False,
+    patch_jacobi_lists: bool = False,
 ) -> int:
     """Return the static shared memory [B] one matrix-free Gauss-Seidel kernel block allocates, at most.
 
     Every ``__shared__`` array of :func:`_get_pgs_solve_mf_gs_kernel` is counted here, padded to 4-byte alignment.
+    ``patch_jacobi_lists`` counts the ``contact_patch_jacobi`` visit and ring lists, which the kernel keeps only
+    when they fit beside the rest.
     """
     resident_mf_rows = 0 if stream_mf_lambda else free_body_constraint_max
     total = 4 * (max_world_dofs + max_constraints + resident_mf_rows)
@@ -1849,6 +1852,8 @@ def _mfgs_block_shared_bytes(
         total += torque_links_shared_bytes(max_constraints)
     if velocity_limit_units:
         total += 4 * _mfgs_velocity_limit_unit_capacity(max_world_dofs)
+    if patch_jacobi_lists:
+        total += 2 * _align_4(free_body_constraint_max * (2 if free_body_constraint_max <= 65535 else 4))
     return total
 
 
@@ -3595,7 +3600,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 unevenly, lets one anchor reach its friction limit below the patch's limit (a box creeps on a
                 slope it should hold), and makes all of these depend on the order of the contacts. Point
                 contacts, coupled ellipsoid anchors, angular friction rows and articulated rows are solved as
-                before. Not supported with ``contact_compliance``.
+                before. This option applies to the matrix-free Gauss-Seidel kernel and the CPU fallback.
+                It has no effect on the CUDA propagation or colored solvers. Incompatible with ``contact_compliance``.
             enable_restitution: Apply contact restitution, the only restitution switch. The
                 default ``True`` leaves the shapes' coefficients in charge; they default to
                 zero, so a model that authors no restitution does not bounce.
@@ -27650,7 +27656,29 @@ def _get_pgs_solve_mf_gs_kernel(
         snippet = re.sub(r"world_row_type\.data\[off_dense \+ ([^\]]+)\]", r"s_row_type[\1]", snippet)
         snippet = re.sub(r"world_row_parent\.data\[off_dense \+ ([^\]]+)\]", r"s_row_parent[\1]", snippet)
 
-    if patch_jacobi and not stream_mf_lambda and 4 * (D + M_D + M_MF) + 4 * M_MF + 2048 <= _STATIC_SHARED_MEMORY_BYTES:
+    # The visit and ring lists below, with every other shared array of this kernel (the pair cache, the row
+    # metadata, the torsion lists and the velocity-limit units included), must fit the static limit, or the
+    # kernel does without them.
+    patch_jacobi_lists = (
+        patch_jacobi
+        and not stream_mf_lambda
+        and _mfgs_block_shared_bytes(
+            M_D,
+            M_MF,
+            D,
+            shared_metadata=shared_metadata,
+            has_drive_rows=has_drive_rows,
+            drive_rows=drive_rows,
+            fuse_vel_limits=fuse_vel_limits,
+            pair_cache=pair_cache,
+            torsion_links=torsion_links and not global_torsion_links,
+            velocity_limit_units=has_dense_velocity_limit_rows,
+            stream_mf_lambda=stream_mf_lambda,
+            patch_jacobi_lists=True,
+        )
+        <= _STATIC_SHARED_MEMORY_BYTES
+    )
+    if patch_jacobi_lists:
         # contact_patch_jacobi: rows the patch step solves at a ring's head (the ring's other normal rows and its
         # anchors' sliding pairs) are left out of the sweep's row list, built once per launch (the rows and their
         # links do not change within it), so the sweep does not wait on their metadata only to skip them. The rows'

@@ -216,10 +216,13 @@ def _mf_patch_jacobi_step(
 
 @wp.func
 def _mf_patch_anchor_rows(
-    parents: wp.array2d[int], row_type: wp.array2d[int], mu: wp.array2d[float], world: int, r: int
+    parents: wp.array2d[int], row_type: wp.array2d[int], mu: wp.array2d[float], world: int, r: int, end: int
 ):
-    """Return whether normal row ``r`` carries a sliding friction pair that the order-free patch step solves."""
-    if r + 2 >= parents.shape[1]:
+    """Return whether normal row ``r`` carries a sliding friction pair that the order-free patch step solves.
+
+    ``end`` is the world's live free-body row count: rows past it hold what an earlier step left there.
+    """
+    if r + 2 >= end:
         return False
     if row_type[world, r + 1] != PGS_CONSTRAINT_TYPE_FRICTION or parents[world, r + 1] != r:
         return False
@@ -245,6 +248,7 @@ def _mf_patch_friction_step(
     dof_a: int,
     dof_b: int,
     omega: float,
+    end: int,
 ):
     """One order-free step on the sliding friction pairs of a patch's anchors; return whether an impulse changed.
 
@@ -282,7 +286,7 @@ def _mf_patch_friction_step(
             t = _patch_line_step(gd, dad, cross)
         r = int(head)
         while True:
-            if _mf_patch_anchor_rows(parents, row_type, mu, world, r):
+            if _mf_patch_anchor_rows(parents, row_type, mu, world, r, end):
                 i = r + 1
                 sib = r + 2
                 radius = wp.max(mu[world, i] * load, 0.0)
@@ -728,6 +732,7 @@ def pgs_solve_mf_gs_cpu(
                                 mf_dof_a[world, cur],
                                 mf_dof_b[world, cur],
                                 omega,
+                                mf_main_end,
                             ):
                                 changed = 1
                     continue
@@ -737,7 +742,7 @@ def pgs_solve_mf_gs_cpu(
                 and rt == PGS_CONSTRAINT_TYPE_FRICTION
                 and mf_row_parent[world, parent] >= 0
                 and mf_row_parent[world, parent] != parent
-                and _mf_patch_anchor_rows(mf_row_parent, mf_row_type, mf_row_mu, world, parent)
+                and _mf_patch_anchor_rows(mf_row_parent, mf_row_type, mf_row_mu, world, parent, mf_main_end)
             ):
                 # The anchor's pair moves with its patch at the ring's head.
                 continue

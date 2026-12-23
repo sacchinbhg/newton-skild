@@ -187,6 +187,26 @@ def test_contact_patch_jacobi_keeps_single_body_physics(test, device):
             test.assertLess(float(np.abs(run.state_0.body_qd.numpy()[0]).max()), 1.0e-3)
 
 
+def test_contact_patch_jacobi_keeps_a_falling_stack_finite(test, device):
+    """Keep stale friction rows out of a patch as a tilted stack falls and the active contact count changes."""
+    run = _Run(_stack_model(device, 10, offset_mm=20.0, yaw_deg=17.0), iterations=12, contact_patch_jacobi=True)
+    run.step(30)
+    test.assertTrue(np.isfinite(run.state_0.body_q.numpy()).all())
+
+
+def test_contact_patch_jacobi_builds_at_large_row_caps(test, device):
+    """Omit the optional visit lists when they would exceed the block's shared memory budget."""
+    run = _Run(
+        _stack_model(device, 4),
+        iterations=12,
+        contact_patch_jacobi=True,
+        articulation_constraint_max=800,
+        free_body_constraint_max=4600,
+    )
+    run.step()
+    test.assertTrue(np.isfinite(run.state_0.body_q.numpy()).all())
+
+
 def test_contact_patch_jacobi_graph_replay_matches_eager(test, device):
     """A captured step with the option replays the eager result bit for bit (run-to-run deterministic mode)."""
     mode = wp.DeterministicMode.RUN_TO_RUN
@@ -215,6 +235,7 @@ class TestSteelContactPatchJacobi(unittest.TestCase):
 
 
 for _fn in (
+    test_contact_patch_jacobi_keeps_a_falling_stack_finite,
     test_contact_patch_jacobi_is_off_by_default,
     test_contact_patch_jacobi_does_not_tip_an_aligned_stack,
     test_contact_patch_jacobi_does_not_depend_on_contact_order,
@@ -224,6 +245,12 @@ for _fn in (
 ):
     add_function_test(TestSteelContactPatchJacobi, _fn.__name__, _fn, devices=get_test_devices())
 
+add_function_test(
+    TestSteelContactPatchJacobi,
+    "test_contact_patch_jacobi_builds_at_large_row_caps",
+    test_contact_patch_jacobi_builds_at_large_row_caps,
+    devices=get_selected_cuda_test_devices(),
+)
 add_function_test(
     TestSteelContactPatchJacobi,
     "test_contact_patch_jacobi_graph_replay_matches_eager",
