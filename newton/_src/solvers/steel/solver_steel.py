@@ -3621,7 +3621,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 from sinking. ``4`` with ``contact_warmstart_decay=0.5`` is a balanced choice. Friction rows
                 and the contact rows of articulated bodies get no support; so that a grasp keeps its carried
                 impulses, ``contact_warmstart_decay`` then applies to free-body rows only. ``0`` (default)
-                decays all rows toward zero.
+                decays all rows toward zero. On CUDA, one warp visits the touching rows of a world
+                in sequence, so each sweep costs more as contacts per world increase.
             enable_restitution: Apply contact restitution, the only restitution switch. The
                 default ``True`` leaves the shapes' coefficients in charge; they default to
                 zero, so a model that authors no restitution does not bounce.
@@ -17215,7 +17216,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._mf_MiJt_a,
             self._mf_MiJt_b,
             self._mf_eff_mass_inv,
-            self._mf_rhs,
             self._mf_phi,
             self._mf_body_a,
             self._mf_body_b,
