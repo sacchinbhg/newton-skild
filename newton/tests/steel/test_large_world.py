@@ -2219,7 +2219,7 @@ class TestSteelLargeWorld(unittest.TestCase):
             pose = wp.transform(wp.vec3(float(i // 8), 0.0, 0.098 + 0.199 * (i % 8)), wp.quat_identity())
             b.add_shape_box(b.add_body(xform=pose), hx=0.1, hy=0.1, hz=0.1)
 
-        def run(local, order):
+        def run(local, order, momentum):
             m = b.finalize(device="cuda:0")
             pipe = newton.CollisionPipeline(
                 m, broad_phase="sap", rigid_contact_max=32768, deterministic=wp.DeterministicMode.RUN_TO_RUN
@@ -2231,6 +2231,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                 articulated_contact_response="propagation",
                 solve_mode="colored",
                 propagation_color_order=order,
+                nesterov_momentum=momentum,
                 local_d6="ordered" if local else "off",
                 iterations=4,
                 articulation_constraint_max=32,
@@ -2253,10 +2254,10 @@ class TestSteelLargeWorld(unittest.TestCase):
             return z.body_qd.numpy(), solver._propagation_impulses.numpy()
 
         orders = ("contact", "compact")
-        reference = {order: run(False, order) for order in orders}
+        reference = {(order, m): run(False, order, m) for order in orders for m in (False, True)}
         b.add_joint_d6(0, 1, enabled=False, collision_filter_parent=False)
-        for order in orders:
-            for original, scheduled in zip(reference[order], run(True, order), strict=True):
+        for (order, momentum), expected in reference.items():
+            for original, scheduled in zip(expected, run(True, order, momentum), strict=True):
                 np.testing.assert_array_equal(original, scheduled)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
