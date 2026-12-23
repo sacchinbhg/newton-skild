@@ -208,6 +208,7 @@ from .kernels import (
     accumulate_sparse_diagonal_response_diag,
     accumulate_temporal_velocity,
     accumulate_torsion_wrenches_from_impulses,
+    add_free_root_angular_velocity_offset,
     add_torsion_couples_to_contact_f,
     advance_propagation_connect_counter,
     advance_temporal_contacts,
@@ -220,6 +221,7 @@ from .kernels import (
     allocate_world_contact_slots,
     apply_augmented_mass_diagonal_grouped,
     apply_free_root_damping,
+    apply_free_root_midpoint_rotation,
     apply_free_root_transport_to_predictor,
     apply_free_root_velocity_corrections,
     apply_mf_warmstart_impulses,
@@ -2034,10 +2036,13 @@ def _mfgs_block_shared_bytes(
     torsion_links: bool = False,
     velocity_limit_units: bool = False,
     stream_mf_lambda: bool = False,
+    patch_jacobi_lists: bool = False,
 ) -> int:
     """Return the static shared memory [B] one matrix-free Gauss-Seidel kernel block allocates, at most.
 
     Every ``__shared__`` array of :func:`_get_pgs_solve_mf_gs_kernel` is counted here, padded to 4-byte alignment.
+    ``patch_jacobi_lists`` counts the ``contact_patch_jacobi`` visit and ring lists, which the kernel keeps only
+    when they fit beside the rest.
     """
     resident_mf_rows = 0 if stream_mf_lambda else free_body_constraint_max
     total = 4 * (max_world_dofs + max_constraints + resident_mf_rows)
@@ -2051,6 +2056,8 @@ def _mfgs_block_shared_bytes(
         total += torque_links_shared_bytes(max_constraints)
     if velocity_limit_units:
         total += 4 * _mfgs_velocity_limit_unit_capacity(max_world_dofs)
+    if patch_jacobi_lists:
+        total += 2 * _align_4(free_body_constraint_max * (2 if free_body_constraint_max <= 65535 else 4))
     return total
 
 
@@ -2974,6 +2981,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     row_schedule = _ConstructionOption()
     friction_mode = _ConstructionOption()
     contact_warmstart = _ConstructionOption()
+    contact_patch_jacobi = _ConstructionOption()
     contact_warmstart_decay = _StepOption(_finite_non_negative)
     contact_warmstart_support_sweeps = _ConstructionOption()
     enable_restitution = _ConstructionOption()
@@ -3010,6 +3018,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     differentiable_options = _ConstructionOption()
     drive_stiffness_theta = _ConstructionOption()
     velocity_terms_theta = _ConstructionOption()
+    free_rigid_rotation = _ConstructionOption()
     closure_row_basis = _ConstructionOption()
     mass_solve = _ConstructionOption()
     parallel_tree_ab_factor_max_articulations = _ConstructionOption()
@@ -3313,6 +3322,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         contact_warmstart: bool = False,
         contact_warmstart_decay: float = 1.0,
         contact_warmstart_support_sweeps: int = 0,
+        contact_patch_jacobi: bool = False,
         enable_restitution: bool = True,
         restitution_velocity_threshold: float = 0.5,
         contact_speculative_scale: float = 1.0,
@@ -3345,6 +3355,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         nesterov_momentum: bool | None = None,
         drive_stiffness_theta: float = 1.0,
         velocity_terms_theta: float = 0.0,
+        free_rigid_rotation: Literal["end", "midpoint"] = "end",
         closure_row_basis: Literal["eig", "world"] = "eig",
         differentiable: bool = False,
         differentiable_options: DifferentiableOptions | None = None,
@@ -3898,6 +3909,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                 impulses, ``contact_warmstart_decay`` then applies to free-body rows only. ``0`` (default)
                 decays all rows toward zero. On CUDA, one warp visits the touching rows of a world
                 in sequence, so each sweep costs more as contacts per world increase.
+            contact_patch_jacobi: Experimental, off by default. Solve each free-body friction patch with
+                order-free steps instead of one row after another: once per sweep, every normal row of the patch
+                takes its own projected update from the same velocity and the rows move together by the exact
+                line-search step; then the sliding pairs of the patch's friction anchors do the same on their
+                disks. A face on four corner contacts and the two anchors of a patch are statically
+                indeterminate: the row-by-row sweep of an unconverged solve loads the rows it visits first more.
+                That gives a body at rest a tipping torque (tall stacks lean), splits a resting face's load
+                unevenly, lets one anchor reach its friction limit below the patch's limit (a box creeps on a
+                slope it should hold), and makes all of these depend on the order of the contacts. Point
+                contacts, coupled ellipsoid anchors, angular friction rows and articulated rows are solved as
+                before. This option applies to the matrix-free Gauss-Seidel kernel and the CPU fallback.
+                It has no effect on the CUDA propagation or colored solvers. Incompatible with ``contact_compliance``.
             enable_restitution: Apply contact restitution, the only restitution switch. The
                 default ``True`` leaves the shapes' coefficients in charge; they default to
                 zero, so a model that authors no restitution does not bounce.
@@ -4396,6 +4419,24 @@ class SolverSteel(SolverBase, CouplingInterface):
                 articulations whose input velocity is, bitwise, the one the previous step published; a written
                 velocity or a :meth:`reset` of their world drops it. Single free rigid bodies keep their own
                 gyroscopic update. Construction-only.
+            free_rigid_rotation: How a single free rigid body's orientation and angular velocity advance over
+                a step. The body-frame gyroscopic update conserves kinetic energy and the magnitude of the
+                angular momentum. ``"end"`` (the default) turns the body by the end-of-step angular velocity.
+                The direction of the world angular momentum then drifts at first order in ``dt``: a
+                torque-free body with inertia ``diag(0.001, 0.02, 0.0205)`` spinning at ``(20, 4, 10)``
+                rad/s tilts its angular momentum by 0.64 rad in 2 s at 30 Hz and by 0.04 rad at 480 Hz.
+                Contact moments also turn the spin: a fast top on a frictionless plane falls over at every
+                step up to 960 Hz. ``"midpoint"`` turns the body by the product of the gyroscopic
+                microsteps' midpoint rotations, the rotation that carries the end-of-step body angular
+                momentum back onto the start-of-step one. It publishes the angular velocity that carries
+                the predicted angular momentum plus the constraint impulses' moment in the end-of-step pose,
+                scaled down if it would carry more kinetic energy than the prediction plus the impulses'
+                work. Torque-free, or under applied torques only, the world angular momentum then changes
+                by exactly the applied torque impulse (to the gyroscopic iteration tolerance) and the
+                energy is kept as before; in contact the fast top keeps its tilt at 120 Hz. Contact and joint impulses still
+                turn the body by their end-of-step velocity change. Bodies with isotropic inertia are
+                unaffected. Costs one small kernel per step over the free roots. Not supported with
+                ``differentiable=True``. Construction-only.
             closure_row_basis: Directions of a loop-closing joint's rows: its three point rows, a FIXED
                 closure's three rotation rows and a REVOLUTE closure's two hinge-alignment rows. Each row is
                 normalized, and a row whose norm is below ``1e-4`` is inert. ``"eig"`` (the default) builds each
@@ -4672,6 +4713,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     "nesterov_momentum": nesterov_momentum,
                     "reuse_kinematics": reuse_kinematics,
                     "velocity_terms_theta": velocity_terms_theta,
+                    "free_rigid_rotation": free_rigid_rotation,
                     "virtual_memory_buffers": virtual_memory_buffers,
                 },
             )
@@ -4873,6 +4915,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Above 0.5 the lagged step adds energy on fast loops and diverges sooner (see the docstring).
             raise ValueError(f"velocity_terms_theta must be in [0, 0.5], got {velocity_terms_theta}")
         self._velocity_terms_theta = velocity_terms_theta
+        if free_rigid_rotation not in ("end", "midpoint"):
+            raise ValueError(f"free_rigid_rotation must be 'end' or 'midpoint', got {free_rigid_rotation!r}")
+        self._free_rigid_rotation = free_rigid_rotation
         if virtual_memory_growth not in ("auto", "sync", "next_step"):
             raise ValueError(
                 f"virtual_memory_growth must be 'auto', 'sync' or 'next_step', got {virtual_memory_growth!r}"
@@ -5035,6 +5080,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         self._row_schedule = row_schedule
         self._contact_warmstart = bool(contact_warmstart)
+        self._contact_patch_jacobi = bool(contact_patch_jacobi)
+        if self._contact_patch_jacobi and contact_compliance:
+            raise ValueError("contact_patch_jacobi=True does not support contact_compliance=True")
         # A bisection search starts at the carried load, so a jammed contact would keep the largest load it carried.
         if self._contact_warmstart and friction_mode in ("bisection", "bisection_desaxce"):
             raise ValueError(f"contact_warmstart=True does not support friction_mode={friction_mode!r}")
@@ -7520,6 +7568,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         world_mask: wp.array[wp.bool] | None = None,
         contacts: Contacts | None = None,
         state: State | None = None,
+        world_source: "np.ndarray | wp.array[wp.int32] | None" = None,
     ) -> None:
         """Write the cross-step state saved in ``history`` back into this solver.
 
@@ -7555,17 +7604,49 @@ class SolverSteel(SolverBase, CouplingInterface):
         Args:
             history: A history filled by :meth:`save_step_history` of this solver.
             world_mask: Optional boolean mask of shape ``(world_count + 1,)`` in the :meth:`reset`
-                layout. Only the selected worlds take the saved state; the others keep theirs. Contact
-                history, sleep state, mass factors kept between refreshes and solver-wide counters are
-                shared by every world, so a scene with contact history restores all worlds or none: a
-                masked restore requires a history without them (see
+                layout. Only the selected worlds take the saved state; the others keep theirs. Sleep state,
+                mass factors kept between refreshes and rod material history are shared by every world, so
+                a masked restore requires a history without them (see
                 :attr:`StepHistory.world_maskable <newton.solvers.SolverSteel.StepHistory.world_maskable>`).
+                Contact history is merged per world as with ``world_source``; such a restore reads the mask
+                on the host, cannot be captured, and cannot select the global entry. Under
+                ``propagation_color_order="rotating"`` it needs equal saved and live color steps, as with
+                ``world_source``.
             contacts: The contact buffer the next steps will use. When given, raise :class:`ValueError`
                 if the saved warm-start, sleep or matching history refers to another buffer; a history
                 saved before any contact pass refers to none. Reads the history back from the device, so
                 leave it ``None`` under CUDA graph capture.
             state: The ``State`` the next step reads, into which the caller wrote the saved contents.
                 Required with ``reuse_kinematics``; ignored otherwise.
+            world_source: Optional integer array of shape ``(world_count,)``, on the host or the device.
+                World ``w`` takes the saved history of world ``world_source[w]``, or keeps its live history
+                where the entry is negative; global entities keep theirs. ``world_source[w] == w`` restores
+                world ``w`` like ``world_mask``. Another source branches world ``w`` from that world: write
+                the source world's saved rows of the ``State`` into world ``w``'s rows, restore, collide,
+                and world ``w`` repeats the source world's following steps bit for bit (with the source's
+                actions) under ``deterministic=RUN_TO_RUN``. Several worlds may take the same source, and
+                worlds may swap. Paired worlds must hold the same shapes, bodies, joints and articulations
+                in the same order relative to the global ones, as :meth:`~newton.ModelBuilder.replicate`
+                builds them; otherwise this raises :class:`ValueError`. The previous contact frame is
+                merged on the device: the kept worlds' live contacts and each target's source contacts,
+                moved to the target's shapes and bodies, sorted by key. This needs the history allocated
+                with the collision pipeline, a pipeline that sorts its contacts, the full friction-patch
+                history, and the saved and live frames of the same ``Contacts``; a merged frame past the
+                contact capacity, or a merge workspace past 2**31 - 1 bytes (all contact-row buffers at
+                ``rigid_contact_max``), raises and restores nothing. After a full :meth:`reset` of this solver or
+                of the pipeline's contact matcher, whose solver-wide frame tags then name no frame, the merge
+                takes the saved tags, so the restored worlds replay, and the other worlds stay as cold as the
+                reset left them; after a full matcher reset alone, a restore that keeps a world raises and
+                restores nothing, since that world's friction-patch history would be lost. Sleep state, mass factors kept between
+                refreshes and rod material history are not split by world and raise. A host array, or worlds
+                of different layouts, make the restore check the pairing on the host. With worlds of one
+                layout and an ``int32`` device array, the restore runs on the device and can be captured once
+                an eager restore of this history has allocated its work buffers; a captured merge that does
+                not fit restores nothing. Under ``propagation_color_order="rotating"`` one color step sets
+                the color walk of every world, so a restore that selects any world needs the saved color step
+                to equal the live one, as right after the save or a full restore of this history; otherwise
+                it raises :class:`ValueError` and restores nothing (a captured one restores nothing). Graphs
+                of the steps captured before a restore stay valid. Exclusive with ``world_mask``.
 
         .. experimental::
         """
@@ -7573,6 +7654,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise RuntimeError("Cannot restore a closed SolverSteel.")
         if contacts is not None:
             history._check_contacts(self, contacts)
+        if world_source is not None:
+            if world_mask is not None:
+                raise ValueError("restore_step_history takes world_mask or world_source, not both.")
+            history._restore_worlds(self, world_source, state)
+            return
         history._restore(self, self._normalize_reset_world_mask(world_mask), state)
 
     def step_history_mismatches(self, history: StepHistory) -> dict[str, StepHistory.Mismatch]:
@@ -11306,6 +11392,19 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._max_free_rigid_bodies_per_world = 0
         self._free_root_anchor = wp.empty(model.articulation_count, dtype=wp.quat, device=model.device)
         self._free_root_rotation = wp.empty(max(self._free_root_joint_count, 1), dtype=wp.quat, device=model.device)
+        self._free_root_midpoint_rotation = self._free_rigid_rotation == "midpoint" and bool(
+            self._free_rigid_body_count
+        )
+        # Per-root records of the midpoint turn (see apply_free_root_velocity_corrections).
+        midpoint_roots = max(self._free_root_joint_count, 1) if self._free_root_midpoint_rotation else 1
+        self._midpoint_offset = wp.zeros(midpoint_roots, dtype=wp.vec3, device=model.device)
+        self._midpoint_frame = wp.zeros(midpoint_roots, dtype=wp.quat, device=model.device)
+        self._midpoint_inertia = wp.zeros(midpoint_roots, dtype=wp.mat33, device=model.device)
+        self._midpoint_velocity = wp.zeros(midpoint_roots, dtype=wp.vec3, device=model.device)
+        self._midpoint_published_correction = wp.zeros(midpoint_roots, dtype=wp.vec3, device=model.device)
+        if self._free_root_midpoint_rotation:
+            self._midpoint_start_q = wp.empty_like(model.joint_q)
+            self._midpoint_start_qd = wp.empty_like(model.joint_qd)
         self._refresh_free_root_anchors()
 
     def _free_rigid_bodies_have_velocity_limits(self) -> bool:
@@ -13169,6 +13268,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 jy_world_row_major=self._vmm_dense_enabled,
                 patch_ellipsoid=self._friction_patch_ellipsoid,
                 stateless_velocity_limits=self._stateless_velocity_limits,
+                patch_jacobi=self._contact_patch_jacobi,
             )
             self._mf_gs_row_phases = row_phases
             self._mfgs_worlds_per_warp = self._resolve_mfgs_worlds_per_warp(
@@ -13354,6 +13454,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             "articulated rolling friction": self._articulated_rolling,
             f"friction_mode={self._friction_mode!r}": self._friction_mode in ("bisection", "bisection_desaxce"),
             'friction_patch_limit_surface="ellipsoid"': self._friction_patch_ellipsoid,
+            "contact_patch_jacobi": self._contact_patch_jacobi,
         }
         reasons = [name for name, on in blocked.items() if on]
         # Free-body rows need at least 8 lanes per world.
@@ -14878,6 +14979,21 @@ class SolverSteel(SolverBase, CouplingInterface):
                     outputs=[self._v_out],
                     device=model.device,
                 )
+            if self._free_root_midpoint_rotation:
+                # Publish the velocity pass's result with the momentum correction of the position pass.
+                wp.launch(
+                    add_free_root_angular_velocity_offset,
+                    dim=self._predictor_root_count,
+                    inputs=[
+                        self._predictor_roots,
+                        model.joint_qd_start,
+                        self._kinematic_joint_mask,
+                        self._dynamics_joint_active,
+                        self._midpoint_published_correction,
+                    ],
+                    outputs=[self._v_out],
+                    device=model.device,
+                )
             wp.copy(state_out.joint_qd, self._v_out)
         else:
             self._integrate(state_in, state_aug, state_out, dt, self._v_out)
@@ -15133,6 +15249,15 @@ class SolverSteel(SolverBase, CouplingInterface):
             return
         # Invert the free-root transport of the integrator so it realizes the solved velocity.
         self._remove_free_root_transport(state_in.joint_qd, state_aug)
+        if self._free_root_midpoint_rotation:
+            # The correction needs both starting arrays after integration, even if just one aliases its output.
+            start_q, start_qd = state_in.joint_q, state_in.joint_qd
+            if start_q.ptr == state_out.joint_q.ptr:
+                wp.copy(self._midpoint_start_q, start_q)
+                start_q = self._midpoint_start_q
+            if start_qd.ptr == state_out.joint_qd.ptr:
+                wp.copy(self._midpoint_start_qd, start_qd)
+                start_qd = self._midpoint_start_qd
         wp.launch(
             kernel=integrate_generalized_joints,
             dim=model.joint_count,
@@ -15157,6 +15282,33 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[state_out.joint_q, state_out.joint_qd],
             device=model.device,
         )
+        if self._free_root_midpoint_rotation:
+            wp.launch(
+                apply_free_root_midpoint_rotation,
+                dim=self._predictor_root_count,
+                inputs=[
+                    self._predictor_roots,
+                    model.joint_q_start,
+                    model.joint_qd_start,
+                    model.joint_child,
+                    self._kinematic_joint_mask,
+                    model.body_com,
+                    model.joint_X_c,
+                    self._free_root_rotation,
+                    self._midpoint_offset,
+                    self._midpoint_frame,
+                    self._midpoint_inertia,
+                    self._midpoint_velocity,
+                    start_q,
+                    start_qd,
+                    state_aug._joint_qdd,
+                    velocity,
+                    dt,
+                    self._dynamics_joint_active,
+                ],
+                outputs=[state_out.joint_q, state_out.joint_qd, self._midpoint_published_correction],
+                device=model.device,
+            )
 
         if self._rod_material is not None and self._rod_material.world_twists:
             self._rod_material.integrate(self, state_in, state_aug, state_out, velocity, dt)
@@ -18310,8 +18462,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                     stage3_qd,
                     dt,
                     self._dynamics_joint_active,
+                    int(self._free_root_midpoint_rotation),
                 ],
-                outputs=[self._v_hat],
+                outputs=[
+                    self._v_hat,
+                    self._midpoint_offset,
+                    self._midpoint_frame,
+                    self._midpoint_inertia,
+                    self._midpoint_velocity,
+                ],
                 device=model.device,
             )
         else:
@@ -23188,6 +23347,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 int(row_phase),
                 int(friction_start_iteration),
                 int(iteration_offset),
+                int(self._contact_patch_jacobi),
             ],
             outputs=[self._impulses, self._mf_impulses, self._cpu_mf_gs_v, self._v_out],
             device=self.model.device,
@@ -27613,6 +27773,15 @@ _MOMENTUM_WARP_WIDTH = 32
 _MOMENTUM_REBUILD_INTERVAL = 32
 
 
+def _replace_once(text: str, old: str, new: str) -> str:
+    """Replace the single occurrence of ``old`` in a generated kernel source."""
+    if text.count(old) != 1:
+        raise RuntimeError(
+            f"expected one occurrence in the generated sweep source, found {text.count(old)}: {old[:60]!r}"
+        )
+    return text.replace(old, new)
+
+
 @cache
 @cache
 def _get_pgs_solve_mf_gs_kernel(
@@ -27651,6 +27820,7 @@ def _get_pgs_solve_mf_gs_kernel(
     skip_factored_rows: bool = False,
     world_rows: int | None = None,
     worlds_per_warp: int = 1,
+    patch_jacobi: bool = False,
 ) -> "wp.Kernel":
     """Build the fused matrix-free projected Gauss-Seidel kernel for one solver shape.
 
@@ -27767,6 +27937,7 @@ def _get_pgs_solve_mf_gs_kernel(
             "split_phases_only": split_phases_only,
             "articulated_rolling": articulated_rolling,
             "patch_ellipsoid": patch_ellipsoid,
+            "patch_jacobi": patch_jacobi,
             # The dense block solve (lane 0) rounds differently once the compiler contracts its products into FMAs
             # differently in the packed kernel (bitwise with fuse_fp off), so it keeps one world per warp.
             f"friction_mode={friction_mode!r}": friction_mode in ("bisection", "bisection_desaxce"),
@@ -28524,25 +28695,48 @@ def _get_pgs_solve_mf_gs_kernel(
                         new_impulse = old_impulse;
                     }} else {{
                         const int ell_rows[4] = {{i, i + 1, ell_partner + 1, ell_partner + 2}};
+                        // The anchors may list the bodies in opposite orders: each row acts on its own anchor's DOFs,
+                        // and a reversed partner's second tangent changes sign in the patch frame (cpu_fallback's
+                        // _mf_patch_ellipsoid).
+                        int ell_da[4], ell_db[4];
+                        #pragma unroll
+                        for (int a = 0; a < 4; ++a) {{
+                            const int packed = mf_meta.data[off_meta + ell_rows[a] * 4];
+                            ell_da[a] = packed >> 16;
+                            ell_db[a] = (packed << 16) >> 16;
+                        }}
+                        const float ell_sign[4] = {{1.0f, 1.0f, 1.0f,
+                            (ell_da[2] != ell_da[0] || ell_db[2] != ell_db[0]) ? -1.0f : 1.0f}};
                         float ell_A[10], ell_r[4], ell_x[4], ell_out[4];
                         #pragma unroll
                         for (int a = 0; a < 4; ++a) {{
                             const int row_a = ell_rows[a];
                             const long long ra = mf6_base + (long long)ell_rows[a] * mf6_row_stride;
+                            // Lanes 0..5 hold the row's side A on body DOFs ell_da[a], lanes 6..11 side B on ell_db[a].
+                            const int lane_dof = lane < 6 ? ell_da[a] : (lane < 12 ? ell_db[a] : -1);
+                            const int lane_k = lane < 6 ? lane : lane - 6;
+                            float lane_J = 0.0f;
+                            if (lane_dof >= 0) lane_J = (lane < 6 ? mf_J_a.data : mf_J_b.data)[ra + lane_k];
                             float part = 0.0f;
-                            if (lane < 6 && dof_a >= 0) part = mf_J_a.data[ra + lane] * s_v[dof_a + lane];
-                            if (lane >= 6 && lane < 12 && dof_b >= 0) part = mf_J_b.data[ra + lane - 6] * s_v[dof_b + lane - 6];
-                            ell_r[a] = warp_sum(part) + __int_as_float(mf_meta.data[off_meta + ell_rows[a] * 4 + 2]);
-                            ell_x[a] = s_lam_mf[row_a];
+                            if (lane_dof >= 0) part = lane_J * s_v[lane_dof + lane_k];
+                            ell_r[a] = ell_sign[a] * (warp_sum(part) + __int_as_float(mf_meta.data[off_meta + ell_rows[a] * 4 + 2]));
+                            ell_x[a] = ell_sign[a] * s_lam_mf[row_a];
                             #pragma unroll
                             for (int b = a; b < 4; ++b) {{
                                 const long long rb = mf6_base + (long long)ell_rows[b] * mf6_row_stride;
                                 float cross_ab = 0.0f;
-                                if (lane < 6 && dof_a >= 0) cross_ab = mf_J_a.data[ra + lane] * mf_MiJt_a.data[rb + lane];
-                                if (lane >= 6 && lane < 12 && dof_b >= 0)
-                                    cross_ab = mf_J_b.data[ra + lane - 6] * mf_MiJt_b.data[rb + lane - 6];
+                                if (lane_dof >= 0) {{
+                                    // Row b's response on the same body: its same side if that holds the body, else its
+                                    // other side.
+                                    const int same = lane < 6 ? ell_da[b] : ell_db[b];
+                                    const int other = lane < 6 ? ell_db[b] : ell_da[b];
+                                    const float* same_MiJt = lane < 6 ? mf_MiJt_a.data : mf_MiJt_b.data;
+                                    const float* other_MiJt = lane < 6 ? mf_MiJt_b.data : mf_MiJt_a.data;
+                                    if (same == lane_dof) cross_ab = lane_J * same_MiJt[rb + lane_k];
+                                    else if (other == lane_dof) cross_ab = lane_J * other_MiJt[rb + lane_k];
+                                }}
                                 cross_ab = warp_sum(cross_ab);
-                                ell_A[a * 4 + b - a * (a + 1) / 2] = cross_ab;
+                                ell_A[a * 4 + b - a * (a + 1) / 2] = ell_sign[a] * ell_sign[b] * cross_ab;
                             }}
                         }}
                         const float mu_own = mf_row_mu.data[off_mf + i];
@@ -28554,15 +28748,16 @@ def _get_pgs_solve_mf_gs_kernel(
                         #pragma unroll
                         for (int a = 1; a < 4; ++a) {{
                             const int row_a = ell_rows[a];
-                            const float ell_delta = ell_out[a] - s_lam_mf[row_a];
+                            const float ell_new = ell_sign[a] * ell_out[a];
+                            const float ell_delta = ell_new - s_lam_mf[row_a];
                             __syncwarp();
-                            s_lam_mf[row_a] = ell_out[a];
+                            s_lam_mf[row_a] = ell_new;
                             if (ell_delta != 0.0f) {{
                                 iteration_changed = 1;
                                 const long long ra = mf6_base + (long long)ell_rows[a] * mf6_row_stride;
-                                if (lane < 6 && dof_a >= 0) s_v[dof_a + lane] += mf_MiJt_a.data[ra + lane] * ell_delta;
-                                if (lane >= 6 && lane < 12 && dof_b >= 0)
-                                    s_v[dof_b + lane - 6] += mf_MiJt_b.data[ra + lane - 6] * ell_delta;
+                                if (lane < 6 && ell_da[a] >= 0) s_v[ell_da[a] + lane] += mf_MiJt_a.data[ra + lane] * ell_delta;
+                                if (lane >= 6 && lane < 12 && ell_db[a] >= 0)
+                                    s_v[ell_db[a] + lane - 6] += mf_MiJt_b.data[ra + lane - 6] * ell_delta;
                             }}
                             __syncwarp();
                         }}
@@ -29167,6 +29362,468 @@ def _get_pgs_solve_mf_gs_kernel(
             if (lane >= 6 && lane < 12 && dof_b >= 0) my_sum = cur_Jb * s_v[dof_b + lane - 6];"""
         mf_v_update = """                if (lane < 6 && dof_a >= 0) s_v[dof_a + lane] += cur_MiJta * delta_impulse;
                 if (lane >= 6 && lane < 12 && dof_b >= 0) s_v[dof_b + lane - 6] += cur_MiJtb * delta_impulse;"""
+    mf_patch_jacobi = ""
+    mf_patch_jacobi_decl = ""
+    if patch_jacobi:
+        contact_t = int(PGS_CONSTRAINT_TYPE_CONTACT)
+        friction_t = int(PGS_CONSTRAINT_TYPE_FRICTION)
+        bits = MF_META_ROW_TYPE_BITS
+        mf_patch_jacobi = f"""
+            // contact_patch_jacobi: a patch's rows (a ring of normal rows through their parent links, on one body
+            // pair, and the sliding pairs of its anchors) take order-free steps together at the ring's head, the
+            // row whose successor has a lower index; the ring's other rows are skipped. Every row's own update is
+            // taken from the same velocity (row k of a ring kept by lane k), then the rows move together by the
+            // exact line-search step. The rows do not all list the two bodies in the head's order: lanes 0-5 keep
+            // the head's body A, so a row whose packed DOFs differ from the head's (meta.x) is read there through
+            // its B side (pj_Jx, pj_Yx), and the other way round. A row infeasible on entry (after momentum
+            // extrapolation) takes its whole update, as the row-by-row sweep would.
+            if (mf_rt == {contact_t}) pj_ring_row = mf_par >= 0 && mf_par != i ? i : -1;
+            if (mf_rt == {contact_t} && mf_par >= 0 && mf_par != i && regularize == 0) {{
+                if (mf_par < i) {{
+                    const int pj_dof = lane < 6 ? dof_a : (lane < 12 ? dof_b : -1);
+                    const int pj_comp = lane < 6 ? lane : lane - 6;
+                    const float* pj_J = lane < 6 ? mf_J_a.data : mf_J_b.data;
+                    const float* pj_Y = lane < 6 ? mf_MiJt_a.data : mf_MiJt_b.data;
+                    const float* pj_Jx = lane < 6 ? mf_J_b.data : mf_J_a.data;
+                    const float* pj_Yx = lane < 6 ? mf_MiJt_b.data : mf_MiJt_a.data;
+                    // A row's velocity residual J v as warp_sum gives it (the same sums in the same order, lanes 12-31
+                    // adding zeros), from one lane: rows of a ring are on one body pair, so each lane takes its own row.
+                    // pa and qa are on the head's body A: a row in the other order passes its B side there.
+                    auto pj_dot = [&](const float* pa, const float* pb, const float* qa, const float* qb) {{
+                        float u[12];
+                        #pragma unroll
+                        for (int c = 0; c < 6; ++c) {{
+                            u[c] = dof_a >= 0 ? __fmul_rn(pa[c], qa[c]) : 0.0f;
+                            u[c + 6] = dof_b >= 0 ? __fmul_rn(pb[c], qb[c]) : 0.0f;
+                        }}
+                        // warp_sum's levels 16, 8, 4, 2, 1 as lane 0 sees them (lanes 12-31 hold zeros).
+                        const float z = __fadd_rn(0.0f, 0.0f);
+                        const float h0 = __fadd_rn(__fadd_rn(u[0], 0.0f), __fadd_rn(u[8], 0.0f));
+                        const float h1 = __fadd_rn(__fadd_rn(u[1], 0.0f), __fadd_rn(u[9], 0.0f));
+                        const float h2 = __fadd_rn(__fadd_rn(u[2], 0.0f), __fadd_rn(u[10], 0.0f));
+                        const float h3 = __fadd_rn(__fadd_rn(u[3], 0.0f), __fadd_rn(u[11], 0.0f));
+                        const float h4 = __fadd_rn(__fadd_rn(u[4], 0.0f), z);
+                        const float h5 = __fadd_rn(__fadd_rn(u[5], 0.0f), z);
+                        const float h6 = __fadd_rn(__fadd_rn(u[6], 0.0f), z);
+                        const float h7 = __fadd_rn(__fadd_rn(u[7], 0.0f), z);
+                        const float q0 = __fadd_rn(h0, h4), q1 = __fadd_rn(h1, h5), q2 = __fadd_rn(h2, h6), q3 = __fadd_rn(h3, h7);
+                        return __fadd_rn(__fadd_rn(q0, q2), __fadd_rn(q1, q3));
+                    }};
+                    // The ring is walked once for its rows (ring row k to lane k); then each lane loads its row's
+                    // metadata and its anchor's at once.
+                    int pj_row_k = -1, pj_n = 0, pj_r = i;
+                    do {{
+                        if (pj_n == lane) pj_row_k = pj_r;
+                        pj_n++;
+                        pj_r = /*__PJ_NEXT__*/(mf_meta.data[off_meta + pj_r * 4 + 3] >> {bits});
+                    }} while (pj_r != i);
+                    int4 pj_meta, pj_meta_k = make_int4(0, 0, 0, 0);
+                    int4 pf_mk = make_int4(0, 0, 0, 0), pf_sk = make_int4(0, 0, 0, 0);
+                    float pf_muk = 0.0f, pf_mus = -1.0f;
+                    if (pj_row_k >= 0) {{
+                        pj_meta_k = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + pj_row_k * 4]);
+                        if (pj_row_k + 2 < mf_main_end) {{
+                            pf_mk = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + (pj_row_k + 1) * 4]);
+                            pf_sk = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + (pj_row_k + 2) * 4]);
+                            pf_muk = mf_row_mu.data[off_mf + pj_row_k + 1];
+                            pf_mus = mf_row_mu.data[off_mf + pj_row_k + 2];
+                        }}
+                    }}
+                    if (pj_n <= 32) {{
+                    // Normal rows: each lane's update from the same velocity, then the line-search sums in ring order.
+                    float pj_gd = 0.0f, pj_jf = 0.0f, pj_yf = 0.0f, pj_je = 0.0f, pj_ye = 0.0f;
+                    float pj_g_k = 0.0f, pj_old_k = 0.0f, pj_d_k = 0.0f;
+                    const bool pj_fl_k = pj_row_k >= 0 && pj_meta_k.x != meta.x;
+                    if (pj_row_k >= 0) {{
+                        const long long pj_o = mf6_base + (long long)pj_row_k * mf6_row_stride;
+                        pj_g_k = (pj_fl_k ? pj_dot(mf_J_b.data + pj_o, mf_J_a.data + pj_o, s_v + dof_a, s_v + dof_b)
+                                          : pj_dot(mf_J_a.data + pj_o, mf_J_b.data + pj_o, s_v + dof_a, s_v + dof_b))
+                            + __int_as_float(pj_meta_k.z);
+                        pj_old_k = s_lam_mf[pj_row_k];
+                        pj_d_k = fmaxf(pj_old_k - pj_g_k * __int_as_float(pj_meta_k.y), 0.0f) - pj_old_k;
+                    }}
+                    unsigned pj_act = __ballot_sync(MASK, pj_row_k >= 0 && pj_d_k != 0.0f);
+                    const bool pj_moved = pj_act != 0u;
+                    // Four rows at a time: their loads are issued together, their sums still taken in ring order.
+                    while (pj_act) {{
+                        int pj_kb[4];
+                        float pj_Jb[4], pj_Yb[4];
+                        #pragma unroll
+                        for (int b = 0; b < 4; ++b) {{
+                            pj_kb[b] = pj_act ? __ffs(pj_act) - 1 : -1;
+                            pj_act &= pj_act ? pj_act - 1 : 0u;
+                            const int pj_rr = __shfl_sync(MASK, pj_row_k, pj_kb[b] < 0 ? 0 : pj_kb[b]);
+                            const int pj_fl = __shfl_sync(MASK, (int)pj_fl_k, pj_kb[b] < 0 ? 0 : pj_kb[b]);
+                            pj_Jb[b] = 0.0f; pj_Yb[b] = 0.0f;
+                            if (pj_kb[b] >= 0 && pj_dof >= 0) {{
+                                pj_Jb[b] = (pj_fl ? pj_Jx : pj_J)[mf6_base + (long long)pj_rr * mf6_row_stride + pj_comp];
+                                pj_Yb[b] = (pj_fl ? pj_Yx : pj_Y)[mf6_base + (long long)pj_rr * mf6_row_stride + pj_comp];
+                            }}
+                        }}
+                        #pragma unroll
+                        for (int b = 0; b < 4; ++b) {{
+                            const int pj_k = pj_kb[b] < 0 ? 0 : pj_kb[b];
+                            const float pj_d = __shfl_sync(MASK, pj_d_k, pj_k);
+                            const int pj_e = __shfl_sync(MASK, (int)(pj_old_k < 0.0f), pj_k);
+                            const float pj_g = __shfl_sync(MASK, pj_g_k, pj_k);
+                            if (pj_kb[b] < 0) break;
+                            const float pj_Jc = pj_Jb[b], pj_Yc = pj_Yb[b];
+                            if (pj_e) {{
+                                pj_je += pj_Jc * pj_d;
+                                pj_ye += pj_Yc * pj_d;
+                            }} else {{
+                                pj_gd += pj_g * pj_d;
+                                pj_jf += pj_Jc * pj_d;
+                                pj_yf += pj_Yc * pj_d;
+                            }}
+                        }}
+                    }}
+                    if (pj_moved) {{
+                        const float pj_dad = warp_sum(pj_jf * pj_yf);
+                        const float pj_slope = pj_gd + (__any_sync(MASK, pj_je != 0.0f) ? warp_sum(pj_je * pj_yf) : 0.0f);
+                        const float pj_t = pj_slope >= 0.0f ? 0.0f : (pj_dad > 0.0f ? fminf(1.0f, -pj_slope / pj_dad) : 1.0f);
+                        __syncwarp();
+                        if (pj_row_k >= 0) {{
+                            const float pj_s = pj_old_k < 0.0f ? 1.0f : pj_t;
+                            if (pj_s * pj_d_k != 0.0f) {{
+                                s_lam_mf[pj_row_k] = pj_old_k + pj_s * pj_d_k;
+                                iteration_changed = 1;
+                            }}
+                        }}
+                        __syncwarp();
+                        if (pj_dof >= 0) s_v[pj_dof + pj_comp] += pj_t * pj_yf + pj_ye;
+                    }}
+                    }} else {{
+                    // Normal rows. Lane sums: J^T d and M^-1 J^T d of the feasible rows (f) and the infeasible ones (e).
+                    float pj_gd = 0.0f, pj_jf = 0.0f, pj_yf = 0.0f, pj_je = 0.0f, pj_ye = 0.0f;
+                    float pj_old_k = 0.0f, pj_d_k = 0.0f;
+                    int pj_row_k = -1, pj_n2 = 0, pj_rest = -1;
+                    pj_r = i;
+                    bool pj_moved = false;
+                    // The ring is walked once; the next row's metadata and rows are loaded before this row's reduction.
+                    pj_meta = meta;
+                    float pj_nJ = 0.0f, pj_nY = 0.0f;
+                    if (pj_dof >= 0) {{
+                        pj_nJ = pj_J[mf6_base + (long long)i * mf6_row_stride + pj_comp];
+                        pj_nY = pj_Y[mf6_base + (long long)i * mf6_row_stride + pj_comp];
+                    }}
+                    do {{
+                        const int pj_next = pj_meta.w >> {bits};
+                        int4 pj_nmeta = pj_meta;
+                        const float pj_Jc = pj_nJ, pj_Yc = pj_nY;
+                        if (pj_next != i) {{
+                            pj_nmeta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + pj_next * 4]);
+                            if (pj_dof >= 0) {{
+                                const bool pj_nfl = pj_nmeta.x != meta.x;
+                                pj_nJ = (pj_nfl ? pj_Jx : pj_J)[mf6_base + (long long)pj_next * mf6_row_stride + pj_comp];
+                                pj_nY = (pj_nfl ? pj_Yx : pj_Y)[mf6_base + (long long)pj_next * mf6_row_stride + pj_comp];
+                            }}
+                        }}
+                        const float pj_g = warp_sum(pj_dof >= 0 ? pj_Jc * s_v[pj_dof + pj_comp] : 0.0f)
+                            + __int_as_float(pj_meta.z);
+                        const float pj_old = s_lam_mf[pj_r];
+                        const float pj_d = fmaxf(pj_old - pj_g * __int_as_float(pj_meta.y), 0.0f) - pj_old;
+                        pj_moved |= pj_d != 0.0f;
+                        if (pj_old < 0.0f) {{
+                            pj_je += pj_Jc * pj_d;
+                            pj_ye += pj_Yc * pj_d;
+                        }} else {{
+                            pj_gd += pj_g * pj_d;
+                            pj_jf += pj_Jc * pj_d;
+                            pj_yf += pj_Yc * pj_d;
+                        }}
+                        if (pj_n2 == lane) {{
+                            pj_row_k = pj_r;
+                            pj_old_k = pj_old;
+                            pj_d_k = pj_d;
+                            // Ring row k's anchor (if any) for the anchor step, loaded while the walk goes on.
+                            if (pj_r + 2 < mf_main_end) {{
+                                pf_mk = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + (pj_r + 1) * 4]);
+                                pf_sk = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + (pj_r + 2) * 4]);
+                                pf_muk = mf_row_mu.data[off_mf + pj_r + 1];
+                                pf_mus = mf_row_mu.data[off_mf + pj_r + 2];
+                            }}
+                        }}
+                        pj_n2++;
+                        pj_r = pj_next;
+                        pj_meta = pj_nmeta;
+                        if (pj_n2 == 32) pj_rest = pj_r;
+                    }} while (pj_r != i);
+                    if (pj_moved) {{
+                        const float pj_dad = warp_sum(pj_jf * pj_yf);
+                        // The cross term is zero unless a row was infeasible on entry; its reduction is skipped then.
+                        const float pj_slope = pj_gd + (__any_sync(MASK, pj_je != 0.0f) ? warp_sum(pj_je * pj_yf) : 0.0f);
+                        const float pj_t = pj_slope >= 0.0f ? 0.0f : (pj_dad > 0.0f ? fminf(1.0f, -pj_slope / pj_dad) : 1.0f);
+                        __syncwarp();
+                        if (pj_row_k >= 0) {{
+                            const float pj_s = pj_old_k < 0.0f ? 1.0f : pj_t;
+                            if (pj_s * pj_d_k != 0.0f) {{
+                                s_lam_mf[pj_row_k] = pj_old_k + pj_s * pj_d_k;
+                                iteration_changed = 1;
+                            }}
+                        }}
+                        // Rows past the 32nd recompute their update (the velocity has not moved yet).
+                        if (pj_rest >= 0 && pj_rest != i) {{
+                            pj_r = pj_rest;
+                            do {{
+                                const int4 pj_meta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + pj_r * 4]);
+                                const long long pj_off = mf6_base + (long long)pj_r * mf6_row_stride + pj_comp;
+                                const float* pj_Jr = pj_meta.x != meta.x ? pj_Jx : pj_J;
+                                const float pj_g = warp_sum(pj_dof >= 0 ? pj_Jr[pj_off] * s_v[pj_dof + pj_comp] : 0.0f)
+                                    + __int_as_float(pj_meta.z);
+                                const float pj_old = s_lam_mf[pj_r];
+                                const float pj_d = fmaxf(pj_old - pj_g * __int_as_float(pj_meta.y), 0.0f) - pj_old;
+                                const float pj_s = pj_old < 0.0f ? 1.0f : pj_t;
+                                __syncwarp();
+                                if (lane == 0 && pj_s * pj_d != 0.0f) {{
+                                    s_lam_mf[pj_r] = pj_old + pj_s * pj_d;
+                                    iteration_changed = 1;
+                                }}
+                                pj_r = pj_meta.w >> {bits};
+                            }} while (pj_r != i);
+                        }}
+                        __syncwarp();
+                        if (pj_dof >= 0) s_v[pj_dof + pj_comp] += pj_t * pj_yf + pj_ye;
+                    }}
+                    }}
+                    __syncwarp();
+                    // __PJ_ANCHOR_ZERO__
+                    if (global_iter >= friction_start_iteration && pj_n <= 32) {{
+                        // The anchors' sliding pairs: each anchor's usual pair candidate on its disk from the same
+                        // velocity, then the exact step along them (disks are convex). Ring row k and its anchor are
+                        // kept by lane k: the anchors' metadata is loaded by all lanes at once, no ring walk.
+                        const float pf_load = warp_sum(pj_row_k >= 0 ? s_lam_mf[pj_row_k] : 0.0f);
+                        int pf_fk = -1;
+                        if (pj_row_k >= 0 && pj_row_k + 2 < mf_main_end && (pf_mk.w & {MF_META_ROW_TYPE_MASK}) == {friction_t}
+                            && (pf_mk.w >> {bits}) == pj_row_k && pf_mus >= 0.0f) pf_fk = pj_row_k + 1;
+                        float pf_gd = 0.0f, pf_jf = 0.0f, pf_yf = 0.0f, pf_je = 0.0f, pf_ye = 0.0f;
+                        float2 pf_old_k = make_float2(0.0f, 0.0f), pf_d_k = make_float2(0.0f, 0.0f);
+                        bool pf_out_k = false, pf_moved = false;
+                        int pf_row_k = -1;
+                        // Anchors with a disk or an impulse (impulses do not change until the step below).
+                        float pf_o0k = 0.0f, pf_o1k = 0.0f;
+                        if (pf_fk >= 0) {{
+                            pf_o0k = s_lam_mf[pf_fk];
+                            pf_o1k = s_lam_mf[pf_fk + 1];
+                        }}
+                        const bool pf_on = pf_fk >= 0
+                            && (fmaxf(pf_muk * pf_load, 0.0f) > 0.0f || pf_o0k != 0.0f || pf_o1k != 0.0f);
+                        unsigned pf_act;
+                        // The anchors' residuals and couplings, each from its own lane (pj_dot).
+                        float pf_r0k = 0.0f, pf_r1k = 0.0f, pf_crk = 0.0f;
+                        // An anchor in the other body order than the head's passes its B side as the head's A side.
+                        const bool pf_fl_k = pf_on && pf_mk.x != meta.x;
+                        if (pf_on) {{
+                            const long long pf_of = mf6_base + (long long)pf_fk * mf6_row_stride, pf_os = pf_of + mf6_row_stride;
+                            const float* pf_Ja = pf_fl_k ? mf_J_b.data : mf_J_a.data;
+                            const float* pf_Jb = pf_fl_k ? mf_J_a.data : mf_J_b.data;
+                            const float* pf_Ya = pf_fl_k ? mf_MiJt_b.data : mf_MiJt_a.data;
+                            const float* pf_Yb = pf_fl_k ? mf_MiJt_a.data : mf_MiJt_b.data;
+                            pf_r0k = pj_dot(pf_Ja + pf_of, pf_Jb + pf_of, s_v + dof_a, s_v + dof_b)
+                                + __int_as_float(pf_mk.z);
+                            pf_r1k = pj_dot(pf_Ja + pf_os, pf_Jb + pf_os, s_v + dof_a, s_v + dof_b)
+                                + __int_as_float(pf_sk.z);
+                            pf_crk = pj_dot(pf_Ja + pf_of, pf_Jb + pf_of, pf_Ya + pf_os, pf_Yb + pf_os);
+                        }}
+                        // Each lane solves its own anchor's pair candidate: the candidates do not depend on each other.
+                        const float pf_radk = fmaxf(pf_muk * pf_load, 0.0f);
+                        if (pf_on) {{
+                            float2 pf_pair = make_float2(0.0f, 0.0f);
+                            if (pf_radk > 0.0f) {{
+                                const float pf_if = __int_as_float(pf_mk.y), pf_is = __int_as_float(pf_sk.y);
+                                pf_pair = friction_pair_candidate(pf_if > 0.0f ? 1.0f / pf_if : 0.0f, pf_crk,
+                                    pf_is > 0.0f ? 1.0f / pf_is : 0.0f, pf_r0k, pf_r1k, pf_o0k, pf_o1k, pf_radk, omega);
+                            }}
+                            const float pf_mag = sqrtf(pf_pair.x * pf_pair.x + pf_pair.y * pf_pair.y);
+                            if (pf_mag > pf_radk) {{
+                                pf_pair.x *= pf_radk / pf_mag;
+                                pf_pair.y *= pf_radk / pf_mag;
+                            }}
+                            pf_d_k = make_float2(pf_pair.x - pf_o0k, pf_pair.y - pf_o1k);
+                            pf_out_k = sqrtf(pf_o0k * pf_o0k + pf_o1k * pf_o1k) > pf_radk;
+                            pf_row_k = pf_fk;
+                            pf_old_k = make_float2(pf_o0k, pf_o1k);
+                        }}
+                        // Pass 2: the step's sums over the anchors that moved, in anchor order.
+                        pf_act = __ballot_sync(MASK, pf_on && (pf_d_k.x != 0.0f || pf_d_k.y != 0.0f));
+                        pf_moved = pf_act != 0u;
+                        while (pf_act) {{
+                            int pf_kb[4];
+                            float pf_Jfb[4], pf_Jsb[4], pf_Yfb[4], pf_Ysb[4];
+                            #pragma unroll
+                            for (int b = 0; b < 4; ++b) {{
+                                pf_kb[b] = pf_act ? __ffs(pf_act) - 1 : -1;
+                                pf_act &= pf_act ? pf_act - 1 : 0u;
+                                const int pf_f = __shfl_sync(MASK, pf_fk, pf_kb[b] < 0 ? 0 : pf_kb[b]);
+                                const int pf_fl = __shfl_sync(MASK, (int)pf_fl_k, pf_kb[b] < 0 ? 0 : pf_kb[b]);
+                                pf_Jfb[b] = 0.0f; pf_Jsb[b] = 0.0f; pf_Yfb[b] = 0.0f; pf_Ysb[b] = 0.0f;
+                                if (pf_kb[b] >= 0 && pj_dof >= 0) {{
+                                    const long long pf_off = mf6_base + (long long)pf_f * mf6_row_stride + pj_comp;
+                                    const float* pf_J = pf_fl ? pj_Jx : pj_J;
+                                    const float* pf_Y = pf_fl ? pj_Yx : pj_Y;
+                                    pf_Jfb[b] = pf_J[pf_off]; pf_Jsb[b] = pf_J[pf_off + mf6_row_stride];
+                                    pf_Yfb[b] = pf_Y[pf_off]; pf_Ysb[b] = pf_Y[pf_off + mf6_row_stride];
+                                }}
+                            }}
+                            #pragma unroll
+                            for (int b = 0; b < 4; ++b) {{
+                                const int pf_k = pf_kb[b] < 0 ? 0 : pf_kb[b];
+                                const float pf_dx = __shfl_sync(MASK, pf_d_k.x, pf_k), pf_dy = __shfl_sync(MASK, pf_d_k.y, pf_k);
+                                const int pf_e = __shfl_sync(MASK, (int)pf_out_k, pf_k);
+                                const float pf_r0 = __shfl_sync(MASK, pf_r0k, pf_k), pf_r1 = __shfl_sync(MASK, pf_r1k, pf_k);
+                                if (pf_kb[b] < 0) break;
+                                const float pf_Jf = pf_Jfb[b], pf_Js = pf_Jsb[b], pf_Yf = pf_Yfb[b], pf_Ys = pf_Ysb[b];
+                                if (pf_e) {{
+                                    pf_je += pf_Jf * pf_dx + pf_Js * pf_dy;
+                                    pf_ye += pf_Yf * pf_dx + pf_Ys * pf_dy;
+                                }} else {{
+                                    pf_gd += pf_r0 * pf_dx + pf_r1 * pf_dy;
+                                    pf_jf += pf_Jf * pf_dx + pf_Js * pf_dy;
+                                    pf_yf += pf_Yf * pf_dx + pf_Ys * pf_dy;
+                                }}
+                            }}
+                        }}
+                        if (pf_moved) {{
+                            const float pf_dad = warp_sum(pf_jf * pf_yf);
+                            const float pf_slope = pf_gd + (__any_sync(MASK, pf_je != 0.0f) ? warp_sum(pf_je * pf_yf) : 0.0f);
+                            const float pf_t = pf_slope >= 0.0f ? 0.0f : (pf_dad > 0.0f ? fminf(1.0f, -pf_slope / pf_dad) : 1.0f);
+                            __syncwarp();
+                            if (pf_row_k >= 0) {{
+                                const float pf_s = pf_out_k ? 1.0f : pf_t;
+                                if (pf_s * pf_d_k.x != 0.0f || pf_s * pf_d_k.y != 0.0f) {{
+                                    s_lam_mf[pf_row_k] = pf_old_k.x + pf_s * pf_d_k.x;
+                                    s_lam_mf[pf_row_k + 1] = pf_old_k.y + pf_s * pf_d_k.y;
+                                    iteration_changed = 1;
+                                }}
+                            }}
+                            __syncwarp();
+                            if (pj_dof >= 0) s_v[pj_dof + pj_comp] += pf_t * pf_yf + pf_ye;
+                        }}
+                    }} else if (global_iter >= friction_start_iteration) {{
+                        // The anchors' sliding pairs: each anchor's usual pair candidate on its disk from the same
+                        // velocity (anchor k kept by lane k), then the exact step along them (disks are convex).
+                        float pf_load = 0.0f;
+                        pj_r = i;
+                        do {{
+                            pf_load += s_lam_mf[pj_r];
+                            pj_r = mf_meta.data[off_meta + pj_r * 4 + 3] >> {bits};
+                        }} while (pj_r != i);
+                        float pf_gd = 0.0f, pf_jf = 0.0f, pf_yf = 0.0f, pf_je = 0.0f, pf_ye = 0.0f, pf_t = 0.0f;
+                        float2 pf_old_k = make_float2(0.0f, 0.0f), pf_d_k = make_float2(0.0f, 0.0f);
+                        bool pf_out_k = false, pf_moved = false;
+                        int pf_row_k = -1, pf_rest = 0;
+                        for (int pf_pass = 0; pf_pass < 2; pf_pass++) {{
+                            if (pf_pass == 1) {{
+                                if (!pf_moved) break;
+                                const float pf_dad = warp_sum(pf_jf * pf_yf);
+                                const float pf_slope = pf_gd + (__any_sync(MASK, pf_je != 0.0f) ? warp_sum(pf_je * pf_yf) : 0.0f);
+                                pf_t = pf_slope >= 0.0f ? 0.0f : (pf_dad > 0.0f ? fminf(1.0f, -pf_slope / pf_dad) : 1.0f);
+                                __syncwarp();
+                                if (pf_row_k >= 0) {{
+                                    const float pf_s = pf_out_k ? 1.0f : pf_t;
+                                    if (pf_s * pf_d_k.x != 0.0f || pf_s * pf_d_k.y != 0.0f) {{
+                                        s_lam_mf[pf_row_k] = pf_old_k.x + pf_s * pf_d_k.x;
+                                        s_lam_mf[pf_row_k + 1] = pf_old_k.y + pf_s * pf_d_k.y;
+                                        iteration_changed = 1;
+                                    }}
+                                }}
+                                if (!pf_rest) {{
+                                    __syncwarp();
+                                    if (pj_dof >= 0) s_v[pj_dof + pj_comp] += pf_t * pf_yf + pf_ye;
+                                    break;
+                                }}
+                            }}
+                            // Pass 0 visits every anchor; pass 1 recomputes only the anchors past the 32nd.
+                            int pf_k = 0;
+                            pj_r = i;
+                            do {{
+                                const int pf_f = pj_r + 1;
+                                bool pf_anchor = pf_f + 1 < mf_main_end;
+                                int4 pf_meta = make_int4(0, 0, 0, 0);
+                                if (pf_anchor) {{
+                                    pf_meta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + pf_f * 4]);
+                                    pf_anchor = (pf_meta.w & {MF_META_ROW_TYPE_MASK}) == {friction_t}
+                                        && (pf_meta.w >> {bits}) == pj_r
+                                        && mf_row_mu.data[off_mf + pf_f + 1] >= 0.0f;
+                                }}
+                                if (pf_anchor) {{
+                                    const float pf_radius = fmaxf(mf_row_mu.data[off_mf + pf_f] * pf_load, 0.0f);
+                                    const float pf_o0 = s_lam_mf[pf_f], pf_o1 = s_lam_mf[pf_f + 1];
+                                    if ((pf_pass == 0 || pf_k >= 32) && (pf_radius > 0.0f || pf_o0 != 0.0f || pf_o1 != 0.0f)) {{
+                                        const int4 pf_smeta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + (pf_f + 1) * 4]);
+                                        const long long pf_off = mf6_base + (long long)pf_f * mf6_row_stride + pj_comp;
+                                        const long long pf_soff = pf_off + mf6_row_stride;
+                                        float pf_Jf = 0.0f, pf_Js = 0.0f, pf_Yf = 0.0f, pf_Ys = 0.0f;
+                                        if (pj_dof >= 0) {{
+                                            const bool pf_fl = pf_meta.x != meta.x;
+                                            const float* pf_J = pf_fl ? pj_Jx : pj_J;
+                                            const float* pf_Y = pf_fl ? pj_Yx : pj_Y;
+                                            pf_Jf = pf_J[pf_off]; pf_Js = pf_J[pf_soff];
+                                            pf_Yf = pf_Y[pf_off]; pf_Ys = pf_Y[pf_soff];
+                                        }}
+                                        const float pf_vc = pj_dof >= 0 ? s_v[pj_dof + pj_comp] : 0.0f;
+                                        const float pf_r0 = warp_sum(pf_Jf * pf_vc) + __int_as_float(pf_meta.z);
+                                        const float pf_r1 = warp_sum(pf_Js * pf_vc) + __int_as_float(pf_smeta.z);
+                                        const float pf_cross = warp_sum(pf_Jf * pf_Ys);
+                                        float2 pf_pair = make_float2(0.0f, 0.0f);
+                                        if (pf_radius > 0.0f) {{
+                                            const float pf_if = __int_as_float(pf_meta.y), pf_is = __int_as_float(pf_smeta.y);
+                                            pf_pair = friction_pair_candidate(pf_if > 0.0f ? 1.0f / pf_if : 0.0f, pf_cross,
+                                                pf_is > 0.0f ? 1.0f / pf_is : 0.0f, pf_r0, pf_r1, pf_o0, pf_o1, pf_radius, omega);
+                                        }}
+                                        const float pf_mag = sqrtf(pf_pair.x * pf_pair.x + pf_pair.y * pf_pair.y);
+                                        if (pf_mag > pf_radius) {{
+                                            pf_pair.x *= pf_radius / pf_mag;
+                                            pf_pair.y *= pf_radius / pf_mag;
+                                        }}
+                                        const float2 pf_d = make_float2(pf_pair.x - pf_o0, pf_pair.y - pf_o1);
+                                        const bool pf_out = sqrtf(pf_o0 * pf_o0 + pf_o1 * pf_o1) > pf_radius;
+                                        if (pf_pass == 0) {{
+                                            pf_moved |= pf_d.x != 0.0f || pf_d.y != 0.0f;
+                                            if (pf_out) {{
+                                                pf_je += pf_Jf * pf_d.x + pf_Js * pf_d.y;
+                                                pf_ye += pf_Yf * pf_d.x + pf_Ys * pf_d.y;
+                                            }} else {{
+                                                pf_gd += pf_r0 * pf_d.x + pf_r1 * pf_d.y;
+                                                pf_jf += pf_Jf * pf_d.x + pf_Js * pf_d.y;
+                                                pf_yf += pf_Yf * pf_d.x + pf_Ys * pf_d.y;
+                                            }}
+                                            if (pf_k == lane) {{
+                                                pf_row_k = pf_f;
+                                                pf_old_k = make_float2(pf_o0, pf_o1);
+                                                pf_d_k = pf_d;
+                                                pf_out_k = pf_out;
+                                            }}
+                                            if (pf_k >= 32) pf_rest = 1;
+                                        }} else {{
+                                            const float pf_s = pf_out ? 1.0f : pf_t;
+                                            __syncwarp();
+                                            if (lane == 0 && (pf_s * pf_d.x != 0.0f || pf_s * pf_d.y != 0.0f)) {{
+                                                s_lam_mf[pf_f] = pf_o0 + pf_s * pf_d.x;
+                                                s_lam_mf[pf_f + 1] = pf_o1 + pf_s * pf_d.y;
+                                                iteration_changed = 1;
+                                            }}
+                                        }}
+                                    }}
+                                    pf_k++;
+                                }}
+                                pj_r = mf_meta.data[off_meta + pj_r * 4 + 3] >> {bits};
+                            }} while (pj_r != i);
+                            if (pf_pass == 1) {{
+                                __syncwarp();
+                                if (pj_dof >= 0) s_v[pj_dof + pj_comp] += pf_t * pf_yf + pf_ye;
+                            }}
+                        }}
+                                        }}
+                }}
+                __syncwarp();
+                continue;
+            }}
+            // contact_patch_jacobi: an anchor's sliding pair moves with its patch at the ring's head. The pair
+            // follows its normal row, the last contact row visited, whose ring membership is kept in a register.
+            if (mf_rt == {friction_t} && regularize == 0 && mf_par == pj_ring_row
+                && mf_row_mu.data[off_mf + i + 1] >= 0.0f) continue;"""
+        mf_patch_jacobi_decl = "\n        int pj_ring_row = -1;"
     if stateless_velocity_limits:
         mf_velocity_limit_update = """            float delta_impulse = residual < 0.0f ? -residual * mf_diag : 0.0f;
             if (lane == 0) s_lam_mf[i] = delta_impulse;"""
@@ -29300,7 +29957,7 @@ def _get_pgs_solve_mf_gs_kernel(
             pre_meta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta]);
 {mf_prefetch_init}
         }}
-{mf_angular_load_decl}
+{mf_angular_load_decl}{mf_patch_jacobi_decl}
         for (int i = 0, next_i = 0; i < mf_main_end; i = next_i) {{
             int4 meta = pre_meta;
 {mf_consume}
@@ -29327,7 +29984,7 @@ def _get_pgs_solve_mf_gs_kernel(
                 __syncwarp();
                 continue;
             }}
-            if (mf_rt == {int(PGS_CONSTRAINT_TYPE_FRICTION)} && i != mf_par + 1) continue;{mf_angular_skip}
+            if (mf_rt == {int(PGS_CONSTRAINT_TYPE_FRICTION)} && i != mf_par + 1) continue;{mf_angular_skip}{mf_patch_jacobi}
             if (mf_diag <= 0.0f{mf_friction_denominator_guard}) continue;
 {mf_friction_radius}{mf_angular_radius}
 
@@ -29476,6 +30133,137 @@ def _get_pgs_solve_mf_gs_kernel(
         snippet = re.sub(r"world_row_type\.data\[off_dense \+ ([^\]]+)\]", r"s_row_type[\1]", snippet)
         snippet = re.sub(r"world_row_parent\.data\[off_dense \+ ([^\]]+)\]", r"s_row_parent[\1]", snippet)
 
+    # The visit and ring lists below, with every other shared array of this kernel (the pair cache, the row
+    # metadata, the torsion lists and the velocity-limit units included), must fit the static limit, or the
+    # kernel does without them.
+    patch_jacobi_lists = (
+        patch_jacobi
+        and not stream_mf_lambda
+        and _mfgs_block_shared_bytes(
+            M_D,
+            M_MF,
+            D,
+            shared_metadata=shared_metadata,
+            has_drive_rows=has_drive_rows,
+            drive_rows=drive_rows,
+            fuse_vel_limits=fuse_vel_limits,
+            pair_cache=pair_cache,
+            torsion_links=torsion_links and not global_torsion_links,
+            velocity_limit_units=has_dense_velocity_limit_rows,
+            stream_mf_lambda=stream_mf_lambda,
+            patch_jacobi_lists=True,
+        )
+        <= _STATIC_SHARED_MEMORY_BYTES
+    )
+    if patch_jacobi_lists:
+        # contact_patch_jacobi: rows the patch step solves at a ring's head (the ring's other normal rows and its
+        # anchors' sliding pairs) are left out of the sweep's row list, built once per launch (the rows and their
+        # links do not change within it), so the sweep does not wait on their metadata only to skip them. The rows'
+        # links are copied to shared memory too, so a head walks its ring without waiting on global loads.
+        visit_t = "unsigned short" if M_MF <= 65535 else "int"
+        snippet = _replace_once(
+            snippet,
+            "    for (int i = lane; i < m_mf; i += 32) s_lam_mf[i] = mf_impulses.data[off_mf + i];\n",
+            f"""    for (int i = lane; i < m_mf; i += 32) s_lam_mf[i] = mf_impulses.data[off_mf + i];
+    __shared__ {visit_t} s_pj_visit[{M_MF}];
+    __shared__ {visit_t} s_pj_next[{M_MF}];
+    int pj_nvisit = 0;
+    for (int pj_base = 0; pj_base < mf_main_end; pj_base += 32) {{
+        const int r = pj_base + lane;
+        bool pj_keep = r < mf_main_end;
+        if (pj_keep) {{
+            const int pj_w = mf_meta.data[off_meta + r * 4 + 3];
+            const int pj_t = pj_w & {MF_META_ROW_TYPE_MASK};
+            const int pj_p = pj_w >> {MF_META_ROW_TYPE_BITS};
+            s_pj_next[r] = ({visit_t})(pj_p >= 0 ? pj_p : r);
+            if (r > 0) {{
+                // The second row of a friction pair is solved with the first.
+                const int pj_pw = mf_meta.data[off_meta + (r - 1) * 4 + 3];
+                if ((pj_pw & {MF_META_ROW_TYPE_MASK}) == {int(PGS_CONSTRAINT_TYPE_FRICTION)} && r - 1 == (pj_pw >> {MF_META_ROW_TYPE_BITS}) + 1)
+                    pj_keep = false;
+            }}
+            if (pj_keep && regularize == 0) {{
+                if (pj_t == {int(PGS_CONSTRAINT_TYPE_CONTACT)} && pj_p >= 0 && pj_p > r) pj_keep = false;
+                if (pj_t == {int(PGS_CONSTRAINT_TYPE_FRICTION)} && r == pj_p + 1 && mf_row_mu.data[off_mf + r + 1] >= 0.0f) {{
+                    const int pj_pp = mf_meta.data[off_meta + pj_p * 4 + 3] >> {MF_META_ROW_TYPE_BITS};
+                    if (pj_pp >= 0 && pj_pp != pj_p) pj_keep = false;
+                }}
+            }}
+        }}
+        const unsigned pj_b = __ballot_sync(0xFFFFFFFFu, pj_keep);
+        if (pj_keep) s_pj_visit[pj_nvisit + __popc(pj_b & ((1u << lane) - 1u))] = ({visit_t})r;
+        pj_nvisit += __popc(pj_b);
+    }}
+    __syncwarp();
+""",
+        )
+        snippet = _replace_once(
+            snippet,
+            """        if (mf_main_end > 0) {
+            pre_meta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta]);
+"""
+            + mf_prefetch_init
+            + """
+        }""",
+            """        int pj_vi = 0;
+        if (pj_nvisit > 0) {
+            const int pj_first = s_pj_visit[0];
+            long long next_mf6 = mf6_base + (long long)pj_first * mf6_row_stride;
+            pre_meta = *reinterpret_cast<const int4*>(&mf_meta.data[off_meta + pj_first * 4]);
+"""
+            + mf_prefetch_next
+            + """
+        }""",
+        )
+        snippet = _replace_once(
+            snippet,
+            "        for (int i = 0, next_i = 0; i < mf_main_end; i = next_i) {",
+            "        for (int i = pj_nvisit > 0 ? (int)s_pj_visit[0] : mf_main_end, next_i = 0; i < mf_main_end; i = next_i) {",
+        )
+        snippet = _replace_once(
+            snippet,
+            f"""            next_i = i + 1;
+            if ((meta.w & {MF_META_ROW_TYPE_MASK}) == {int(PGS_CONSTRAINT_TYPE_FRICTION)} && i == (meta.w >> {MF_META_ROW_TYPE_BITS}) + 1) next_i = i + 2;
+""",
+            """            pj_vi++;
+            next_i = pj_vi < pj_nvisit ? (int)s_pj_visit[pj_vi] : mf_main_end;
+""",
+        )
+        snippet = _replace_once(
+            snippet,
+            "                    if (next_i == i + 2) s_lam_mf[i + 1] = 0.0f;",
+            f"                    if (i == (meta.w >> {MF_META_ROW_TYPE_BITS}) + 1) s_lam_mf[i + 1] = 0.0f;",
+        )
+        snippet, n_next = re.subn(
+            r"/\*__PJ_NEXT__\*/\(mf_meta\.data\[off_meta \+ pj_r \* 4 \+ 3\] >> \d+\)", "(int)s_pj_next[pj_r]", snippet
+        )
+        if n_next != 1:
+            raise RuntimeError("patch ring walk not found")
+        # Anchors left out of the list are zeroed by their head before friction starts, as the sweep zeroes rows.
+        snippet = _replace_once(
+            snippet,
+            "                    // __PJ_ANCHOR_ZERO__\n",
+            f"""                    if (global_iter < friction_start_iteration) {{
+                        pj_r = i;
+                        do {{
+                            if (lane == 0 && pj_r + 1 < mf_main_end) {{
+                                const int pj_fw = mf_meta.data[off_meta + (pj_r + 1) * 4 + 3];
+                                if ((pj_fw & {MF_META_ROW_TYPE_MASK}) == {int(PGS_CONSTRAINT_TYPE_FRICTION)} && (pj_fw >> {MF_META_ROW_TYPE_BITS}) == pj_r
+                                    && mf_row_mu.data[off_mf + pj_r + 2] >= 0.0f) {{
+                                    s_lam_mf[pj_r + 1] = 0.0f;
+                                    s_lam_mf[pj_r + 2] = 0.0f;
+                                }}
+                            }}
+                            pj_r = mf_meta.data[off_meta + pj_r * 4 + 3] >> {MF_META_ROW_TYPE_BITS};
+                        }} while (pj_r != i);
+                        __syncwarp();
+                    }}
+""",
+        )
+    else:
+        snippet = snippet.replace("                    // __PJ_ANCHOR_ZERO__\n", "")
+    snippet = snippet.replace("/*__PJ_NEXT__*/", "")
+
     # A large articulated contact buffer can exceed the static CUDA allocation
     # even after row metadata is streamed. Keep the accumulated impulses in
     # their existing global buffer in this case. One warp owns each world.
@@ -29544,6 +30332,9 @@ def _get_pgs_solve_mf_gs_kernel(
         nesterov_momentum,
         patch_anchors,
     )
+    # In the prefix: callers test the tail of the name (the friction mode, ``_global``).
+    if patch_jacobi:
+        name = name.replace("pgs_solve_mf_gs_", "pgs_solve_mf_gs_pj_", 1)
     if stream_mf_lambda:
         name += "_stream"
     if global_torsion_links:

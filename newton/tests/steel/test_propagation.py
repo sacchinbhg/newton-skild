@@ -2586,7 +2586,9 @@ def test_prebuild_recolors_a_wide_world_past_its_shared_colors(test, device):
             [body_b, rng.choice(np.arange(1, n_bodies - 1), hub_units, replace=False).astype(np.int32), [-1]]
         )
         n = len(body_a)
-        contact = (rng.permutation(4 * n)[:n] + len(worlds) * 4 * n).astype(np.int32)
+        # Contact indices are global, as in the solver: worlds sharing one would race on its contact_slot entry.
+        first_contact = sum(4 * len(units[0]) for units in worlds)
+        contact = (rng.permutation(4 * n)[:n] + first_contact).astype(np.int32)
         length = rng.choice(np.array([1, 3, 6], dtype=np.int32), n)
         worlds.append((contact, body_a, body_b, length))
     results = _run_prebuild(device, worlds, 4096, 8192, False)
