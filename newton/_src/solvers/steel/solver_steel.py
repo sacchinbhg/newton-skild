@@ -10692,6 +10692,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._midpoint_inertia = wp.zeros(midpoint_roots, dtype=wp.mat33, device=model.device)
         self._midpoint_velocity = wp.zeros(midpoint_roots, dtype=wp.vec3, device=model.device)
         self._midpoint_published_correction = wp.zeros(midpoint_roots, dtype=wp.vec3, device=model.device)
+        if self._free_root_midpoint_rotation:
+            self._midpoint_start_q = wp.empty_like(model.joint_q)
+            self._midpoint_start_qd = wp.empty_like(model.joint_qd)
         self._refresh_free_root_anchors()
 
     def _free_rigid_bodies_have_velocity_limits(self) -> bool:
@@ -14148,6 +14151,15 @@ class SolverSteel(SolverBase, CouplingInterface):
             return
         # Invert the free-root transport of the integrator so it realizes the solved velocity.
         self._remove_free_root_transport(state_in.joint_qd, state_aug)
+        if self._free_root_midpoint_rotation:
+            # The correction needs both starting arrays after integration, even if just one aliases its output.
+            start_q, start_qd = state_in.joint_q, state_in.joint_qd
+            if start_q.ptr == state_out.joint_q.ptr:
+                wp.copy(self._midpoint_start_q, start_q)
+                start_q = self._midpoint_start_q
+            if start_qd.ptr == state_out.joint_qd.ptr:
+                wp.copy(self._midpoint_start_qd, start_qd)
+                start_qd = self._midpoint_start_qd
         wp.launch(
             kernel=integrate_generalized_joints,
             dim=model.joint_count,
@@ -14189,8 +14201,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._midpoint_frame,
                     self._midpoint_inertia,
                     self._midpoint_velocity,
-                    state_in.joint_q,
-                    state_in.joint_qd,
+                    start_q,
+                    start_qd,
                     state_aug._joint_qdd,
                     velocity,
                     dt,

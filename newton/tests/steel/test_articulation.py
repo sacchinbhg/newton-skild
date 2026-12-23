@@ -3733,6 +3733,30 @@ def _world_momentum(state, inertia):
     return world_inertia @ omega, 0.5 * omega @ world_inertia @ omega
 
 
+def test_midpoint_rotation_steps_in_place(test, device):
+    """The midpoint correction reads the start of the step even when integration overwrites it."""
+    inertia = np.diag([0.001, 0.02, 0.0205])
+    rotation = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.7)
+    for iterations in (0, 2):
+        ends = []
+        for in_place in (False, True):
+            model, state, output = _anchored_spinner(
+                device, inertia, (20.0, 4.0, 10.0), anchored=True, rotation=rotation
+            )
+            solver = newton.solvers.SolverSteel(model, free_rigid_rotation="midpoint", velocity_iterations=iterations)
+            control = model.control()
+            for _ in range(10):
+                solver.step(state, state if in_place else output, control, None, 1.0 / 30.0)
+                if not in_place:
+                    state, output = output, state
+            ends.append(state)
+        with test.subTest(velocity_iterations=iterations):
+            for name in ("body_q", "body_qd", "joint_q", "joint_qd"):
+                np.testing.assert_array_equal(
+                    getattr(ends[1], name).numpy(), getattr(ends[0], name).numpy(), err_msg=name
+                )
+
+
 def test_midpoint_rotation_conserves_world_momentum(test, device):
     """Keep a torque-free asymmetric body's world angular momentum fixed at a coarse step.
 
@@ -3837,6 +3861,11 @@ def test_free_rigid_rotation_option(test, device):
     test.assertEqual(newton.solvers.SolverSteel(model).free_rigid_rotation, "end")
     with test.assertRaises(ValueError):
         newton.solvers.SolverSteel(model, free_rigid_rotation="start")
+    builder = newton.ModelBuilder()
+    builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    model = builder.finalize(device=device, requires_grad=True)
+    with test.assertRaisesRegex(ValueError, 'free_rigid_rotation="end"'):
+        newton.solvers.SolverSteel(model, free_rigid_rotation="midpoint", differentiable=True)
 
 
 class TestSteelGyroscopic(unittest.TestCase):
@@ -3863,6 +3892,7 @@ for _device in get_cuda_test_devices():
     )
 
 for _name, _func in (
+    ("test_midpoint_rotation_steps_in_place", test_midpoint_rotation_steps_in_place),
     ("test_midpoint_rotation_conserves_world_momentum", test_midpoint_rotation_conserves_world_momentum),
     ("test_midpoint_rotation_follows_applied_torque", test_midpoint_rotation_follows_applied_torque),
     ("test_midpoint_rotation_keeps_fast_top_up", test_midpoint_rotation_keeps_fast_top_up),
