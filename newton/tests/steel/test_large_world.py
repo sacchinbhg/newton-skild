@@ -158,6 +158,41 @@ class TestSteelSubsteps(unittest.TestCase):
         and hasattr(wp.utils, "array_scan_temp_storage_size"),
         "Requires conditional graphs with scan scratch storage",
     )
+    def test_substep_impulse_carry(self):
+        """Reused rows carry solved impulses and seed friction only on the first substep."""
+        b = newton.ModelBuilder()
+        b.add_ground_plane()
+        b.add_shape_box(
+            b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.099), wp.quat_identity())), hx=0.1, hy=0.1, hz=0.1
+        )
+        m = b.finalize(device="cpu")
+        pipe = newton.CollisionPipeline(m, contact_matching="latest")
+        contacts = pipe.contacts()
+        a, z = m.state(), m.state()
+        pipe.collide(a, contacts)
+        solver = SolverSteel(
+            m, articulated_contact_response="propagation", substeps=2, contact_warmstart=True, friction_anchor_beta=0.1
+        )
+        begin = solver._begin_dense_rows
+        carried = []
+
+        def observe(reuse_rows):
+            before = solver._propagation_impulses.numpy().copy()
+            begin(reuse_rows)
+            if reuse_rows:
+                self.assertTrue(np.any(before))
+                np.testing.assert_array_equal(solver._propagation_impulses.numpy(), before)
+                carried.append(True)
+
+        with (
+            patch.object(solver, "_begin_dense_rows", observe),
+            patch.object(wp, "launch", wraps=wp.launch) as launches,
+        ):
+            solver.step(a, z, None, contacts, 0.01)
+        self.assertEqual(carried, [True])
+        seeds = [call for call in launches.call_args_list if call.args and call.args[0].key == "seed_patch_impulses"]
+        self.assertEqual(len(seeds), len(list(solver._patch_row_arrays())))
+
     def test_coupled_history_replay(self):
         """The row-reuse branch must save the incoming patch history for coupling restarts."""
         m = split_platforms(0.199)

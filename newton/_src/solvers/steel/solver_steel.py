@@ -15701,6 +15701,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._gather_warmstart(contacts, route=0, dt=dt)
         if (
             self._friction_anchors_enabled
+            and not reuse_rows
             and has_contacts
             and self._contact_warmstart
             and self._contact_warmstart_decay > 0.0
@@ -18546,7 +18547,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=model.device,
         )
         if reuse_rows:
-            self._propagation_impulses.zero_()
+            if not self._contact_warmstart:
+                self._propagation_impulses.zero_()
             self._propagation_body_impulses.zero_()
         else:
             self._propagation_clear_rows()
