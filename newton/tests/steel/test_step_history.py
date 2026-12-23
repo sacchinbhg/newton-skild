@@ -5,11 +5,13 @@ import hashlib
 import itertools
 import unittest
 import warnings
+from unittest import mock
 
 import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.steel import step_history_worlds as _step_history_worlds
 from newton._src.solvers.steel import vmm as _vmm
 from newton._src.solvers.steel._testing import kernel_overrides
 from newton.solvers import SolverBase, SolverSteel
@@ -778,7 +780,10 @@ def test_world_source_restores_contact_history_of_selected_worlds(test, device):
 
     The rotating color order walks every world's colors by one shared color step, so there a restore that sends a
     world back in time raises and writes nothing; a restore whose saved and live color steps agree replays exactly.
-    The colored row solve, and with it the color step, needs CUDA; on CPU every order replays.
+    The colored row solve, and with it the color step, needs CUDA; on CPU every order replays. After a full reset
+    of the solver or of the contact matcher, restoring world 1 or every world replays the restored worlds, and the
+    other worlds step as cold as without the restore. A matcher reset alone keeps the friction-patch history,
+    which the merge cannot lay out for a kept world, so restoring world 1 alone then raises and writes nothing.
     """
     model = _contact_scene(device, BRANCH_WORLDS)
     rows = _state_rows(model)
@@ -843,6 +848,71 @@ def test_world_source_restores_contact_history_of_selected_worlds(test, device):
                 for want, got in zip(following, _outputs(sim, 6), strict=True):
                     for name, values in got.items():
                         np.testing.assert_array_equal(values, want[name])
+
+        # A full reset of the solver or the matcher leaves no live contact history: the restored worlds take their
+        # saved history, and the other worlds stay as cold as the reset left them.
+        patches = any(name.startswith("friction_patches.") for name in history.buffer_names)
+        for reset_name, reset in _FULL_RESETS.items():
+            sim.load_state(continued)
+            sim.solver.restore_step_history(live, state=sim.state_in)
+            reset(sim)
+            cold = _outputs(sim, 6)
+            for selection in ("world_source", "world_mask", "every_world_source", "every_world_mask"):
+                with test.subTest(config_name, reset=reset_name, selection=selection):
+                    sim.load_state(continued)
+                    sim.solver.restore_step_history(live, state=sim.state_in)
+                    reset(sim)
+                    every = selection.startswith("every_")
+                    for name, array in _state_arrays(sim.state_in).items():
+                        merged = array.numpy()
+                        chosen = np.ones_like(rows[name], dtype=bool) if every else rows[name] == 1
+                        merged[chosen] = saved[name][chosen]
+                        array.assign(merged)
+                    refusals = []
+                    if shared_walk:
+                        # The reset or the later save moved the shared color step away from the saved one.
+                        refusals.append("rotating")
+                    if reset_name == "matcher" and not every and patches:
+                        # The kept worlds' patch history outlives a matcher reset but has no matcher rows to follow.
+                        refusals.append("contact matcher alone")
+                    if refusals:
+                        refusal = "|".join(refusals)
+                        with test.assertRaisesRegex(ValueError, refusal):
+                            _restore_every_world(sim, history, selection, device)
+                        # Nothing was restored: every world steps as without the restore, world 1 from its new state.
+                        if not shared_walk:
+                            probe = sim.solver.step_history(sim.pipeline)
+                            sim.solver.save_step_history(probe, state=sim.state_in)
+                            sim.solver.restore_step_history(live, state=sim.state_in)
+                            reset(sim)
+                            test.assertEqual(sim.solver.step_history_mismatches(probe), {})
+                        continue
+                    _restore_every_world(sim, history, selection, device)
+                    for own, other, current in zip(replayed, cold, _outputs(sim, 6), strict=True):
+                        for name, values in current.items():
+                            selected = np.ones_like(rows[name], dtype=bool) if every else rows[name] == 1
+                            np.testing.assert_array_equal(values[selected], own[name][selected], err_msg=name)
+                            np.testing.assert_array_equal(values[~selected], other[name][~selected], err_msg=name)
+
+
+# Full resets that clear the live contact history tags: the solver's warm-start tags, the matcher's frame, or both.
+_FULL_RESETS = {
+    "solver": lambda sim: sim.solver.reset(sim.state_in),
+    "matcher": lambda sim: sim.pipeline._contact_matcher.reset(),
+    "solver_and_matcher": lambda sim: (sim.solver.reset(sim.state_in), sim.pipeline._contact_matcher.reset()),
+}
+
+
+def _restore_every_world(sim, history, selection, device):
+    """Restore world 1 alone, or every world, selecting with ``world_source`` or ``world_mask``."""
+    if not selection.startswith("every_"):
+        _restore_world_one(sim, history, selection, device)
+    elif selection == "every_world_source":
+        source = wp.array(np.arange(BRANCH_WORLDS, dtype=np.int32), dtype=wp.int32, device=device)
+        sim.solver.restore_step_history(history, state=sim.state_in, world_source=source)
+    else:
+        mask = wp.array([True] * BRANCH_WORLDS + [False], dtype=wp.bool, device=device)
+        sim.solver.restore_step_history(history, state=sim.state_in, world_mask=mask)
 
 
 def test_rotating_color_step_refusal_writes_nothing(test, device):
@@ -960,6 +1030,36 @@ def test_world_source_rejects_unsplittable_history(test, device):
     sim.solver.save_step_history(history)
     with test.assertRaisesRegex(ValueError, "other ranks"):
         sim.solver.restore_step_history(history, world_source=np.array([-1, 0], dtype=np.int32))
+
+
+def test_world_source_refuses_oversized_merge_workspace(test, device):
+    """A merge whose contact-row workspace passes the int32 byte limit raises before it writes anything.
+
+    The limit is lowered so the scene's workspace passes it; a real scene needs millions of contact slots.
+    """
+    model = _contact_scene(device, BRANCH_WORLDS)
+    options, pipeline_options, _scene = CONTACT_CONFIGS["sticky_report"]
+    sim = _Sim(model, options, pipeline_options)
+    sim.run(20)
+    history = sim.solver.step_history(sim.pipeline)
+    sim.solver.save_step_history(history, state=sim.state_in)
+    sim.run(5)
+    probe = sim.solver.step_history(sim.pipeline)
+    sim.solver.save_step_history(probe, state=sim.state_in)
+    selections = {
+        "world_source": {"world_source": np.array([-1, 1, -1, 2], dtype=np.int32)},
+        "world_mask": {"world_mask": wp.array([False, True, False, True, False], dtype=wp.bool, device=device)},
+    }
+    for selection, kwargs in selections.items():
+        with test.subTest(selection):
+            with mock.patch.object(_step_history_worlds, "_GATHER_BYTES_LIMIT", 1024, create=True):
+                with test.assertRaisesRegex(ValueError, "workspace"):
+                    sim.solver.restore_step_history(history, state=sim.state_in, **kwargs)
+            test.assertEqual(sim.solver.step_history_mismatches(probe), {})
+            # Under the real limit the same restore goes through.
+            sim.solver.restore_step_history(history, state=sim.state_in, **kwargs)
+            test.assertTrue(sim.solver.step_history_mismatches(probe))
+            sim.solver.restore_step_history(probe, state=sim.state_in)
 
 
 def test_world_source_rejects_contact_overflow(test, device):
@@ -1330,6 +1430,7 @@ for _fn in (
     test_world_source_restores_contact_history_of_selected_worlds,
     test_world_source_rejects_unsplittable_history,
     test_world_source_rejects_contact_overflow,
+    test_world_source_refuses_oversized_merge_workspace,
     test_closed_solver_rejects_history,
     test_restore_undoes_resets,
     test_restore_replays_patch_frames,

@@ -15,6 +15,14 @@ Every step runs on the device from the ``world_source`` array, so the restore ca
 buffers exist. A merge that does not fit (past the contact capacity, saved and live frames of different contact
 buffers, or under ``propagation_color_order="rotating"`` saved and live color steps that differ) writes nothing and
 flags ``status``.
+
+The tags of the previous frame (warm-start dt, generation and stream, and the matcher's frame) are solver-wide. The
+merged frame keeps the live tags while both name a solved frame, so the kept worlds' rows stay valid. A full
+``reset`` of the solver or of the matcher leaves a live tag that names no frame, under which the next step would
+ignore every row; the merge then takes the saved tags, so the restored worlds replay, and discards the kept worlds'
+rows that the empty tag had voided (the warm-start impulses after a solver reset; a matcher reset leaves no kept
+rows), so those worlds stay cold. A matcher reset alone leaves the friction-patch history of every world in place
+but no matcher rows to lay the kept worlds' patch rows out by, so a merge that keeps a world then writes nothing.
 """
 
 from __future__ import annotations
@@ -25,6 +33,7 @@ import numpy as np
 import warp as wp
 
 from .friction_patches import WARP_DETERMINISM_OFF
+from .kernels import CONTACT_GENERATION_NONE
 
 if TYPE_CHECKING:
     from .solver_steel import SolverSteel
@@ -40,16 +49,22 @@ MERGE_OK = 0
 MERGE_OVERFLOW = 1
 MERGE_OTHER_CONTACTS = 2
 MERGE_OTHER_COLOR_STEP = 3
+MERGE_KEPT_PATCHES = 4
 
-# Tags of the live frame; the merged frame takes its place, so they stay.
-_LIVE_TAGS = frozenset(
-    {
-        "warm_start.history_dt",
-        "warm_start.history_generation",
-        "warm_start.history_stream",
-        "contact_matcher.prev_frame",
-    }
+# Live tags that name no solved frame, ``status[3]``: the merge takes the saved tags.
+_EMPTY_WARM_START = wp.constant(1)
+_EMPTY_MATCHER_FRAME = wp.constant(2)
+
+# Solver-wide tags of the previous frame. The merged frame keeps the live ones unless one is empty (see above).
+_LIVE_TAGS = (
+    "warm_start.history_dt",
+    "warm_start.history_generation",
+    "warm_start.history_stream",
+    "contact_matcher.prev_frame",
 )
+
+# The gather packs every contact-row buffer into one byte array addressed with int32 offsets.
+_GATHER_BYTES_LIMIT = 2**31 - 1
 _PATCH_FRAMES = ("friction_patches.previous.", "friction_patches.current.")
 
 
@@ -163,6 +178,11 @@ def _units(array: wp.array) -> tuple[int, int]:
     return 1, row_bytes
 
 
+def _words(array: wp.array, words: int) -> wp.array:
+    """A tag buffer as 4-byte words."""
+    return wp.array(ptr=array.ptr, shape=(words,), dtype=wp.int32, device=array.device)
+
+
 # What the gather does to a contact row after moving it (see _gather_rows).
 _OP_COPY, _OP_KEYS, _OP_BODY, _OP_SHAPE, _OP_OWNER, _OP_VALID = range(6)
 
@@ -189,7 +209,8 @@ class WorldMerge:
     def __init__(self, history: StepHistory, solver: SolverSteel, layout: WorldLayout, source: wp.array):
         self.history, self.solver, self.layout, self.source = history, solver, layout, source
         self.device = layout.device
-        self.status = self._buffer("status", 3, fill=0)  # [merged contact count, merge status, kept count]
+        # [merged contact count, merge status, kept count, empty live tags]
+        self.status = self._buffer("status", 4, fill=0)
         self._world_copies = []
         # Entries naming no world (or past world_count) keep the live history.
         self.source = self._buffer("source", layout.world_count)
@@ -296,8 +317,11 @@ class WorldMerge:
             cache[name + ".key"] = key
         return cache[name]
 
-    def build_contacts(self) -> None:
-        """Lay out the merged previous contact frame: kept live rows and each target's moved source rows."""
+    def build_contacts(self, fields) -> None:
+        """Lay out the merged previous contact frame: kept live rows and each target's moved source rows.
+
+        Every host check, including the size of the gather workspace, runs before the first write to a live buffer.
+        """
         history, solver, layout = self.history, self.solver, self.layout
         matcher = history._matcher
         if matcher is None:
@@ -316,6 +340,7 @@ class WorldMerge:
         device, buf = self.device, self._buffer
         cap = matcher._prev_sorted_keys.shape[0]
         self.cap = cap
+        self._plan_contacts(fields)
         world_count = layout.world_count
         shape_arrays = layout.shape.arrays
         live_keys, live_count = matcher._prev_sorted_keys, matcher._prev_count
@@ -332,6 +357,27 @@ class WorldMerge:
         if tags:
             for saved_tag, live_tag in zip(tags[::2], tags[1::2], strict=True):
                 wp.launch(_check_same_stream, dim=1, inputs=[saved_tag, live_tag], outputs=[self.status], device=device)
+        # Which live tags name no solved frame, read before anything is written.
+        ws_tags = None
+        if "warm_start.history_stream" in history.buffer_names:
+            ws_tags = [history._field(f"warm_start.history_{n}").live(solver) for n in ("stream", "generation")]
+        frame = None
+        if "contact_matcher.prev_frame" in history.buffer_names:
+            frame = history._field("contact_matcher.prev_frame").live(solver)
+        wp.launch(
+            _find_empty_tags,
+            dim=1,
+            inputs=[
+                *(ws_tags or (self.status, self.status)),
+                int(ws_tags is not None),
+                self.status if frame is None else frame,
+                int(frame is not None),
+            ],
+            outputs=[self.status],
+            device=device,
+        )
+        if patches is not None:
+            wp.launch(_check_kept_patches, dim=world_count, inputs=[self.source], outputs=[self.status], device=device)
 
         # Kept live rows, in row order.
         live_world, keep, self.keep_offset = buf("live_world", cap), buf("keep", cap), buf("keep_offset", cap)
@@ -408,30 +454,40 @@ class WorldMerge:
         wp.utils.radix_sort_pairs(self.entry_keys, self.perm, cap)
         self.inverse = buf("inverse", cap)
         wp.launch(_invert, dim=cap, inputs=[self.perm], outputs=[self.inverse], device=device)
+        if ws_tags is not None:
+            # An empty live warm-start tag voided every world's carried impulses; once the merge takes the saved
+            # tags, the kept worlds (and global rows) must stay voided. Restored worlds take their rows afterwards.
+            kept = buf("kept_cold", world_count + 1, wp.bool)
+            wp.launch(
+                _kept_cold_mask, dim=world_count + 1, inputs=[self.source, self.status], outputs=[kept], device=device
+            )
+            solver._clear_warmstart_history(kept)
 
-    def apply_contacts(self, fields) -> None:
-        solver, layout = self.solver, self.layout
-        gathers = []
+    def _plan_contacts(self, fields) -> None:
+        """Sort the contact fields into tags, world-row copies and gathered rows; size and check the workspace."""
+        layout = self.layout
+        self._tags, self._counts, self._row_copies, gathers = [], [], [], []
         for field in fields:
             name = field.name
-            live = field.live(solver)
+            live = field.live(self.solver)
             if name in _LIVE_TAGS:
+                self._tags.append((field, live))
                 continue
             if name == "contact_matcher.prev_count":
-                wp.launch(_write_count, dim=1, inputs=[self.status], outputs=[live], device=self.device)
+                self._counts.append(live)
                 continue
             if name == "contact_matcher.reset_world_mask":
-                self.copy_world_rows(field.storage, live, layout.kind("world"))
+                self._row_copies.append((field.storage, live, layout.kind("world")))
                 continue
             if name == "friction_patches.previous_q":
-                self.copy_world_rows(field.storage, live, layout.body)
+                self._row_copies.append((field.storage, live, layout.body))
                 continue
             if live.ndim == 2 and name.startswith("warm_start.prev_"):
                 if live.shape[0] != layout.world_count:
                     if live.size <= 1:
                         continue
                     raise ValueError(f"{name} is not laid out by world.")
-                self.copy_world_rows(field.storage, live, layout.kind("world"))
+                self._row_copies.append((field.storage, live, layout.kind("world")))
                 continue
             if name.startswith(_PATCH_FRAMES) and name.rsplit(".", 1)[1] in ("keys", "indices"):
                 # Sorted by pair key, rebuilt below.
@@ -442,22 +498,49 @@ class WorldMerge:
             if live.shape[0] != self.cap:
                 raise ValueError(f"{name} has {live.shape[0]} rows, not one per contact slot ({self.cap}).")
             gathers.append((field, live))
-        self._gather(gathers)
+        entries, offset = [], 0
+        for field, live in gathers:
+            unit, units = _units(live)
+            entries.append((live.ptr, field.storage.ptr, units, unit, offset, _gather_op(field.name)))
+            offset += (units * unit * self.cap + 7) // 8 * 8
+        if offset > _GATHER_BYTES_LIMIT:
+            row_bytes = sum(e[2] * e[3] for e in entries)
+            raise ValueError(
+                f"restore_step_history with world_source needs a {offset}-byte merge workspace "
+                f"({self.cap} contact slots of {row_bytes} bytes), past the {_GATHER_BYTES_LIMIT}-byte limit of "
+                "its int32 offsets; lower rigid_contact_max or restore every world. Nothing was restored."
+            )
+        self._gather_entries, self._gather_bytes = entries, offset
+
+    def apply_contacts(self) -> None:
+        for live in self._counts:
+            wp.launch(_write_count, dim=1, inputs=[self.status], outputs=[live], device=self.device)
+        for saved, live, ranks in self._row_copies:
+            self.copy_world_rows(saved, live, ranks)
+        self._gather()
         if self.patches is not None:
             for prefix in _PATCH_FRAMES:
                 self._rebuild_patch_order(prefix)
             # Rows past the merged count hold bytes of other frames; the next build resets them.
             self.patches._clean_from.fill_(self.patches._active_capacity)
 
-    def _gather(self, gathers) -> None:
+    def adopt_saved_tags(self) -> None:
+        """Take the saved frame tags if a live one names no frame (see the module docstring); after every write."""
+        for field, live in self._tags:
+            words = live.size * wp.types.type_size_in_bytes(live.dtype) // 4
+            wp.launch(
+                _adopt_saved_tags,
+                dim=words,
+                inputs=[_words(field.storage, words), self.status],
+                outputs=[_words(live, words)],
+                device=self.device,
+            )
+
+    def _gather(self) -> None:
         """Lay every contact-row buffer out in the merged order: two launches over all buffers."""
-        if not gathers:
+        entries, offset = self._gather_entries, self._gather_bytes
+        if not entries:
             return
-        entries, offset = [], 0
-        for field, live in gathers:
-            unit, units = _units(live)
-            entries.append((live.ptr, field.storage.ptr, units, unit, offset, _gather_op(field.name)))
-            offset += (units * unit * self.cap + 7) // 8 * 8
         scratch = self.history._scratch.get("rows")
         if scratch is None or scratch.shape[0] < offset:
             if self.device.is_capturing:
@@ -615,6 +698,49 @@ def _publish_token(target: int, status: wp.array[wp.int32], token: wp.array[wp.i
 def _check_same_stream(saved: wp.array[wp.int32], live: wp.array[wp.int32], status: wp.array[wp.int32]):
     if saved[0] != 0 and live[0] != 0 and saved[0] != live[0]:
         status[1] = MERGE_OTHER_CONTACTS
+
+
+@wp.kernel(enable_backward=False)
+def _find_empty_tags(
+    ws_stream: wp.array[wp.int32],
+    ws_generation: wp.array[wp.int32],
+    has_ws: int,
+    frame: wp.array[wp.int32],
+    has_frame: int,
+    status: wp.array[wp.int32],
+):
+    """Flag the live tags that name no solved frame: after a full reset, or before the first step or collision."""
+    empty = int(0)
+    if has_ws != 0 and (ws_stream[0] == 0 or ws_generation[0] == CONTACT_GENERATION_NONE):
+        empty = empty | _EMPTY_WARM_START
+    if has_frame != 0 and frame[0] == 0:
+        empty = empty | _EMPTY_MATCHER_FRAME
+    status[3] = empty
+
+
+@wp.kernel(enable_backward=False)
+def _check_kept_patches(source: wp.array[wp.int32], status: wp.array[wp.int32]):
+    """Flag a merge that keeps a world after a matcher reset that left the solver's patch history in place."""
+    empty = status[3]
+    if source[wp.tid()] < 0 and (empty & _EMPTY_MATCHER_FRAME) != 0 and (empty & _EMPTY_WARM_START) == 0:
+        wp.atomic_max(status, 1, MERGE_KEPT_PATCHES)
+
+
+@wp.kernel(enable_backward=False)
+def _kept_cold_mask(source: wp.array[wp.int32], status: wp.array[wp.int32], mask: wp.array[wp.bool]):
+    """Select the kept worlds and the global entry when the merge goes on under an empty live warm-start tag."""
+    w = wp.tid()
+    selected = False
+    if not _merge_failed(status) and (status[3] & _EMPTY_WARM_START) != 0:
+        selected = w >= source.shape[0] or source[w] < 0
+    mask[w] = selected
+
+
+@wp.kernel(enable_backward=False)
+def _adopt_saved_tags(saved: wp.array[wp.int32], status: wp.array[wp.int32], live: wp.array[wp.int32]):
+    i = wp.tid()
+    if not _merge_failed(status) and status[3] != 0:
+        live[i] = saved[i]
 
 
 @wp.kernel(enable_backward=False)

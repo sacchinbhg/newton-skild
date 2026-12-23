@@ -7018,7 +7018,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 moved to the target's shapes and bodies, sorted by key. This needs the history allocated
                 with the collision pipeline, a pipeline that sorts its contacts, the full friction-patch
                 history, and the saved and live frames of the same ``Contacts``; a merged frame past the
-                contact capacity raises and restores nothing. Sleep state, mass factors kept between
+                contact capacity, or a merge workspace past 2**31 - 1 bytes (all contact-row buffers at
+                ``rigid_contact_max``), raises and restores nothing. After a full :meth:`reset` of this solver or
+                of the pipeline's contact matcher, whose solver-wide frame tags then name no frame, the merge
+                takes the saved tags, so the restored worlds replay, and the other worlds stay as cold as the
+                reset left them; after a full matcher reset alone, a restore that keeps a world raises and
+                restores nothing, since that world's friction-patch history would be lost. Sleep state, mass factors kept between
                 refreshes and rod material history are not split by world and raise. A host array, or worlds
                 of different layouts, make the restore check the pairing on the host. With worlds of one
                 layout and an ``int32`` device array, the restore runs on the device and can be captured once

@@ -17,6 +17,7 @@ from ...core.reset import reset_world_selected
 from .friction_patches import _CARRIED_HISTORY_FIELDS, WARP_DETERMINISM_OFF
 from .kernels import publish_fk_id_source
 from .step_history_worlds import (
+    MERGE_KEPT_PATCHES,
     MERGE_OTHER_COLOR_STEP,
     MERGE_OTHER_CONTACTS,
     MERGE_OVERFLOW,
@@ -332,12 +333,14 @@ class StepHistory:
             merge.check_color_step(color_step.storage, color_step.live(solver))
         contact = [field for field in self._fields if field.rows == _ROWS_CONTACT]
         if contact:
-            merge.build_contacts()
-            merge.apply_contacts(contact)
+            merge.build_contacts(contact)
+            merge.apply_contacts()
         for field in self._fields:
             if field.rows in _WORLD_ROWS and field.name not in _KINEMATICS_SOURCE:
                 merge.copy_world_rows(field.storage, field.live(solver), layout.kind(field.rows))
         merge.flush_world_rows()
+        if contact:
+            merge.adopt_saved_tags()
         if self._kinematics_source is not None:
             merge.copy_kinematics(
                 self._field("kinematics.valid"),
@@ -356,6 +359,12 @@ class StepHistory:
                 raise ValueError(
                     "restore_step_history with world_source needs the saved and live contact history of the same "
                     "Contacts buffer; nothing was restored."
+                )
+            if status[1] == MERGE_KEPT_PATCHES:
+                raise ValueError(
+                    "After a full reset of the contact matcher alone, a per-world restore that keeps a world would "
+                    "drop that world's friction-patch history; reset the solver too or restore every world. "
+                    "Nothing was restored."
                 )
             if status[1] == MERGE_OTHER_COLOR_STEP:
                 raise ValueError(
