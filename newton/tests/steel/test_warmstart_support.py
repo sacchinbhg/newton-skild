@@ -259,6 +259,45 @@ def test_support_body_radius_follows_shape_properties(test, device):
     )
 
 
+def test_support_seed_skips_reused_substep_rows(test, device):
+    """Substeps that reuse the first substep's rows run no support seed: they skip the gather that carries it."""
+    builder = newton.ModelBuilder()
+    newton.solvers.SolverSteel.register_custom_attributes(builder)
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.6)
+    builder.add_ground_plane(cfg=cfg)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.03), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.03, hy=0.03, hz=0.03, cfg=cfg)
+    model = builder.finalize(device=device)
+    # Free-body velocity limits keep free-body rows (and so the support seed) under the propagation response.
+    for name in ("rigid_body_max_linear_velocity", "rigid_body_max_angular_velocity"):
+        getattr(model.steel, name).fill_(50.0)
+    solver = newton.solvers.SolverSteel(
+        model,
+        substeps=4,
+        contact_warmstart=True,
+        contact_warmstart_support_sweeps=2,
+        articulated_contact_response="propagation",
+    )
+    test.assertTrue(solver._support_warmstart_active)
+    reused, seeded = [], []
+    begin, seed = solver._begin_dense_rows, solver._seed_support_warmstart
+
+    def record_begin(reuse_rows=False):
+        reused.append(bool(reuse_rows))
+        return begin(reuse_rows)
+
+    def record_seed(*args):
+        seeded.append(reused[-1])
+        return seed(*args)
+
+    solver._begin_dense_rows = record_begin
+    solver._seed_support_warmstart = record_seed
+    steps = 3
+    _run(model, solver, 1.0 / 60.0, steps)
+    test.assertEqual(reused.count(True), steps * 3)
+    test.assertEqual(seeded, [False] * steps)
+
+
 class TestSteelWarmstartSupport(unittest.TestCase):
     pass
 
@@ -272,6 +311,7 @@ for _fn in (
     test_support_seed_off_is_the_plain_warm_start,
     test_support_seed_keeps_articulated_anchor_friction,
     test_support_body_radius_follows_shape_properties,
+    test_support_seed_skips_reused_substep_rows,
 ):
     add_function_test(TestSteelWarmstartSupport, _fn.__name__, _fn, devices=get_test_devices())
 
