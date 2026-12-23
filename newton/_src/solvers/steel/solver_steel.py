@@ -45,7 +45,8 @@ from ...sim.articulation import (
 )
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
 from ...utils.deprecation import warn_deprecation
-from ..constraint_schedule import WorldRowSchedule
+from ..constraint_schedule import WorldRowSchedule, launch_color_passes, wide_color_blocks
+from ..grid_coloring import GridColoring, IslandColors
 from ..contact_gather import _find_body_ranges, gather_contact_side_wrenches
 from ..coupled.interface import CouplingInterface
 from ..coupled.model_view import ModelView
@@ -175,6 +176,7 @@ from .kernels import (
     PGS_LOCAL_SOLVE_OWNER_PAIR_RESIDUAL,
     PGS_LOCAL_SOLVE_OWNER_SINGLE,
     PREELIM_MAX_ROWS,
+    PROPAGATION_GRID_MIN_ROWS,
     PROPAGATION_COLOR_TAIL,
     PROPAGATION_CONTACT_RESPONSE_BLOCKS,
     PROPAGATION_CONTACT_UNIT_BLOCKS,
@@ -376,6 +378,7 @@ from .kernels import (
     solve_diagonal_mass,
     solve_limit_rows,
     solve_propagation_tree_dynamics,
+    split_contact_tail,
     stash_body_velocities,
     store_mimic_coupling_inputs,
     store_propagation_connect_impulses,
@@ -417,6 +420,10 @@ if TYPE_CHECKING:
 # Only the differentiable step needs adjoints, and it rebuilds the kernels it records with them.
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
+_WIDE_PAIR_COLORS = 24
+# Largest island, in grouped jobs, that the per-island tail of parallel contact rows and
+# local D6 joints solves in one block.
+_ISLAND_TAIL_JOB_LIMIT = 1024
 _SMALL_DOF_THRESHOLD_DEFAULT = 12
 _MFGS_RESIDENT_METADATA_MAX_BYTES = 4096
 # Most velocity-limit rows per world whose unit DOF the MF-GS kernel stages, so their J*v is one shared read.
@@ -4114,6 +4121,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                 in the articulation. Keep 1 for inextensible rods (3-DoF rod joints): their links are rigidly
                 coupled, and the split estimates between passes diverge on a tied knot. 1 (default) propagates every
                 iteration. At least 1.
+            parallel_contact_rows: Experimental CUDA optimization for large single worlds with
+                frequency-based contacts and patch friction. Solve up to eight rows per
+                pair in parallel from the same velocities for pairs with at least 64 rows
+                in the first two colors and islands with at least 16 remaining pairs.
+                Group both orders of each dynamic pair. Islands of 8 to 15 pairs also
+                share work if the first pair spans at least 16 rows.
+                This changes convergence at a fixed iteration count. Smaller scenes
+                without grouped CUDA scheduling retain the ordinary colored sweep.
+            propagation_grouped_pairs: Experimental CUDA schedule for large single worlds that
+                solves all contact rows of a body pair as one work item. It applies with
+                ``solve_mode="colored"`` and fixed-normal propagation without torsion in one
+                world with at least 1024 bodies, ``propagation_constraint_max`` of at least
+                131072 and between max(32768, 4 * body_count) contact slots and that row
+                budget. Dense packed scenes sweep faster, but tall stacks can need more
+                iterations to stay upright. ``"compact"`` and ``"split"`` ordering and
+                ``parallel_contact_rows`` run only on this schedule. Where it does not apply,
+                Steel uses the ordinary schedule and warns.
             propagation_color_order: Order in which ``solve_mode="colored"`` colors a world's
                 contacts and runs those left without a batch: ``"contact"`` (default) by contact
                 index, or ``"longest_first"`` by row count, longest first, then contact index. A batch takes as long as its longest
@@ -4701,8 +4725,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._compliance = None
         super().__init__(model, collision_pipeline=collision_pipeline)
         self._contact_surface_normal_velocity = bool(contact_surface_normal_velocity)
-        self._parallel_contact_rows = parallel_contact_rows
-        self._propagation_grouped_pairs = propagation_grouped_pairs
         self._substeps = operator.index(substeps)
         if self._substeps < 1:
             raise ValueError("substeps must be positive")
@@ -4712,8 +4734,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._temporal_iterations = bool(temporal_iterations)
         if local_d6 == "islands" and (virtual_memory_buffers or getattr(model, "_has_rod_joints", False)):
             raise ValueError("local_d6='islands' is incompatible with virtual memory or rod joints")
-        if parallel_contact_rows or propagation_grouped_pairs:
-            raise ValueError("Steel grouped and parallel contact options are unavailable")
         self._differentiable = bool(differentiable)
         self._differentiable_options = differentiable_options
         response_provider = self._kernel_overrides.get("response_provider")
@@ -5115,12 +5135,22 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_weighted_split = False
         if self._propagation_cached_response_body_max < 1:
             raise ValueError("propagation_cached_response_body_max must be at least 1")
-        if propagation_color_order not in ("contact", "longest_first", "rotating"):
-            raise ValueError(
-                "propagation_color_order must be 'contact', 'longest_first' or 'rotating', "
-                f"got {propagation_color_order!r}"
-            )
+        if propagation_color_order not in ("contact", "longest_first", "rotating", "compact", "split"):
+            raise ValueError(f"Unknown propagation_color_order={propagation_color_order!r}")
         self._propagation_color_order = propagation_color_order
+        self._parallel_contact_rows = bool(parallel_contact_rows)
+        self._propagation_grouped_pairs = bool(propagation_grouped_pairs)
+        if self._parallel_contact_rows and (
+            solve_mode != "colored"
+            or self._contact_hertz is None
+            or not self._friction_anchors_enabled
+            or self._contact_friction_position_iterations != -1
+            or self._contact_torsion_enabled
+        ):
+            raise ValueError(
+                "parallel_contact_rows requires colored frequency contacts with patch friction "
+                "in every iteration and without contact torsion"
+            )
         rod_propagation = articulated_contact_response == "propagation" and getattr(model, "_has_rod_joints", False)
         if propagation_same_articulation_rows is None:
             propagation_same_articulation_rows = rod_propagation
@@ -12899,6 +12929,28 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mfgs_torsion_link_rows = None
         self._mfgs_worlds_per_warp = 1
         self._init_propagation_kernels(model)
+        if (
+            self._propagation_grouped_pairs
+            or self._parallel_contact_rows
+            or self._propagation_color_order in ("compact", "split")
+        ):
+            if self._grid_coloring is None or not self._grid_coloring.group_pairs:
+                warnings.warn(
+                    "Steel cannot group contact pairs. Compact and split ordering and parallel_contact_rows "
+                    "require propagation_grouped_pairs=True and "
+                    "colored fixed-normal propagation without torsion in one CUDA world with at least "
+                    f"1024 bodies, {PROPAGATION_GRID_MIN_ROWS} rows and max(32768, 4 * body_count) contact slots. "
+                    "Contact capacity must not exceed the row budget. Using the ordinary schedule.",
+                    NewtonWarning,
+                    stacklevel=2,
+                )
+            elif self._propagation_color_order == "split" and self._split_tail is None:
+                warnings.warn(
+                    "Steel is using compact ordering. Split requires unordered free-body response without "
+                    "local joints, parallel contact rows, compliance or temporal iterations.",
+                    NewtonWarning,
+                    stacklevel=2,
+                )
         triples = self._sparse_diagonal_contact_triples
         self._mark_independent_sparse_contact_candidates_kernel = (
             _get_mark_independent_sparse_contact_candidates_kernel(self._sparse_diagonal_response_size, device_arch)
@@ -13289,8 +13341,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             width += self._propagation_impulses.shape[1]
             h.twist = self._propagation_body_qd
             h.prev_twist = wp.empty_like(h.twist)
-            h.body_start, h.bodies = self._propagation_world_body_start, self._propagation_world_bodies
-        ordered = propagation and self._propagation_colored and self._ordered_rows
+            if self._grid_coloring is not None and not self._propagation_needs_body_map:
+                h.body_start = wp.array([0, model.body_count], dtype=int, device=device)
+                h.bodies = wp.array(np.arange(model.body_count, dtype=np.int32), dtype=int, device=device)
+            else:
+                h.body_start, h.bodies = self._propagation_world_body_start, self._propagation_world_bodies
+        ordered = propagation and self._propagation_colored and self._ordered_rows and self._grid_coloring is None
         if ordered:
             h.prop_order = self._color_unit_order.reshape((worlds, self._color_order_stride))
         # Rod trees take the step through their pending impulses (latency_fused._rod_inject_row).
@@ -15793,6 +15849,32 @@ class SolverSteel(SolverBase, CouplingInterface):
                         net_row_impulses(self, 2, self._propagation_impulses)
                         if adhesive
                         else self._propagation_impulses
+                    )
+                if self._split_tail is not None:
+                    wp.launch(
+                        split_contact_tail,
+                        dim=self._propagation_max_constraints,
+                        inputs=[
+                            self._split_tail.first,
+                            self._color_world_offsets,
+                            self._color_world_row_order,
+                            self._propagation_constraint_count,
+                            self._split_tail.degree,
+                            self._propagation_body_a,
+                            self._propagation_body_b,
+                            self._propagation_J_a,
+                            self._propagation_J_b,
+                            self._cfm,
+                            self._contact_w,
+                            self._split_spring,
+                        ],
+                        outputs=[
+                            self._propagation_MiJt_a,
+                            self._propagation_MiJt_b,
+                            self._propagation_eff_mass_inv,
+                            self._propagation_row_w,
+                        ],
+                        device=model.device,
                     )
                 launch = functools.partial(
                     self._launch_propagation_solve,
@@ -20546,7 +20628,22 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_cache_art_eligible = wp.array(art_eligible, dtype=wp.int32, device=device)
         self._propagation_world_body_start = None
         self._propagation_world_bodies = None
-        if self._nesterov_momentum or (self._ordered_rows and self._propagation_needs_body_map):
+        if (
+            self._propagation_colored
+            and self._world_count == 1
+            and self._max_propagation_bodies >= 1024
+            and rows >= PROPAGATION_GRID_MIN_ROWS
+            and self._max_contacts_alloc >= 32768
+            and not self._propagation_tree_sizes
+            and not self._free_rigid_angular_rows
+            and not self._vmm_prop_enabled
+            and not self._connect_count
+            and self._propagation_color_order != "rotating"
+            and self._resolved_prop_unit_max == rows
+            and not self._contact_units_on
+        ):
+            self._propagation_needs_body_map = False
+        elif self._nesterov_momentum or (self._ordered_rows and self._propagation_needs_body_map):
             # Ordered body-map construction and momentum both traverse the responding tree bodies.
             # Global articulations belong to solve world 0 even when the model has several worlds.
             articulation_start = model.articulation_start.numpy()
@@ -20653,6 +20750,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._pgs_solve_propagation_kernel = None
         self._propagation_cached_kernels: dict[int, wp.Kernel] = {}
         self._propagation_cached_gemv_kernel = None
+        self._grid_coloring = None
+        self._compact_color_limit = None
+        self._wide_color_passes = ()
+        self._island_pass = None
+        self._split_tail = None
+        self._split_spring = None
+        self._free_only_response = not self._propagation_tree_sizes and not (
+            self._local_joints is not None and self._local_joints.loop_count
+        )
         self._pgs_solve_propagation_colored_warp_kernel = None
         self._pgs_solve_propagation_colored_block_kernel = None
         if not self._propagation_active:
@@ -20856,7 +20962,172 @@ class SolverSteel(SolverBase, CouplingInterface):
             "contact_units": self._contact_units_on,
             "prop_row_major": self._vmm_prop_enabled,
         }
-        if bodies * self._colored_worlds_per_block * 48 <= _COLORED_STAGING_BYTES:
+        if (
+            bodies >= 1024
+            and self._world_count <= 4
+            and not self._free_rigid_angular_rows
+            and not self._vmm_prop_enabled
+            and not self._connect_count
+            and self._propagation_color_order != "rotating"
+            and self._propagation_unit_max == rows
+            and not self._contact_units_on
+        ):
+            def make_block(threads, **options):
+                return _get_wide_colored_block_kernel(
+                    rows,
+                    entries,
+                    threads,
+                    bodies,
+                    device_arch,
+                    contact_compliance=self._contact_compliance,
+                    friction_mode=self._friction_mode,
+                    contact_torsion=self._propagation_torsion_rows,
+                    **options,
+                )
+
+            # Global twists permit several blocks to work on one color. Launch boundaries
+            # order the wide prefix. A single block finishes all later colors and overflow.
+            # A packed scene has many more contacts per dynamic body. Keep its
+            # wide middle colors off the one-block tail as well.
+            head = 4
+            grouped = False
+            island_start = None
+            if self._world_count == 1 and rows >= PROPAGATION_GRID_MIN_ROWS and self._max_contacts_alloc >= 32768:
+                # Dense manifolds can share one work item and one register load per
+                # ordered body pair. Coupled friction and torsion retain their own units.
+                grouped = (
+                    self._propagation_grouped_pairs
+                    and self._friction_mode == "fixed_normal"
+                    and not self._propagation_torsion_rows
+                    and bodies * 4 <= self._max_contacts_alloc <= rows
+                )
+                # Solve the two widest colors globally. The remaining contacts
+                # can separate into islands until the next tree or D6 update.
+                if (
+                    grouped
+                    and self._friction_anchors_enabled
+                    and (self._parallel_contact_rows or self._local_joints is not None)
+                ):
+                    island_start = 2
+                # Compact tree sweeps can finish small independent groups in
+                # one warp each. Keep global passes for larger components.
+                adaptive = (
+                    island_start is None
+                    and grouped
+                    and self._friction_anchors_enabled
+                    and self._propagation_color_order == "compact"
+                    and not self._free_only_response
+                    and not self._ordered_rows
+                    and self._temporal_steps == 1
+                    and self._iterations > 1
+                )
+                self._grid_coloring = GridColoring(
+                    min(self._max_contacts_alloc, rows),
+                    model.body_count,
+                    entries - 2,
+                    model.device,
+                    longest_first=self._propagation_color_order == "longest_first",
+                    group_pairs=grouped,
+                    island_start=2 if adaptive else island_start,
+                    # One block per island serializes a packed bed of thousands of touching
+                    # bodies. Above the limit, the global colors solve every island instead.
+                    island_limit=64 if adaptive else _ISLAND_TAIL_JOB_LIMIT if island_start is not None else None,
+                )
+                head = min(entries - 2, _WIDE_PAIR_COLORS if grouped else max(8, 4 * rows // bodies))
+            # Compaction can place long runs throughout the prefix, including
+            # point contacts on dense mesh pairs.
+            compact = grouped and self._propagation_color_order in ("compact", "split")
+            if (
+                grouped
+                and self._propagation_color_order == "split"
+                and self._free_only_response
+                and not self._ordered_rows
+                and not self._contact_compliance
+                and self._local_joints is None
+                and self._temporal_steps == 1
+                and island_start is None
+            ):
+                # Keep the dense core sequential for stacked contacts.
+                head = 9
+                self._split_tail = _SplitTail()
+                self._split_tail.first = head
+                # Each regular color owns at least one distinct body per pair,
+                # plus at most one grouped pair with two fixed endpoints.
+                width = min(model.body_count + 1, self._grid_coloring.capacity)
+                self._split_jobs = wp.empty((head, width), dtype=wp.vec4i, device=model.device)
+                self._split_colors = tuple(self._split_jobs[i] for i in range(head))
+                self._split_tail.degree = wp.empty(model.body_count, dtype=int, device=model.device)
+                self._split_tail.before = wp.empty_like(self._propagation_body_impulses)
+                if (
+                    self._friction_anchors_enabled
+                    and self._substeps > 1
+                    and self._contact_warmstart
+                    and self._contact_hertz is not None
+                    and not self._contact_shared_anchor
+                    and not self._parallel_contact_rows
+                ):
+                    self._split_spring = wp.empty(rows, dtype=float, device=model.device)
+                    self._split_rebuild = wp.zeros(1, dtype=int, device=model.device)
+            variable_colors = 4 if grouped and self._friction_anchors_enabled else 0
+            fallback = island_start is not None and self._grid_coloring.large_island is not None
+            passes = wide_color_blocks(
+                bodies,
+                block_size=32,
+                parallel_colors=head if island_start is None or fallback else island_start,
+                variable_colors=head if compact else variable_colors,
+                # A 32-thread sweep block of up to 128 registers a thread keeps 16 blocks resident
+                # on each multiprocessor's 64K registers.
+                resident_blocks=16 * model.device.sm_count if model.device.is_cuda else None,
+            )
+            def make_pass(width, island=False):
+                split = self._split_tail if width == 1 else None
+                free_pairs = self._split_tail is not None
+                threads = 32
+                if free_pairs:
+                    # Give each pair in a dense color roughly one warp, even past
+                    # the regular grid cap. Bound idle blocks in sparsely filled worlds.
+                    warps = passes[0] if split is not None else min(32768, 16 * ((bodies + 31) // 32))
+                    # Pack two warps for anchored patches and for point batches
+                    # beyond the regular grid cap. Sparse point batches benefit
+                    # from more independent blocks, particularly in the tail.
+                    threads = 64 if self._friction_anchors_enabled or bodies > 16384 else 32
+                    width = warps // (threads // 32)
+                per_island = island_start is not None and (island or not fallback)
+                islands = self._grid_coloring.islands if width == 1 and per_island else None
+                parallel_pairs = island_start is not None and self._parallel_contact_rows
+                # Cover 24 pairs per block at eight lanes each without crowding out smaller islands.
+                if islands is not None:
+                    threads = 192 if parallel_pairs else 128
+                tiles = model.body_count if islands is not None else width * self._world_count
+                kernel = make_block(
+                    threads,
+                    blocks_per_world=width,
+                    free_pairs=free_pairs,
+                    split_tail=split is not None,
+                    island_tail=islands is not None,
+                    parallel_pairs=parallel_pairs,
+                    grouped=grouped,
+                    friction_patches=self._friction_anchors_enabled,
+                    compact_pairs=compact and island_start is None,
+                    point_triples=compact and not self._friction_anchors_enabled and self._friction_every_contact,
+                )
+                return kernel, tiles, threads, islands if split is None else split
+            self._wide_color_passes = tuple(make_pass(width) for width in passes)
+            if fallback:
+                self._island_pass = make_pass(1, island=True)
+            elif self._grid_coloring is not None and self._grid_coloring.large_island is not None:
+                kernel = make_block(32, island_tail=True, grouped=True, friction_patches=True, compact_pairs=True)
+                islands = self._grid_coloring.islands
+                jobs = _IslandJobs()
+                jobs.starts, jobs.ends = islands.starts, islands.ends
+                # The second half of the sorted jobs is radix sort scratch.
+                jobs.jobs = wp.empty(self._grid_coloring.capacity, dtype=wp.vec4i, device=model.device)
+                self._island_pass = kernel, model.body_count, 32, jobs
+            if self._grid_coloring is not None:
+                if self._grid_coloring.group_pairs and self._propagation_color_order in ("compact", "split"):
+                    self._compact_color_limit = len(self._wide_color_passes) - 1
+                return
+        elif bodies * self._colored_worlds_per_block * 48 <= _COLORED_STAGING_BYTES:
             self._pgs_solve_propagation_colored_warp_kernel = _get_pgs_solve_propagation_colored_warp_kernel(
                 rows,
                 entries,
@@ -20966,6 +21237,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     ):
         """Fill the propagation rows of the allocated contacts and count them per world."""
         model = self.model
+        canonical_pairs = self._parallel_contact_rows and self._grid_coloring is not None and self._grid_coloring.group_pairs
         eff_prop_cap = self._propagation_max_constraints if prop_cap is None else prop_cap
         ordered_connects = self._ordered_rows and self._connect_count and self._connect_ordered_ready
         if ordered_connects:
@@ -21038,6 +21310,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     dim=contacts.rigid_contact_max,
                     inputs=[
                         *contact_order,
+                        canonical_pairs,
                         contacts.rigid_contact_shape0,
                         contacts.rigid_contact_shape1,
                         self._contact_art_a,
@@ -21110,32 +21383,59 @@ class SolverSteel(SolverBase, CouplingInterface):
                     ],
                     device=model.device,
                 )
-            rotating = self._propagation_color_order == "rotating"
-            wp.launch_tiled(
-                self._color_prebuild_kernel,
-                dim=[self._world_count],
-                inputs=[
-                    self._world_count,
-                    *([self._color_step] if rotating else []),
+            if self._grid_coloring is not None:
+                self._grid_coloring.build(
                     self._color_world_unit_cursor,
                     self._color_unit_contact,
                     self._color_unit_body_a,
                     self._color_unit_body_b,
                     self._color_unit_len,
-                    self._color_body_used_mask,
-                    self._color_unit_order,
                     self._color_unit_color,
                     self._contact_slot,
                     self._color_world_row_order,
                     self._color_world_offsets,
                     self._color_unit_sorted,
-                    self._color_jp_scratch,
-                ],
-                block_dim=_COLOR_PREBUILD_BLOCK_DIM,
-                device=model.device,
-            )
-            if rotating:
-                wp.launch(advance_color_step, dim=1, inputs=[self._color_step], device=model.device)
+                    compact=self._compact_color_limit is not None,
+                    # Late winners rarely fill gaps in the nine ordered colors.
+                    # The split sweep processes all remaining pairs together.
+                    max_rounds=32 if self._split_tail is not None else None,
+                    ordered_limit=self._split_tail.first if self._split_tail is not None else None,
+                )
+                if self._split_tail is not None:
+                    self._grid_coloring.count_tail_degrees(
+                        self._split_tail.first,
+                        self._color_world_offsets,
+                        self._color_unit_body_a,
+                        self._color_unit_body_b,
+                        self._split_tail.degree,
+                    )
+            else:
+                rotating = self._propagation_color_order == "rotating"
+                wp.launch_tiled(
+                    self._color_prebuild_kernel,
+                    dim=[self._world_count],
+                    inputs=[
+                        self._world_count,
+                        *([self._color_step] if rotating else []),
+                        self._color_world_unit_cursor,
+                        self._color_unit_contact,
+                        self._color_unit_body_a,
+                        self._color_unit_body_b,
+                        self._color_unit_len,
+                        self._color_body_used_mask,
+                        self._color_unit_order,
+                        self._color_unit_color,
+                        self._contact_slot,
+                        self._color_world_row_order,
+                        self._color_world_offsets,
+                        self._color_unit_sorted,
+                        self._color_jp_scratch,
+                    ],
+                    block_dim=_COLOR_PREBUILD_BLOCK_DIM,
+                    device=model.device,
+                )
+                if rotating:
+                    wp.launch(advance_color_step, dim=1, inputs=[self._color_step], device=model.device)
             # Units past a world's capacity were left out of its coloring: their rows go unsolved.
             wp.launch(
                 _flag_propagation_unit_overflow,
@@ -21217,6 +21517,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     recovery_phi,
                     self._rigid_body_max_depenetration_velocity,
                     reuse_rows,
+                    canonical_pairs,
                 ],
                 outputs=[
                     self._propagation_body_a,
@@ -21342,6 +21643,36 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._propagation_constraint_count],
             device=model.device,
         )
+        # The adaptive island pass reads packed jobs; the fixed one reads the island plan directly.
+        if self._island_pass is not None and self._island_pass[3] is not self._grid_coloring.islands:
+            wp.launch(
+                _pack_island_jobs,
+                dim=self._grid_coloring.capacity,
+                inputs=[
+                    self._grid_coloring.islands,
+                    self._color_world_offsets,
+                    self._color_world_row_order,
+                    self._propagation_constraint_count,
+                    self._propagation_body_a,
+                    self._propagation_body_b,
+                ],
+                outputs=[self._island_pass[3].jobs],
+                device=model.device,
+            )
+        if self._split_tail is not None:
+            wp.launch(
+                _pack_split_colors,
+                dim=self._split_jobs.shape,
+                inputs=[
+                    self._color_world_offsets,
+                    self._color_world_row_order,
+                    self._propagation_constraint_count,
+                    self._propagation_body_a,
+                    self._propagation_body_b,
+                ],
+                outputs=[self._split_jobs],
+                device=model.device,
+            )
         if self._ordered_rows and self._propagation_needs_body_map:
             self._build_propagation_body_map_ordered(partitioned=bool(self._propagation_cached_kernels))
             if self._propagation_cached_kernels:
@@ -22483,45 +22814,43 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=self.model.device,
         )
 
-    def _apply_propagation_warmstart_velocity(self, impulses: wp.array) -> None:
+    def _apply_propagation_warmstart_velocity(self, impulses: wp.array | None = None) -> None:
         """Install the velocity of the propagation ``impulses`` into the twists and ``v_out``."""
         self._snapshot_propagation_cache_twists()
-        # Ordered rows sum each body's seeded impulses in row order; the default scatters them atomically.
+        inputs = [
+            self._propagation_constraint_count,
+            self._propagation_body_a,
+            self._propagation_body_b,
+            self._propagation_J_a,
+            self._propagation_J_b,
+            self._propagation_MiJt_a,
+            self._propagation_MiJt_b,
+            self._propagation_impulses if impulses is None else impulses,
+            self._propagation_max_constraints,
+        ]
+        outputs = [self._propagation_body_qd, self._propagation_body_impulses]
         if self._ordered_rows:
             kernel, dim = accumulate_propagation_warmstart_body_impulses_ordered, (self._world_count, 6)
+            if self._grid_coloring is None:
+                inputs.extend([None, None, 0, True])
+            else:
+                inputs.extend([self._color_world_offsets, self._color_world_row_order])
+                head = min(self._grid_coloring.colors, _WIDE_PAIR_COLORS)
+                width = min(self.model.body_count, self._grid_coloring.capacity)
+                for color in range(head):
+                    wp.launch(kernel, dim=(width, 6), inputs=[*inputs, color, False], outputs=outputs, device=self.model.device)
+                inputs.extend([head, True])
         else:
-            kernel, dim = (
-                accumulate_propagation_warmstart_body_impulses,
-                self._world_count * self._propagation_max_constraints,
-            )
-        wp.launch(
-            kernel,
-            dim=dim,
-            inputs=[
-                self._propagation_constraint_count,
-                self._propagation_body_a,
-                self._propagation_body_b,
-                self._propagation_J_a,
-                self._propagation_J_b,
-                self._propagation_MiJt_a,
-                self._propagation_MiJt_b,
-                impulses,
-                self._propagation_max_constraints,
-                *(
-                    []
-                    if self._ordered_rows
-                    else [
-                        self._propagation_row_contact,
-                        self._contact_units,
-                        self._contact_unit_response,
-                        self._contact_responses,
-                        self._propagation_body_response_split,
-                    ]
-                ),
-            ],
-            outputs=[self._propagation_body_qd, self._propagation_body_impulses],
-            device=self.model.device,
-        )
+            kernel = accumulate_propagation_warmstart_body_impulses
+            dim = self._world_count * self._propagation_max_constraints
+            inputs.extend([
+                self._propagation_row_contact,
+                self._contact_units,
+                self._contact_unit_response,
+                self._contact_responses,
+                self._propagation_body_response_split,
+            ])
+        wp.launch(kernel, dim=dim, inputs=inputs, outputs=outputs, device=self.model.device)
         self._propagation_propagate_impulses()
 
     def _compute_propagation_velocity_pass_rhs(self, dt: float) -> None:
@@ -23470,6 +23799,32 @@ class SolverSteel(SolverBase, CouplingInterface):
         device = self.model.device
         inputs = [self._world_count, *self._colored_sweep_inputs(body_a, body_b, propagation_rhs)]
         outputs = [self._propagation_impulses, self._propagation_body_qd, self._propagation_body_impulses]
+        if self._wide_color_passes:
+            if self._color_unit_meta_stale and self._split_tail is not None:
+                self._color_unit_meta_stale = False
+                self._launch_split_friction_setup()
+            inputs.append(self._color_unit_friction_setup)
+            inputs.extend((self._relaxation, int(regularize), int(friction_start_iteration), int(global_iter)))
+
+            def launch(entry, color):
+                kernel, tiles, threads, schedule = entry
+                if schedule is None:
+                    schedule = self._split_colors[color] if self._split_tail is not None else color
+                elif self._split_tail is not None:
+                    wp.copy(schedule.before, self._propagation_body_qd)
+                wp.launch_tiled(
+                    kernel, dim=[tiles], inputs=[*inputs, schedule], outputs=outputs, block_dim=threads, device=device
+                )
+
+            launch_color_passes(
+                self._wide_color_passes,
+                launch,
+                island_pass=self._island_pass,
+                grid=self._grid_coloring if self._split_tail is None else None,
+                compact_limit=self._compact_color_limit,
+                tail_start=None,
+            )
+            return
         if self._pgs_solve_propagation_colored_warp_kernel is None:
             wp.launch_tiled(
                 self._pgs_solve_propagation_colored_block_kernel,
@@ -23535,6 +23890,30 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._contact_responses,
             self._propagation_body_response_split,
         ]
+
+    def _launch_split_friction_setup(self) -> None:
+        device = self.model.device
+        rows = self._propagation_max_constraints
+        entries = PROPAGATION_COLOR_TAIL + 2
+        wp.launch(
+            _get_split_friction_setup_kernel(rows, entries, device.arch, True),
+            dim=self._world_count * rows,
+            inputs=[
+                self._color_world_offsets,
+                self._propagation_constraint_count,
+                self._propagation_row_type.flatten(),
+                self._propagation_eff_mass_inv,
+                self._propagation_body_a,
+                self._propagation_body_b,
+                self._propagation_body_local_slot,
+                self._propagation_J_a,
+                self._propagation_J_b,
+                self._propagation_MiJt_a,
+                self._propagation_MiJt_b,
+            ],
+            outputs=[self._color_unit_friction_setup],
+            device=device,
+        )
 
     def _launch_gather_unit_meta(self, body_a: wp.array, body_b: wp.array) -> None:
         """Pack the unit records, the friction-pair setups and, when packed, the row payloads of the colored units."""
@@ -32363,6 +32742,1149 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
     kernel.native = pgs_solve_propagation_colored_warp_native
     return kernel
 
+
+@cache
+def _get_split_friction_setup_kernel(
+    propagation_max_constraints: int, n_color_entries: int, device_arch: str, grouped: bool = False
+) -> "wp.Kernel":
+    """Build the kernel computing every colored unit's friction-pair setup once per step.
+
+    Each tangent pair has a fixed 2x2 operator during the sweeps of a substep.
+    Its diagonal inverses and cross term come from the rows, so its scaled
+    eigenbasis (``friction_pair_setup``) is computed here with the arithmetic, operand order
+    and slot clamping of the solve, which then only runs ``friction_pair_solve``.
+    """
+    _ = device_arch
+    M = propagation_max_constraints
+    NE = n_color_entries
+    MR = int(PROPAGATION_UNIT_META)
+    FS = int(PROPAGATION_UNIT_FRICTION_SETUP)
+    locate = f"""
+    const int world = tid / {M};
+    const int pos = tid - world * {M};
+    if (pos >= world_color_offsets.data[world * {NE} + {NE - 1}]) return;
+    int m = propagation_constraint_count.data[world];
+    if (m > {M}) m = {M};
+    const int base = world * {M};
+    const int start = layout.data[tid * {MR}];
+    const int o1 = base + ((start + 1 < m) ? start + 1 : start);
+    const int o2 = base + ((start + 2 < m) ? start + 2 : start);
+    """
+    if grouped:
+        # A grouped unit may have several anchors. Identify them by the
+        # normal immediately before the first tangent in each triple.
+        locate = f"""
+        if (tid + 2 >= min(propagation_constraint_count.data[0], {M})) return;
+        if (layout.data[tid] != {int(PGS_CONSTRAINT_TYPE_CONTACT)} ||
+            layout.data[tid + 1] != {int(PGS_CONSTRAINT_TYPE_FRICTION)}) return;
+        const int o1 = tid + 1, o2 = tid + 2;
+        """
+    snippet = f"""
+#if defined(__CUDA_ARCH__)
+    {locate}
+    const float e1 = propagation_eff_mass_inv.data[o1];
+    const float e2 = propagation_eff_mass_inv.data[o2];
+    const int ba = propagation_body_a.data[o1];
+    const int bb = propagation_body_b.data[o1];
+    const int la = {"ba" if grouped else "(ba >= 0) ? propagation_body_local_slot.data[ba] : -1"};
+    const int lb = {"bb" if grouped else "(bb >= 0) ? propagation_body_local_slot.data[bb] : -1"};
+    float cross = 0.0f;
+    for (int k = 0; k < 6; ++k) {{
+        if (la >= 0) cross += propagation_J_a.data[o1 * 6 + k] * propagation_MiJt_a.data[o2 * 6 + k];
+        if (lb >= 0) cross += propagation_J_b.data[o1 * 6 + k] * propagation_MiJt_b.data[o2 * 6 + k];
+    }}
+    float scale, largest, smallest, vx, vy;
+    friction_pair_setup(e1 > 0.0f ? 1.0f / e1 : 0.0f, cross, e2 > 0.0f ? 1.0f / e2 : 0.0f, scale, largest, smallest, vx, vy);
+    float* out = &unit_friction_setup.data[{"(tid / 3)" if grouped else "tid"} * {FS}];
+    out[0] = scale; out[1] = largest; out[2] = smallest; out[3] = vx; out[4] = vy;
+#endif
+"""
+    snippet = snippet.replace("#if defined(__CUDA_ARCH__)", "#if defined(__CUDA_ARCH__)\n" + FRICTION_PAIR_CUDA, 1)
+
+    @wp.func_native(snippet)
+    def colored_friction_setup_native(
+        tid: int,
+        world_color_offsets: wp.array[int],
+        propagation_constraint_count: wp.array[int],
+        layout: wp.array[int],
+        propagation_eff_mass_inv: wp.array2d[float],
+        propagation_body_a: wp.array2d[int],
+        propagation_body_b: wp.array2d[int],
+        propagation_body_local_slot: wp.array[int],
+        propagation_J_a: wp.array3d[float],
+        propagation_J_b: wp.array3d[float],
+        propagation_MiJt_a: wp.array3d[float],
+        propagation_MiJt_b: wp.array3d[float],
+        unit_friction_setup: wp.array[float],
+    ): ...
+
+    def colored_friction_setup_template(  # pragma: no cover - compiled by wp.kernel
+        world_color_offsets: wp.array[int],
+        propagation_constraint_count: wp.array[int],
+        layout: wp.array[int],
+        propagation_eff_mass_inv: wp.array2d[float],
+        propagation_body_a: wp.array2d[int],
+        propagation_body_b: wp.array2d[int],
+        propagation_body_local_slot: wp.array[int],
+        propagation_J_a: wp.array3d[float],
+        propagation_J_b: wp.array3d[float],
+        propagation_MiJt_a: wp.array3d[float],
+        propagation_MiJt_b: wp.array3d[float],
+        unit_friction_setup: wp.array[float],
+    ):
+        tid = wp.tid()
+        colored_friction_setup_native(
+            tid,
+            world_color_offsets,
+            propagation_constraint_count,
+            layout,
+            propagation_eff_mass_inv,
+            propagation_body_a,
+            propagation_body_b,
+            propagation_body_local_slot,
+            propagation_J_a,
+            propagation_J_b,
+            propagation_MiJt_a,
+            propagation_MiJt_b,
+            unit_friction_setup,
+        )
+
+    name = f"colored_friction_setup_{M}_{NE}" + ("_grouped" if grouped else "")
+    colored_friction_setup_template.__name__ = name
+    colored_friction_setup_template.__qualname__ = name
+    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
+        colored_friction_setup_template
+    )
+
+
+def _propagation_friction_radius(parent: str = "propagation_row_parent.data[off]") -> str:
+    """Generate the shared Coulomb radius from a normal row and its patch links."""
+    return f"""
+    const int parent_idx = {parent};
+    // A patch's normal rows form a cycle through their parent links and share its load.
+    float lambda_n = propagation_impulses.data[world_base + parent_idx];
+    for (int patch_row = propagation_row_parent.data[world_base + parent_idx];
+         patch_row >= 0 && patch_row != parent_idx;
+         patch_row = propagation_row_parent.data[world_base + patch_row])
+        lambda_n += propagation_impulses.data[world_base + patch_row];
+    const float radius = fmaxf(propagation_row_mu.data[off] * lambda_n, 0.0f);
+"""
+
+
+def _tangent_projection(
+    *,
+    staged: bool = False,
+    parallel: bool = False,
+    cooperative: bool = False,
+    cached: bool = False,
+    patches: bool = False,
+) -> str:
+    """Project a fixed-normal tangent pair using the sweep's velocity storage."""
+    sibling = "off + 1" if parallel else "world_base + (parent_idx + 2)"
+    # A cooperative warp broadcasts the sibling row and its impulse change
+    # to the lanes that update the two bodies.
+    source = "sib = parent_idx + 2;" if cooperative else ""
+    source += f"""
+        const int sib_off = {sibling};
+        const float other = propagation_impulses.data[sib_off];
+    """
+    if parallel:
+        # With no normal load, remove both old tangents without fetching
+        # the sibling Jacobian or solving its two-dimensional system.
+        source += """
+        if (radius == 0.f) {
+            new_impulse = 0.f;
+            sib_delta = -other;
+            propagation_impulses.data[sib_off] = 0.f;
+        } else {
+        """
+    source += """
+        float sibling_residual = propagation_rhs.data[sib_off];
+        float cross = 0.0f;
+        for (int k = 0; k < 6; ++k) {
+    """
+    for side in ("a", "b"):
+        body = f"l{side}" if staged else f"b{side}"
+        if staged:
+            velocity = f"s_qd[{body} * 6 + k]"
+        elif cooperative:
+            velocity = f"propagation_body_qd.data[{body} * 6 + k]"
+        else:
+            velocity = f"v{side}[k]"
+        jacobian = f"j{side}[k]" if parallel else f"propagation_J_{side}.data[off * 6 + k]"
+        residual = f"sibling_residual += propagation_J_{side}.data[sib_off * 6 + k] * {velocity};"
+        cross = f"cross += {jacobian} * propagation_MiJt_{side}.data[sib_off * 6 + k];"
+        # Combining the two guards changes register use in shared and register-backed sweeps.
+        if cached:
+            source += f"if ({body} >= 0) {residual}\n"
+        elif cooperative and not staged:
+            source += f"if ({body} >= 0) {{ {residual} {cross} }}\n"
+        else:
+            source += f"if ({body} >= 0) {residual}\nif ({body} >= 0) {cross}\n"
+    source += "    }\n"
+    if cached:
+        source += f"""
+        const float* fp = unit_friction_setup.data + (parent_idx / 3) * {PROPAGATION_UNIT_FRICTION_SETUP};
+        float2 pair = friction_pair_solve(fp[0], fp[1], fp[2], fp[3], fp[4],
+            residual, sibling_residual, old_impulse, other, radius, omega, {"true" if patches else "false"});
+        """
+    else:
+        source += f"""
+        const float inv_sib = propagation_eff_mass_inv.data[sib_off];
+        float2 pair = friction_pair_candidate(eff_inv > 0.0f ? 1.0f / eff_inv : 0.0f, cross,
+            inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f, residual, sibling_residual, old_impulse, other,
+            radius, {"friction_omega" if parallel else "omega"});
+        """
+    source += f"""
+        new_impulse = pair.x;
+        const float trial_sib = pair.y;
+        const float mag = sqrtf(new_impulse * new_impulse + trial_sib * trial_sib);
+        const float scale = mag > radius ? radius / mag : 1.0f;
+        new_impulse *= scale;
+        const float sib_new = trial_sib * scale;
+        {"" if parallel or cooperative else "const float "}sib_delta = sib_new - other;
+        propagation_impulses.data[sib_off] = sib_new;
+    """
+    return source + ("}" if parallel else "")
+
+
+def _parallel_pair_rows(lanes: int) -> str:
+    """Solve a group of rows simultaneously within one ordered body pair.
+
+    Colors and successive batches remain Gauss-Seidel. Inside each batch,
+    share a velocity snapshot and divide the correction among active normals
+    or tangent pairs. Accumulate velocity changes before the next batch and
+    reduce the deferred tree impulse just once on exit.
+    """
+    return f"""
+        constexpr int width = {lanes};
+        const int lane = t % width;
+        const unsigned mask = ((1u << width) - 1u) << (t & (32 - width));
+        const auto sum = [&](float value) {{
+            #pragma unroll
+            for (int stride = width / 2; stride; stride /= 2)
+                value += __shfl_xor_sync(mask, value, stride, width);
+            return value;
+        }};
+        float da[6] = {{}}, db[6] = {{}};
+        for (int cursor = start_slot; cursor < pair_end; cursor += width) {{
+            // Inactive lanes still participate in the reductions.
+            const int slot = cursor + lane;
+            const int off = min(pair_end - 1, slot);
+            const int type = propagation_row_type.data[off];
+            const int parent_idx = propagation_row_parent.data[off];
+            const bool normal = slot < pair_end && type == {int(PGS_CONSTRAINT_TYPE_CONTACT)};
+            const bool friction = slot < pair_end && type == {int(PGS_CONSTRAINT_TYPE_FRICTION)} && slot == parent_idx + 1;
+            float residual = propagation_rhs.data[off];
+            float ja[6], jb[6], ma[6], mb[6];
+            // Six floats per row keep each vector aligned for three float2 loads.
+            const auto load_row = [&](const float* data, float* out, int body) {{
+                const float2* ptr = (const float2*)(data + off * 6);
+                #pragma unroll
+                for (int k = 0; k < 3; ++k) {{
+                    const float2 v = body >= 0 ? __ldg(ptr + k) : make_float2(0.f, 0.f);
+                    out[2 * k] = v.x;
+                    out[2 * k + 1] = v.y;
+                }}
+            }};
+            load_row(propagation_J_a.data, ja, ba);
+            load_row(propagation_J_b.data, jb, bb);
+            load_row(propagation_MiJt_a.data, ma, ba);
+            load_row(propagation_MiJt_b.data, mb, bb);
+            #pragma unroll
+            for (int k = 0; k < 6; ++k) {{
+                if (ba >= 0) residual += ja[k] * va[k];
+                if (bb >= 0) residual += jb[k] * vb[k];
+            }}
+            const float eff_inv = propagation_eff_mass_inv.data[off];
+            const float old_impulse = normal || friction ? propagation_impulses.data[off] : 0.f;
+            const float weight = regularize ? propagation_row_w.data[off] : 1.f;
+            const bool active = normal && (residual < 0.f || old_impulse > 0.f);
+            const float normals = max(1, __popc(mask & __ballot_sync(mask, active)));
+            const float tangents = max(1, __popc(mask & __ballot_sync(mask, friction)));
+            float new_impulse = 0.f, delta = 0.f, sib_delta = 0.f;
+            if (normal && eff_inv > 0.f) {{
+                new_impulse = fmaxf(0.f, old_impulse + omega / normals *
+                    (-residual * eff_inv * weight - (1.f - weight) * old_impulse));
+                propagation_impulses.data[off] = new_impulse;
+                delta = new_impulse - old_impulse;
+            }}
+            // Project against the updated load of the complete friction patch.
+            __syncwarp(mask);
+            if (friction) {{
+                float lambda_n = propagation_impulses.data[parent_idx];
+                for (int p = propagation_row_parent.data[parent_idx]; p >= 0 && p != parent_idx; p = propagation_row_parent.data[p])
+                    lambda_n += propagation_impulses.data[p];
+                const float radius = fmaxf(propagation_row_mu.data[off] * lambda_n, 0.f);
+                const float friction_omega = omega / tangents;
+                {_tangent_projection(parallel=True)}
+                delta = new_impulse - old_impulse;
+                propagation_impulses.data[off] = new_impulse;
+            }}
+            // The whole batch must take the same path through the reductions.
+            if (!__any_sync(mask, delta != 0.f || sib_delta != 0.f)) continue;
+            #pragma unroll
+            for (int k = 0; k < 6; ++k) {{
+                float qa = ma[k] * delta, qb = mb[k] * delta;
+                float ia = ja[k] * delta, ib = jb[k] * delta;
+                if (friction && sib_delta != 0.f) {{
+                    const int i = (off + 1) * 6 + k;
+                    if (ba >= 0) {{
+                        qa += propagation_MiJt_a.data[i] * sib_delta;
+                        ia += propagation_J_a.data[i] * sib_delta;
+                    }}
+                    if (bb >= 0) {{
+                        qb += propagation_MiJt_b.data[i] * sib_delta;
+                        ib += propagation_J_b.data[i] * sib_delta;
+                    }}
+                }}
+                qa = sum(qa);
+                qb = sum(qb);
+                if (ba >= 0) va[k] += qa;
+                if (bb >= 0) vb[k] += qb;
+                da[k] += ia;
+                db[k] += ib;
+            }}
+        }}
+        #pragma unroll
+        for (int k = 0; k < 6; ++k) {{
+            const float ia = sum(da[k]), ib = sum(db[k]);
+            if (ba >= 0) pa[k] += ia;
+            if (bb >= 0) pb[k] += ib;
+        }}
+        if (lane) continue;
+    """
+
+
+@wp.func
+def _pair_job(
+    pair: int,
+    offsets: wp.array[int],
+    starts: wp.array[int],
+    count: wp.array[int],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+):
+    """Return a colored pair's first row, row end and endpoints, or zero for no rows."""
+    first = starts[pair]
+    end = wp.min(count[0], body_a.shape[1])
+    if first >= 0 and first < end:
+        if pair + 1 < offsets[offsets.shape[0] - 1]:
+            end = wp.min(end, starts[pair + 1])
+        return wp.vec4i(first, end, body_a[0, first], body_b[0, first])
+    return wp.vec4i(0)
+
+
+@wp.kernel(enable_backward=False)
+def _pack_split_colors(
+    offsets: wp.array[int],
+    starts: wp.array[int],
+    count: wp.array[int],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    jobs: wp.array2d[wp.vec4i],
+):
+    """Resolve the row range and endpoints once for all sweeps over this coloring."""
+    color, i = wp.tid()
+    pair = offsets[color] + i
+    job = wp.vec4i(0)
+    if pair < offsets[color + 1]:
+        job = _pair_job(pair, offsets, starts, count, body_a, body_b)
+    jobs[color, i] = job
+
+
+@wp.struct
+class _IslandJobs:
+    """Island ranges as in :class:`IslandColors`, with each job resolved to its rows and endpoints."""
+
+    starts: wp.array[int]
+    ends: wp.array[int]
+    jobs: wp.array[wp.vec4i]
+
+
+@wp.kernel(enable_backward=False)
+def _pack_island_jobs(
+    islands: IslandColors,
+    offsets: wp.array[int],
+    starts: wp.array[int],
+    count: wp.array[int],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    jobs: wp.array[wp.vec4i],
+):
+    """Resolve each island job once for all sweeps, saving the tail its dependent index loads."""
+    i = wp.tid()
+    # Island ranges index sorted tail jobs, at most one position per colored pair.
+    if i >= offsets[offsets.shape[0] - 1]:
+        return
+    pair = islands.jobs[i]
+    job = wp.vec4i(0)
+    # Eager steps never build the island ranges, so check the whole index.
+    if pair >= 0 and pair < offsets[offsets.shape[0] - 1]:
+        job = _pair_job(pair, offsets, starts, count, body_a, body_b)
+    jobs[i] = job
+
+
+@wp.struct
+class _SplitTail:
+    first: int
+    degree: wp.array[int]
+    before: wp.array2d[float]
+
+
+def _ahead_row_operands(off: str, rhs_at) -> str:
+    """Load a propagation row's solve operands into the ``next_*`` registers."""
+    jacobians = "".join(
+        f"""
+            if (b{side} >= 0) {{
+                const float2* J2 = (const float2*)(propagation_J_{side}.data + (size_t)({off}) * 6);
+                #pragma unroll
+                for (int k = 0; k < 3; ++k) next_j{side}[k] = __ldg(&J2[k]);
+            }}"""
+        for side in ("a", "b")
+    )
+    return f"""
+            next_eff = __ldg(&propagation_eff_mass_inv.data[{off}]);
+            next_rhs = {rhs_at(off)};
+            next_impulse = propagation_impulses.data[{off}];
+            next_w = regularize ? propagation_row_w.data[{off}] : 1.0f;{jacobians}
+"""
+
+
+@cache
+def _get_wide_colored_block_kernel(
+    propagation_max_constraints: int,
+    n_color_entries: int,
+    block_dim: int,
+    max_propagation_bodies: int,
+    device_arch: str,
+    contact_compliance: bool = False,
+    friction_mode: str = "fixed_normal",
+    contact_torsion: bool = False,
+    blocks_per_world: int = 1,
+    grouped: bool = False,
+    friction_patches: bool = False,
+    compact_pairs: bool = False,
+    point_triples: bool = False,
+    island_tail: bool = False,
+    parallel_pairs: bool = False,
+    free_pairs: bool = False,
+    split_tail: bool = False,
+) -> "wp.Kernel":
+    """Build a colored sweep with scalar or cooperative contact units.
+
+    For grouped pairs the first colors can use a grid each, followed by
+    one block per independent island. The island tail can cooperate on batches of eight rows.
+
+    Colors run in sequence with ``__syncthreads()`` between them; units past the color cap run
+    in order on thread 0. Used when the warp sweep's per-world staging does not fit.
+    ``contact_compliance`` adds ``compliance_gamma * lambda`` to every contact row's residual. Any
+    ``friction_mode`` but fixed_normal solves each contact row and its sliding pair together.
+    ``contact_torsion`` solves each unit's contact torsion row after its other rows.
+    """
+    if contact_compliance and friction_mode != "fixed_normal":
+        raise ValueError(f"contact_compliance requires friction_mode='fixed_normal', got {friction_mode!r}")
+    M = propagation_max_constraints
+    NE = n_color_entries
+    B = int(block_dim)
+    contact_type = int(PGS_CONSTRAINT_TYPE_CONTACT)
+    friction_type = int(PGS_CONSTRAINT_TYPE_FRICTION)
+    # Shared staging of each body's twist and deferred impulse, 48 bytes a body, up to a cap.
+    MB = max(int(max_propagation_bodies), 1)
+    use_staging = MB <= 384
+    if blocks_per_world > 1 and use_staging:
+        raise ValueError("Multi-block sweeps require a regular color with global twists")
+    stop_color = "first_color + 1" if blocks_per_world > 1 else str(NE - 1)
+    # The torsion row follows the unit's last solved row, so the row loops keep their row index.
+    row_loop = "int rr = 0;\n            for (; ; ++rr)" if contact_torsion else "for (int rr = 0; ; ++rr)"
+    rest = _colored_unit_torsion_row("rr", shared=use_staging) if contact_torsion else ""
+
+    def rhs_at(off):
+        rhs = f"__ldg(&propagation_rhs.data[{off}])"
+        if contact_compliance:
+            rhs = f"({rhs} + compliance_gamma.data[{off}] * propagation_impulses.data[{off}])"
+        return rhs
+
+    rhs_term = rhs_at("off")
+
+    global_pair = (
+        _tangent_projection(cached=free_pairs, patches=friction_patches)
+        + """
+                        if (ba >= 0) {
+                            for (int k = 0; k < 6; ++k) {
+                                va[k] += propagation_MiJt_a.data[sib_off * 6 + k] * sib_delta;
+                                pa[k] += propagation_J_a.data[sib_off * 6 + k] * sib_delta;
+                            }
+                        }
+                        if (bb >= 0) {
+                            for (int k = 0; k < 6; ++k) {
+                                vb[k] += propagation_MiJt_b.data[sib_off * 6 + k] * sib_delta;
+                                pb[k] += propagation_J_b.data[sib_off * 6 + k] * sib_delta;
+                            }
+                        }
+"""
+    )
+    staged_pair = (
+        _tangent_projection(staged=True)
+        + """
+                        // The sibling shares this unit's bodies.
+                        if (la >= 0) {
+                            const float2* M2 = (const float2*)(propagation_MiJt_a.data + (size_t)sib_off * 6);
+                            const float2* J2 = (const float2*)(propagation_J_a.data + (size_t)sib_off * 6);
+                            #pragma unroll
+                            for (int k = 0; k < 3; ++k) {
+                                const float2 mi = __ldg(&M2[k]);
+                                const float2 jj = __ldg(&J2[k]);
+                                s_qd[la * 6 + 2 * k] += mi.x * sib_delta;
+                                s_qd[la * 6 + 2 * k + 1] += mi.y * sib_delta;
+                                s_imp[la * 6 + 2 * k] += jj.x * sib_delta;
+                                s_imp[la * 6 + 2 * k + 1] += jj.y * sib_delta;
+                            }
+                        }
+                        if (lb >= 0) {
+                            const float2* M2 = (const float2*)(propagation_MiJt_b.data + (size_t)sib_off * 6);
+                            const float2* J2 = (const float2*)(propagation_J_b.data + (size_t)sib_off * 6);
+                            #pragma unroll
+                            for (int k = 0; k < 3; ++k) {
+                                const float2 mi = __ldg(&M2[k]);
+                                const float2 jj = __ldg(&J2[k]);
+                                s_qd[lb * 6 + 2 * k] += mi.x * sib_delta;
+                                s_qd[lb * 6 + 2 * k + 1] += mi.y * sib_delta;
+                                s_imp[lb * 6 + 2 * k] += jj.x * sib_delta;
+                                s_imp[lb * 6 + 2 * k + 1] += jj.y * sib_delta;
+                            }
+                        }
+"""
+    )
+    if friction_mode != "fixed_normal":
+        global_pair = _colored_coupled_row_loop(apply=True, global_twists=True)
+        staged_pair = _colored_coupled_row_loop(apply=True)
+
+    # The first tangent already updates its sibling. Skip the redundant sibling
+    # evaluation for the wide fixed-normal sweep, keeping the torsion cursor intact.
+    skip_sibling = "++rr;" if (blocks_per_world > 1 or grouped) and friction_mode == "fixed_normal" else ""
+    # Normal and tangent rows share their endpoints. Grouped work extends this
+    # invariant across the whole run and keeps all four vectors in registers.
+    # Free pairs and compact island jobs come resolved to their rows and endpoints.
+    island_jobs = island_tail and compact_pairs
+    direct = (free_pairs and not split_tail) or island_jobs
+    pair_load = pair_store = row_load = ""
+    row_end = "m"
+    stop_unit = f"if (rr > 0 && row_type != {friction_type}) break;"
+    if grouped:
+        row_end = "pair_end"
+        stop_unit = ""
+        pair_load = (
+            "const int pair_end = job.y;"
+            if direct
+            else """
+            if (start_slot >= m) continue;
+            const int pair_end = w + 1 < n_units ? min(m, world_row_order.data[world_base + w + 1]) : m;
+        """
+        )
+    for side in ("a", "b"):
+        if grouped:
+            # Split pairs read a common snapshot. Only the velocity change
+            # contributes to free bodies, which have no tree impulse pass.
+            velocity = "schedule.before" if split_tail else "propagation_body_qd"
+            impulse = "0.f" if free_pairs or split_tail else f"propagation_body_impulses.data[b{side} * 6 + k]"
+            endpoint = "job.z" if side == "a" else "job.w"
+            if not direct:
+                endpoint = f"propagation_body_{side}.data[world_base + start_slot]"
+            pair_load += f"""
+            const int b{side} = {endpoint};
+            alignas(8) float v{side}[6], p{side}[6];
+            if (b{side} >= 0) {{
+                #pragma unroll
+                for (int k = 0; k < 6; ++k) {{
+                    v{side}[k] = {velocity}.data[b{side} * 6 + k];
+                    p{side}[k] = {impulse};
+                }}
+            }}
+            """
+            if split_tail:
+                pair_store += f"""
+            if (b{side} >= 0) {{
+                const float inv = 1.f / schedule.degree.data[b{side}];
+                #pragma unroll
+                for (int k = 0; k < 6; ++k) {{
+                    const int i = b{side} * 6 + k;
+                    atomicAdd(&propagation_body_qd.data[i], (v{side}[k] - schedule.before.data[i]) * inv);
+                }}
+            }}
+                """
+                continue
+            store_impulse = "" if free_pairs else f"propagation_body_impulses.data[b{side} * 6 + k] = p{side}[k];"
+            pair_store += f"""
+            if (b{side} >= 0) {{
+                #pragma unroll
+                for (int k = 0; k < 6; ++k) {{
+                    propagation_body_qd.data[b{side} * 6 + k] = v{side}[k];
+                    {store_impulse}
+                }}
+            }}
+            """
+        else:
+            row_load += f"""
+                const int b{side} = __ldg(&propagation_body_{side}.data[off]);
+                float* v{side} = propagation_body_qd.data + (size_t)max(0, b{side}) * 6;
+                float* p{side} = propagation_body_impulses.data + (size_t)max(0, b{side}) * 6;
+            """
+    row_header = f"""
+            {row_loop} {{
+                const int slot = start_slot + rr;
+                if (slot >= {row_end}) break;
+                const int off = world_base + slot;
+                const int row_type = propagation_row_type.data[off];
+    """
+    clear_sibling = ""
+    radius = _propagation_friction_radius()
+    if compact_pairs:
+        # Every point starts with a normal. Only anchors have a tangent pair.
+        # Unroll the two updates together without changing their solve order.
+        anchor = (
+            "true"
+            if point_triples
+            else f"point + 2 < pair_end && propagation_row_type.data[world_base + point + 1] == {friction_type}"
+        )
+        row_header = f"""
+            for (int point = start_slot; point < pair_end;) {{
+                const bool anchor = {anchor};
+                const int normal_slot = point;
+                point += anchor ? 3 : 1;
+                #pragma unroll
+                for (int tangent = 0; tangent < 2; ++tangent) {{
+                    if (tangent && !anchor) continue;
+                    const int slot = normal_slot + tangent;
+                    const int off = world_base + slot;
+                    const int row_type = tangent ? {friction_type} : {contact_type};
+        """
+        if island_tail:
+            # An island thread works through long chains of pairs alone. It owns
+            # its pair, so the next row's operands load while this row solves:
+            # the first tangent follows its normal (slot + 1), the next point
+            # follows the tangent pair (slot + 2). Wide colors would lose
+            # occupancy to the extra registers.
+            row_header = f"""
+            float next_eff, next_rhs, next_impulse, next_w;
+            float2 next_ja[3], next_jb[3];
+            {_ahead_row_operands("world_base + start_slot", rhs_at)}
+{row_header}
+                    const float row_eff = next_eff, row_rhs = next_rhs, row_impulse = next_impulse, row_w = next_w;
+                    float2 ja[3], jb[3];
+                    #pragma unroll
+                    for (int k = 0; k < 3; ++k) {{
+                        ja[k] = next_ja[k];
+                        jb[k] = next_jb[k];
+                    }}
+                    if (slot + 1 + tangent < pair_end) {{
+                        {_ahead_row_operands("off + 1 + tangent", rhs_at)}
+                    }}
+        """
+        rest = "}"
+        skip_sibling = ""
+        clear_sibling = "propagation_impulses.data[off + 1] = 0.0f;"
+        radius = _propagation_friction_radius("slot - 1")
+    if compact_pairs and not friction_patches:
+        radius = """
+                    const int parent_idx = slot - 1;
+                    const float radius = fmaxf(propagation_row_mu.data[off] * propagation_impulses.data[off - 1], 0.f);
+        """
+        # A point's two tangents follow their sole normal. The first tangent
+        # solves both. A stale warm start must still be removed at zero load.
+        row_load = f"""
+                if (row_type == {friction_type} && propagation_impulses.data[off - 1] == 0.f &&
+                    propagation_impulses.data[off] == 0.f && propagation_impulses.data[off + 1] == 0.f) {{
+                    {skip_sibling}
+                    continue;
+                }}
+            """
+    # In dense patches neighboring lanes often disagree on which
+    # normals are loaded. Select the old impulse for inactive normals and
+    # apply zero deltas uniformly so the Jacobian loads can issue earlier.
+    skip_inactive = "if (eff_inv <= 0.0f && row_type != 2) continue;"
+    project_normal = "if (new_impulse < 0.0f) new_impulse = 0.0f;"
+    apply_delta = "delta_impulse != 0.0f"
+    if free_pairs or (compact_pairs and friction_patches):
+        skip_inactive = ""
+        project_normal += "\n                    if (eff_inv <= 0.0f) new_impulse = old_impulse;"
+        apply_delta = "true"
+    row_eff = "__ldg(&propagation_eff_mass_inv.data[off])"
+    row_rhs = rhs_term
+    row_impulse = "propagation_impulses.data[off]"
+    row_w = "regularize ? propagation_row_w.data[off] : 1.0f"
+    row_ja, row_jb = (
+        f"const float2* J2 = (const float2*)(propagation_J_{side}.data + (size_t)off * 6);" for side in "ab"
+    )
+    j_a = j_b = "__ldg(&J2[k])"
+    if compact_pairs and island_tail:
+        row_eff, row_rhs, row_impulse, row_w = "row_eff", "row_rhs", "row_impulse", "row_w"
+        row_ja = row_jb = ""
+        j_a, j_b = "ja[k]", "jb[k]"
+    unit_rows = f"""{row_header}
+                {stop_unit}
+                if (row_type == {friction_type} && global_iter < friction_start_iteration) {{
+                    propagation_impulses.data[off] = 0.0f;
+                    {clear_sibling}
+                    continue;
+                }}
+                const float eff_inv = {row_eff};
+                {skip_inactive}
+                {row_load}
+                float jv = 0.0f;
+                if (ba >= 0) {{
+                    {row_ja}
+                    const float2* v2 = (const float2*)(va);
+                    #pragma unroll
+                    for (int k = 0; k < 3; ++k) {{
+                        const float2 j = {j_a};
+                        const float2 v = v2[k];
+                        jv += j.x * v.x + j.y * v.y;
+                    }}
+                }}
+                if (bb >= 0) {{
+                    {row_jb}
+                    const float2* v2 = (const float2*)(vb);
+                    #pragma unroll
+                    for (int k = 0; k < 3; ++k) {{
+                        const float2 j = {j_b};
+                        const float2 v = v2[k];
+                        jv += j.x * v.x + j.y * v.y;
+                    }}
+                }}
+                const float residual = jv + {row_rhs};
+                const float old_impulse = {row_impulse};
+                const float w = {row_w};
+                float new_impulse = old_impulse + omega * (-residual * eff_inv * w - (1.0f - w) * old_impulse);
+                if (row_type == {contact_type}) {{
+                    {project_normal}
+                }} else if (row_type == {friction_type}) {{
+                    {radius}
+                    if (slot != parent_idx + 1) {{
+                        new_impulse = old_impulse;
+                    }} else {{
+{global_pair}                        {skip_sibling}
+                    }}
+                }}
+                const float delta_impulse = new_impulse - old_impulse;
+                propagation_impulses.data[off] = new_impulse;
+                if ({apply_delta}) {{
+                    if (ba >= 0) {{
+                        const float2* M2 = (const float2*)(propagation_MiJt_a.data + (size_t)off * 6);
+                        {row_ja}
+                        float2* qd2 = (float2*)(va);
+                        float2* pi2 = (float2*)(pa);
+                        #pragma unroll
+                        for (int k = 0; k < 3; ++k) {{
+                            const float2 mi = __ldg(&M2[k]);
+                            const float2 jj = {j_a};
+                            float2 q = qd2[k];
+                            float2 pIm = pi2[k];
+                            q.x += mi.x * delta_impulse; q.y += mi.y * delta_impulse;
+                            pIm.x += jj.x * delta_impulse; pIm.y += jj.y * delta_impulse;
+                            qd2[k] = q;
+                            pi2[k] = pIm;
+                        }}
+                    }}
+                    if (bb >= 0) {{
+                        const float2* M2 = (const float2*)(propagation_MiJt_b.data + (size_t)off * 6);
+                        {row_jb}
+                        float2* qd2 = (float2*)(vb);
+                        float2* pi2 = (float2*)(pb);
+                        #pragma unroll
+                        for (int k = 0; k < 3; ++k) {{
+                            const float2 mi = __ldg(&M2[k]);
+                            const float2 jj = {j_b};
+                            float2 q = qd2[k];
+                            float2 pIm = pi2[k];
+                            q.x += mi.x * delta_impulse; q.y += mi.y * delta_impulse;
+                            pIm.x += jj.x * delta_impulse; pIm.y += jj.y * delta_impulse;
+                            qd2[k] = q;
+                            pi2[k] = pIm;
+                        }}
+                    }}
+                }}
+            }}{rest}
+"""
+    lanes = 8 if parallel_pairs and blocks_per_world > 1 else 1
+    if lanes > 1:
+        # Keep small manifolds sequential. Long pairs otherwise serialize
+        # the entire color behind a single thread on a complex support.
+        unit_rows = f"""
+            if (pair_end - start_slot >= 64) {{
+                {_parallel_pair_rows(lanes)}
+            }} else {{
+                if (t % {lanes}) continue;
+                {unit_rows}
+            }}
+"""
+    unit_solve_body = pair_load + unit_rows + pair_store
+    unit_solve_body_staged = f"""
+            {row_loop} {{
+                const int slot = start_slot + rr;
+                if (slot >= m) break;
+                const int off = world_base + slot;
+                const int row_type = propagation_row_type.data[off];
+                if (rr > 0 && row_type != {friction_type}) break;
+                if (row_type == {friction_type} && global_iter < friction_start_iteration) {{
+                    propagation_impulses.data[off] = 0.0f;
+                    continue;
+                }}
+                const float eff_inv = __ldg(&propagation_eff_mass_inv.data[off]);
+                if (eff_inv <= 0.0f && row_type != 2) continue;
+                const int ba = __ldg(&propagation_body_a.data[off]);
+                const int bb = __ldg(&propagation_body_b.data[off]);
+                const int la = (ba >= 0) ? __ldg(&propagation_body_local_slot.data[ba]) : -1;
+                const int lb = (bb >= 0) ? __ldg(&propagation_body_local_slot.data[bb]) : -1;
+                float jv = 0.0f;
+                if (la >= 0) {{
+                    const float2* J2 = (const float2*)(propagation_J_a.data + (size_t)off * 6);
+                    #pragma unroll
+                    for (int k = 0; k < 3; ++k) {{
+                        const float2 j = __ldg(&J2[k]);
+                        jv += j.x * s_qd[la * 6 + 2 * k] + j.y * s_qd[la * 6 + 2 * k + 1];
+                    }}
+                }}
+                if (lb >= 0) {{
+                    const float2* J2 = (const float2*)(propagation_J_b.data + (size_t)off * 6);
+                    #pragma unroll
+                    for (int k = 0; k < 3; ++k) {{
+                        const float2 j = __ldg(&J2[k]);
+                        jv += j.x * s_qd[lb * 6 + 2 * k] + j.y * s_qd[lb * 6 + 2 * k + 1];
+                    }}
+                }}
+                const float residual = jv + {rhs_term};
+                const float old_impulse = propagation_impulses.data[off];
+                const float w = regularize ? propagation_row_w.data[off] : 1.0f;
+                float new_impulse = old_impulse + omega * (-residual * eff_inv * w - (1.0f - w) * old_impulse);
+                if (row_type == {contact_type}) {{
+                    if (new_impulse < 0.0f) new_impulse = 0.0f;
+                }} else if (row_type == {friction_type}) {{
+                    {_propagation_friction_radius()}
+                    if (slot != parent_idx + 1) {{
+                        new_impulse = old_impulse;
+                    }} else {{
+{staged_pair}                    }}
+                }}
+                const float delta_impulse = new_impulse - old_impulse;
+                propagation_impulses.data[off] = new_impulse;
+                if (delta_impulse != 0.0f) {{
+                    if (la >= 0) {{
+                        const float2* M2 = (const float2*)(propagation_MiJt_a.data + (size_t)off * 6);
+                        const float2* J2 = (const float2*)(propagation_J_a.data + (size_t)off * 6);
+                        #pragma unroll
+                        for (int k = 0; k < 3; ++k) {{
+                            const float2 mi = __ldg(&M2[k]);
+                            const float2 jj = __ldg(&J2[k]);
+                            s_qd[la * 6 + 2 * k] += mi.x * delta_impulse;
+                            s_qd[la * 6 + 2 * k + 1] += mi.y * delta_impulse;
+                            s_imp[la * 6 + 2 * k] += jj.x * delta_impulse;
+                            s_imp[la * 6 + 2 * k + 1] += jj.y * delta_impulse;
+                        }}
+                    }}
+                    if (lb >= 0) {{
+                        const float2* M2 = (const float2*)(propagation_MiJt_b.data + (size_t)off * 6);
+                        const float2* J2 = (const float2*)(propagation_J_b.data + (size_t)off * 6);
+                        #pragma unroll
+                        for (int k = 0; k < 3; ++k) {{
+                            const float2 mi = __ldg(&M2[k]);
+                            const float2 jj = __ldg(&J2[k]);
+                            s_qd[lb * 6 + 2 * k] += mi.x * delta_impulse;
+                            s_qd[lb * 6 + 2 * k + 1] += mi.y * delta_impulse;
+                            s_imp[lb * 6 + 2 * k] += jj.x * delta_impulse;
+                            s_imp[lb * 6 + 2 * k + 1] += jj.y * delta_impulse;
+                        }}
+                    }}
+                }}
+            }}{rest}
+"""
+
+    body = unit_solve_body_staged if use_staging else unit_solve_body
+    # Grouped colors are longest first. Spread the longest jobs over warps.
+    # Two-warp blocks handle one pass without serial overflow. Their
+    # split tail mixes colors, so keep adjacent jobs together there.
+    packed = free_pairs and B == 64
+    lane_offset = f"t + (tile % {blocks_per_world}) * {B}"
+    if packed:
+        if not split_tail:
+            lane_offset = f"(tile % {blocks_per_world}) * 2 + t / 32 + (t % 32) * {blocks_per_world * 2}"
+    elif grouped and blocks_per_world > 1 and (friction_patches or compact_pairs):
+        lane_offset = f"(tile % {blocks_per_world}) + (t / {lanes}) * {blocks_per_world}"
+    stage_prologue = ""
+    stage_epilogue = ""
+    if use_staging:
+        stage_prologue = f"""
+    __shared__ float s_qd[{MB} * 6];
+    __shared__ float s_imp[{MB} * 6];
+    const int n_bodies = propagation_body_count.data[world];
+    for (int i = t; i < n_bodies * 6; i += {B}) {{
+        const int g = propagation_body_list.data[world * {MB} + i / 6];
+        s_qd[i] = propagation_body_qd.data[g * 6 + i % 6];
+        s_imp[i] = propagation_body_impulses.data[g * 6 + i % 6];
+    }}
+    __syncthreads();
+"""
+        stage_epilogue = f"""
+    __syncthreads();
+    for (int i = t; i < n_bodies * 6; i += {B}) {{
+        const int g = propagation_body_list.data[world * {MB} + i / 6];
+        propagation_body_qd.data[g * 6 + i % 6] = s_qd[i];
+        propagation_body_impulses.data[g * 6 + i % 6] = s_imp[i];
+    }}
+"""
+
+    snippet = f"""
+#if defined(__CUDA_ARCH__)
+    const int world = tile / {blocks_per_world};
+    if (world >= world_count) return;
+    int m = propagation_constraint_count.data[world];
+    if (m > {M}) m = {M};
+    if (m == 0) return;
+    const int world_base = world * {M};
+    const int t = threadIdx.x;
+    const int off_base = world * {NE};
+    const int n_units = world_color_offsets.data[off_base + {NE} - 1];
+{stage_prologue}
+    const int first_color = {"schedule.first" if split_tail else "schedule"};
+    int seg_start = world_color_offsets.data[off_base + first_color];
+    for (int c = first_color; c < {stop_color} && seg_start < n_units; ++c) {{
+        const int seg_end = {"n_units" if split_tail else "world_color_offsets.data[off_base + c + 1]"};
+        if ({"true" if packed else f"c + 2 < {NE}"}) {{
+            // A regular color owns its endpoints. Split pairs merge their changes atomically.
+            for (int w = seg_start + {lane_offset}; w < seg_end; w += {B * blocks_per_world // lanes}) {{
+                const int start_slot = world_row_order.data[world_base + w];
+{body}
+            }}
+        }} else if (t == 0) {{
+            // Units past the color cap run in order.
+            for (int w = seg_start; w < seg_end; ++w) {{
+                const int start_slot = world_row_order.data[world_base + w];
+{body}
+            }}
+        }}
+        {"" if packed else "__syncthreads();"}
+        seg_start = seg_end;
+    }}
+{stage_epilogue}
+#endif
+"""
+
+    schedule_type = _SplitTail if split_tail else IslandColors if island_tail else int
+    if direct and not island_jobs:
+        schedule_type = wp.array[wp.vec4i]
+        snippet = f"""
+#if defined(__CUDA_ARCH__)
+    const int world_base = 0;
+    const int t = threadIdx.x;
+    for (int w = {lane_offset}; w < schedule.shape[0]; w += {B * blocks_per_world}) {{
+        const int4 job = __ldg((const int4*)schedule.data + w);
+        const int start_slot = job.x;
+        if (job.y <= start_slot) continue;
+{body}
+    }}
+#endif
+"""
+    elif island_tail:
+        if island_jobs:
+            schedule_type = _IslandJobs
+
+        def solve_jobs(lanes, rows):
+            job = (
+                """
+                const int4 job = __ldg((const int4*)schedule.jobs.data + j);
+                const int start_slot = job.x;
+                if (job.y <= start_slot) continue;"""
+                if island_jobs
+                else """
+                const int w = schedule.jobs.data[j];
+                const int start_slot = world_row_order.data[w];"""
+            )
+            return f"""
+            for (int j = start + t / {lanes}; j < abs(stop); j += {B // lanes}) {{{job}
+{rows}
+            }}
+"""
+
+        jobs = solve_jobs(1, body)
+        select = ""
+        if parallel_pairs:
+            assert grouped and friction_patches
+            # Sixteen pairs can already span sixteen colors on a common support.
+            # Use row width to distinguish heavy and light work in smaller islands.
+            select = """
+        bool large = start + 15 < schedule.ends.shape[0] &&
+            (schedule.keys.data[start] >> 32) == (schedule.keys.data[start + 15] >> 32);
+        // A shorter island can still carry wide manifolds. Sample the first
+        // pair since the matching prioritizes long jobs within each color.
+        if (!large && start + 7 < schedule.ends.shape[0] &&
+            (schedule.keys.data[start] >> 32) == (schedule.keys.data[start + 7] >> 32)) {
+            const int w = schedule.jobs.data[start];
+            const int end = w + 1 < n_units ? min(world_row_order.data[w + 1], m) : m;
+            large = end - world_row_order.data[w] >= 16;
+        }
+"""
+            parallel = solve_jobs(8, pair_load + _parallel_pair_rows(8) + pair_store)
+            jobs = f"if (large) {{{parallel}}} else {{{jobs}}}"
+
+        snippet = f"""
+#if defined(__CUDA_ARCH__)
+        const int m = min(propagation_constraint_count.data[0], {M});
+        if (m == 0 || tile >= schedule.starts.data[0]) return;
+        const int world_base = 0;
+        const int t = threadIdx.x;
+        const int n_units = world_color_offsets.data[{NE}-1];
+        int start = schedule.starts.data[tile + 1];
+{select}
+        while (true) {{
+            const int stop = schedule.ends.data[start];
+{jobs}
+            if (stop < 0) break;
+            __syncthreads();
+            start = stop;
+        }}
+#endif
+"""
+    # The coupled update falls back to the friction pair, so it follows FRICTION_PAIR_CUDA.
+    coupled = coupled_contact_cuda(friction_mode) if friction_mode != "fixed_normal" else ""
+    snippet = snippet.replace(
+        "#if defined(__CUDA_ARCH__)", "#if defined(__CUDA_ARCH__)\n" + FRICTION_PAIR_CUDA + coupled, 1
+    )
+
+    @wp.func_native(snippet)
+    def pgs_solve_propagation_colored_block_native(
+        tile: int,
+        world_count: int,
+        propagation_constraint_count: wp.array[int],
+        propagation_body_a: wp.array2d[int],
+        propagation_body_b: wp.array2d[int],
+        propagation_MiJt_a: wp.array3d[float],
+        propagation_MiJt_b: wp.array3d[float],
+        propagation_J_a: wp.array3d[float],
+        propagation_J_b: wp.array3d[float],
+        propagation_eff_mass_inv: wp.array2d[float],
+        propagation_rhs: wp.array2d[float],
+        propagation_row_w: wp.array2d[float],
+        propagation_row_type: wp.array2d[int],
+        propagation_row_parent: wp.array2d[int],
+        propagation_row_mu: wp.array2d[float],
+        propagation_torsion_first: wp.array2d[int],
+        propagation_torsion_next: wp.array2d[int],
+        propagation_torsion_row_radius: wp.array2d[float],
+        compliance_gamma: wp.array2d[float],
+        world_row_order: wp.array[int],
+        world_color_offsets: wp.array[int],
+        propagation_body_list: wp.array2d[int],
+        propagation_body_count: wp.array[int],
+        propagation_body_local_slot: wp.array[int],
+        unit_friction_setup: wp.array[float],
+        omega: float,
+        regularize: int,
+        friction_start_iteration: int,
+        global_iter: int,
+        schedule: schedule_type,
+        propagation_impulses: wp.array2d[float],
+        propagation_body_qd: wp.array2d[float],
+        propagation_body_impulses: wp.array2d[float],
+    ): ...
+
+    def pgs_solve_propagation_colored_block_template(  # pragma: no cover - compiled by wp.kernel
+        world_count: int,
+        propagation_constraint_count: wp.array[int],
+        propagation_body_a: wp.array2d[int],
+        propagation_body_b: wp.array2d[int],
+        propagation_MiJt_a: wp.array3d[float],
+        propagation_MiJt_b: wp.array3d[float],
+        propagation_J_a: wp.array3d[float],
+        propagation_J_b: wp.array3d[float],
+        propagation_eff_mass_inv: wp.array2d[float],
+        propagation_rhs: wp.array2d[float],
+        propagation_row_w: wp.array2d[float],
+        propagation_row_type: wp.array2d[int],
+        propagation_row_parent: wp.array2d[int],
+        propagation_row_mu: wp.array2d[float],
+        propagation_torsion_first: wp.array2d[int],
+        propagation_torsion_next: wp.array2d[int],
+        propagation_torsion_row_radius: wp.array2d[float],
+        compliance_gamma: wp.array2d[float],
+        world_row_order: wp.array[int],
+        world_color_offsets: wp.array[int],
+        propagation_body_list: wp.array2d[int],
+        propagation_body_count: wp.array[int],
+        propagation_body_local_slot: wp.array[int],
+        unit_friction_setup: wp.array[float],
+        omega: float,
+        regularize: int,
+        friction_start_iteration: int,
+        global_iter: int,
+        schedule: schedule_type,
+        propagation_impulses: wp.array2d[float],
+        propagation_body_qd: wp.array2d[float],
+        propagation_body_impulses: wp.array2d[float],
+    ):
+        tile, _t = wp.tid()
+        pgs_solve_propagation_colored_block_native(
+            tile,
+            world_count,
+            propagation_constraint_count,
+            propagation_body_a,
+            propagation_body_b,
+            propagation_MiJt_a,
+            propagation_MiJt_b,
+            propagation_J_a,
+            propagation_J_b,
+            propagation_eff_mass_inv,
+            propagation_rhs,
+            propagation_row_w,
+            propagation_row_type,
+            propagation_row_parent,
+            propagation_row_mu,
+            propagation_torsion_first,
+            propagation_torsion_next,
+            propagation_torsion_row_radius,
+            compliance_gamma,
+            world_row_order,
+            world_color_offsets,
+            propagation_body_list,
+            propagation_body_count,
+            propagation_body_local_slot,
+            unit_friction_setup,
+            omega,
+            regularize,
+            friction_start_iteration,
+            global_iter,
+            schedule,
+            propagation_impulses,
+            propagation_body_qd,
+            propagation_body_impulses,
+        )
+
+    stag = "sb" if use_staging else "gb"
+    name = (
+        f"pgs_solve_propagation_colored_units_{M}_{NE}_bd{B}_{stag}{MB}{'_cc' if contact_compliance else ''}"
+        f"{'_tor' if contact_torsion else ''}"
+        f"{'' if friction_mode == 'fixed_normal' else '_' + friction_mode}"
+    )
+    if blocks_per_world > 1:
+        name += f"_b{blocks_per_world}"
+    if split_tail:
+        name += "_split"
+    elif free_pairs:
+        name += "_free"
+    if island_tail:
+        name += "_islands"
+    if grouped:
+        name += "_pairs"
+        if parallel_pairs:
+            name += "_parallel"
+        if friction_patches and blocks_per_world > 1:
+            name += "_patches"
+        if compact_pairs:
+            name += "_triples" if point_triples else "_points"
+    pgs_solve_propagation_colored_block_template.__name__ = name
+    pgs_solve_propagation_colored_block_template.__qualname__ = name
+    return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
+        pgs_solve_propagation_colored_block_template
+    )
 
 @cache
 def _get_pgs_solve_propagation_colored_block_kernel(

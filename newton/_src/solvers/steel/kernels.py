@@ -13089,6 +13089,7 @@ def build_propagation_contact_rows(
     recovery_phi: wp.array[float],
     rigid_body_max_depenetration_velocity: wp.array[float],
     reuse_rows: bool,
+    canonical_pairs: bool,
     # outputs
     propagation_body_a: wp.array2d[int],
     propagation_body_b: wp.array2d[int],
@@ -13152,6 +13153,9 @@ def build_propagation_contact_rows(
         if body_b >= 0 and art_b >= 0 and articulation_response_dof_count[art_b] > 0:
             response_body_b = body_b
 
+        flipped = canonical_pairs and response_body_b >= 0 and response_body_a > response_body_b
+        if flipped:
+            response_body_a, response_body_b = response_body_b, response_body_a
         point_a_world, point_b_world = _contact_points_world(
             c, body_a, body_b, normal, contact_point0, contact_point1, contact_thickness0, contact_thickness1, body_q
         )
@@ -13231,15 +13235,16 @@ def build_propagation_contact_rows(
                 contact_friction_shared_anchor,
                 friction_patches,
             )
+            direction = wp.where(flipped, -d, d)
             if response_body_a >= 0 and unit < 0 and row < propagation_J_a.shape[1]:
-                ang_a = wp.cross(row_point_a - com_a, d)
+                ang_a = wp.cross(wp.where(flipped, row_point_b, row_point_a) - com_a, direction)
                 for k in range(3):
-                    propagation_J_a[world, row, k] = d[k]
+                    propagation_J_a[world, row, k] = direction[k]
                     propagation_J_a[world, row, 3 + k] = ang_a[k]
             if response_body_b >= 0 and unit < 0 and row < propagation_J_b.shape[1]:
-                ang_b = wp.cross(row_point_b - com_b, d)
+                ang_b = wp.cross(wp.where(flipped, row_point_a, row_point_b) - com_b, direction)
                 for k in range(3):
-                    propagation_J_b[world, row, k] = -d[k]
+                    propagation_J_b[world, row, k] = -direction[k]
                     propagation_J_b[world, row, 3 + k] = -ang_b[k]
             propagation_body_a[world, row] = response_body_a
             propagation_body_b[world, row] = response_body_b
@@ -14901,17 +14906,31 @@ def accumulate_propagation_warmstart_body_impulses_ordered(
     propagation_MiJt_b: wp.array3d[float],
     propagation_impulses: wp.array2d[float],
     propagation_max_constraints: int,
+    offsets: wp.array[int],
+    starts: wp.array[int],
+    color: int,
+    tail: bool,
     # in/out
     propagation_body_qd: wp.array2d[float],
     propagation_body_impulses: wp.array2d[float],
 ):
-    """Turn the seeded propagation impulses into body twists and pending body impulses, summed in row order.
-
-    One thread per world and twist component walks the rows; a row's bodies belong to the row's world.
-    """
+    """Sum each body's warm start in row order, parallel across disjoint units of a color."""
     world, k = wp.tid()
-    count = wp.min(propagation_constraint_count[world], propagation_max_constraints)
-    for row in range(count):
+    start = int(0)
+    end = propagation_max_constraints
+    if offsets:
+        # A single grid-colored world stores each unit's rows consecutively.
+        # The final launch walks all remaining colors and any serial overflow.
+        pair = offsets[color] + world
+        world = 0
+        total = offsets[offsets.shape[0] - 1]
+        if pair >= total or (not tail and pair >= offsets[color + 1]):
+            return
+        start = starts[pair]
+        if not tail and pair + 1 < total:
+            end = wp.min(end, starts[pair + 1])
+    end = wp.min(end, propagation_constraint_count[world])
+    for row in range(start, end):
         impulse = propagation_impulses[world, row]
         if impulse == 0.0:
             continue
@@ -14928,6 +14947,59 @@ def accumulate_propagation_warmstart_body_impulses_ordered(
                 propagation_body_impulses[bb, k] + propagation_J_b[world, row, k] * impulse
             )
 
+@wp.func
+def _split_weight(weight: float, diagonal: float, original: float):
+    # Keep the same spring equilibrium when splitting changes the solver diagonal.
+    return weight * diagonal / (weight * diagonal + (1.0 - weight) * original)
+
+
+@wp.kernel(enable_backward=False)
+def split_contact_tail(
+    first: int,
+    offsets: wp.array[int],
+    starts: wp.array[int],
+    count: wp.array[int],
+    degree: wp.array[int],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    ja: wp.array3d[float],
+    jb: wp.array3d[float],
+    cfm: float,
+    weight: float,
+    spring: wp.array[float],
+    ma: wp.array3d[float],
+    mb: wp.array3d[float],
+    eff: wp.array2d[float],
+    weights: wp.array2d[float],
+):
+    """Split a free body's mass across its tail pairs after applying the physical warm start."""
+    start = offsets[first]
+    if start >= offsets[offsets.shape[0] - 1]:
+        return
+    row = starts[start] + wp.tid()
+    if row >= count[0] or row >= eff.shape[1]:
+        return
+    d = cfm
+    a = body_a[0, row]
+    b = body_b[0, row]
+    if a >= 0:
+        for k in range(6):
+            ma[0, row, k] *= float(degree[a])
+            d += ja[0, row, k] * ma[0, row, k]
+    if b >= 0:
+        for k in range(6):
+            mb[0, row, k] *= float(degree[b])
+            d += jb[0, row, k] * mb[0, row, k]
+    if d > 0.0 and eff[0, row] > 0.0:
+        if spring or (weights.shape[1] > 1 and weights[0, row] < 1.0):
+            weight = _split_weight(weight, d, 1.0 / eff[0, row])
+            if weights[0, row] < 1.0:
+                weights[0, row] = weight
+        eff[0, row] = 1.0 / d
+    if spring:
+        # A speculative contact can close before the next collision sample.
+        spring[row] = weight
+
 
 # Coloring of the propagation contact units (solve_mode="colored").
 #
@@ -14939,6 +15011,7 @@ def accumulate_propagation_warmstart_body_impulses_ordered(
 # which uses at most 2 * degree - 1 colors; units left
 # without a color below the cap run in an ordered serial tail.
 
+PROPAGATION_GRID_MIN_ROWS = 131072
 PROPAGATION_COLOR_TAIL = 512
 """Color cap of the unit coloring; the index of the serial tail bucket."""
 
@@ -14954,6 +15027,7 @@ def collect_propagation_units(
     contact_count: wp.array[int],
     contact_path: wp.array[int],
     contact_world: wp.array[int],
+    canonical_pairs: bool,
     contact_shape0: wp.array[int],
     contact_shape1: wp.array[int],
     contact_art_a: wp.array[int],
@@ -15001,6 +15075,8 @@ def collect_propagation_units(
         if body_prescribed[body_b] != 0:
             body_b = -1
     unit_contact[base + idx] = c
+    if canonical_pairs and body_b >= 0 and body_a > body_b:
+        body_a, body_b = body_b, body_a
     unit_body_a[base + idx] = body_a
     unit_body_b[base + idx] = body_b
     unit_len[base + idx] = contact_slots_needed[c]
@@ -15013,6 +15089,7 @@ def collect_propagation_units_ordered(
     segment_start: wp.array[int],
     segment_count: int,
     contact_path: wp.array[int],
+    canonical_pairs: bool,
     contact_shape0: wp.array[int],
     contact_shape1: wp.array[int],
     contact_art_a: wp.array[int],
@@ -15064,6 +15141,8 @@ def collect_propagation_units_ordered(
         if body_prescribed[body_b] != 0:
             body_b = -1
     unit_contact[base + idx] = c
+    if canonical_pairs and body_b >= 0 and body_a > body_b:
+        body_a, body_b = body_b, body_a
     unit_body_a[base + idx] = body_a
     unit_body_b[base + idx] = body_b
     unit_len[base + idx] = contact_slots_needed[c]
