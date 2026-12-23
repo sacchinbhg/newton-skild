@@ -1027,6 +1027,27 @@ def test_dof_force_flag_refreshes_joint_damping(test, device, solve_mode="serial
     )
 
 
+def test_free_propagation_armature(test, device):
+    """Include free-body armature in the velocity predictor at construction and after notification."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for x in (0.0, 2.0):
+        body = builder.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
+    model = builder.finalize(device=device)
+    state, out = model.state(), model.state()
+    state.body_f.fill_(wp.spatial_vector(8.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+    model.joint_armature.fill_(1.0)
+    solver = SolverSteel(model, articulated_contact_response="propagation")
+    for armature in (1.0, 3.0):
+        with test.subTest(armature=armature):
+            if armature == 3.0:
+                model.joint_armature.fill_(armature)
+                solver.notify_model_changed(ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES)
+            solver.step(state, out, None, None, 0.125)
+            expected = 1.0 / (model.body_mass.numpy() + armature)
+            np.testing.assert_allclose(out.body_qd.numpy()[:, 0], expected, atol=2e-6)
+
+
 def test_dof_inertial_flag_refreshes_armature(test, device, solve_mode="serial"):
     """Fold an armature edit into the mass matrix on a JOINT_DOF_INERTIAL_PROPERTIES notify."""
     _check_joint_dof_edit_matches_fresh_solver(
@@ -1101,6 +1122,7 @@ for _name in (
     "test_assigned_joint_damping_matches_fresh_solver",
     "test_dof_force_flag_refreshes_drive_gains",
     "test_dof_force_flag_refreshes_joint_damping",
+    "test_free_propagation_armature",
     "test_dof_inertial_flag_refreshes_armature",
     "test_replaced_shape_friction_matches_fresh_solver",
     "test_assigned_shape_friction_matches_fresh_solver",
