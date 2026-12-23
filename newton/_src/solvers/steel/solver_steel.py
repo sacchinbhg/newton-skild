@@ -14274,6 +14274,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                 f"{contacts.rigid_contact_max} slots, but solver scratch was allocated for "
                 f"{self._max_contacts_alloc}. Set model.rigid_contact_max before constructing the solver."
             )
+        if self._contact_hertz is not None:
+            self._contact_beta, self._contact_w = _frequency_weights(
+                self._contact_hertz,
+                dt / self._substeps / self._temporal_steps,
+                self._iterations // self._temporal_steps,
+                # Intermediate temporal sweeps see no velocity-only relaxation.
+                self._velocity_iterations if self._temporal_steps == 1 else 0,
+                self._contact_damping_ratio,
+                self._substeps * self._temporal_steps,
+            )
         if self._collision_pipeline is not None:
             frequency = self._resolved_collision_frequency_type(SolverBase.CollisionSlot.RIGID)
             if frequency == SolverBase.CollisionFrequencyType.PRE_INIT:
@@ -14311,16 +14321,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             else None
         )
         try:
-            if self._contact_hertz is not None:
-                self._contact_beta, self._contact_w = _frequency_weights(
-                    self._contact_hertz,
-                    dt / self._substeps / self._temporal_steps,
-                    self._iterations // self._temporal_steps,
-                    # Intermediate temporal sweeps see no velocity-only relaxation.
-                    self._velocity_iterations if self._temporal_steps == 1 else 0,
-                    self._contact_damping_ratio,
-                    self._substeps * self._temporal_steps,
-                )
             if self._substeps == 1:
                 self._advance(state_in, state_out, control, contacts, dt, body_parent_f)
             else:
