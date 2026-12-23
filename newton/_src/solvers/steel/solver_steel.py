@@ -2681,9 +2681,11 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     - On a CPU device both solve modes run world-serial portable kernels (``"colored"``
       sweeps in serial order). Features with only CUDA rows (contact compliance, a
-      ``friction_mode`` other than ``"fixed_normal"``, joint friction and ``nesterov_momentum``) raise
-      :class:`NotImplementedError` there, as does sleeping with ``solve_mode="colored"``;
-      contact torsion raises :class:`ValueError`.
+      ``friction_mode`` other than ``"fixed_normal"`` and joint friction) raise
+      :class:`NotImplementedError` there, as do ``nesterov_momentum=True`` with
+      ``row_schedule="phased"``, the propagation response or mimic-star worlds, and sleeping with
+      ``solve_mode="colored"``; contact torsion raises :class:`ValueError`. On CPU,
+      ``nesterov_momentum`` is off by default and runs only when set to ``True``.
     - Mimic relationships across articulations or on joints whose position and velocity
       coordinates differ (BALL, FREE, DISTANCE), loop-closing joints of other types, and
       loop closures between two dynamic articulations raise
@@ -4256,8 +4258,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 their own momentum step at each tree propagation instead, which holds a tied cable's grips;
                 the generalized and free-body rows keep this one. ``None`` enables it on CUDA outside temporal iterations, and on
                 rod models only that propagation-row step (Nesterov on their generalized rows lowered no arm
-                task's budget). ``True`` enables both on rod models, ``False`` neither. CPU uses plain sweeps, so at a fixed iteration count the
-                device defaults can produce different trajectories. Pass ``False`` for plain Gauss-Seidel
+                task's budget). ``True`` enables both on rod models, ``False`` neither. CPU runs plain sweeps
+                by default, so at a fixed iteration count the device defaults can produce different trajectories;
+                ``True`` on CPU runs the same momentum as CUDA (to float32 round-off) where the sweeps of a solve
+                run in one launch, and raises ``NotImplementedError`` for ``row_schedule="phased"``, the
+                propagation response and mimic-star worlds. Pass ``False`` for plain Gauss-Seidel
                 sweeps on CUDA. With the experimental sparse direct closure solve's contact rows
                 (``closure_direct_factor="sparse"`` with ``closure_direct_contacts="elim"`` or ``"sweep"``)
                 it defaults to disabled; ``True`` applies it to their sweep. Construction-only.
@@ -13060,6 +13065,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._cpu_mf_meta_rhs = None
         self._cpu_mf_gs_v = None
+        self._cpu_mf_gs_momentum = None
         self._mf_gs_row_phases = False
         self._split_momentum = None
         self._split_momentum_rods = False
@@ -13237,6 +13243,19 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._cpu_mf_gs_v = wp.zeros(
                     (self._world_count, self._max_world_dofs), dtype=float, device=model.device
                 )
+                # The twin's Nesterov history: [previous dense][previous free][lookahead dense][lookahead free]
+                # [previous velocity][velocity before limits][entry dense impulses].
+                if self._nesterov_momentum:
+                    if split_momentum or self._symmetric_momentum:
+                        raise NotImplementedError(
+                            "SolverSteel on CPU supports nesterov_momentum=True only for sweeps that run whole in one "
+                            "launch; the split momentum of row_schedule='phased' and propagation solves and the "
+                            "alternating sweeps of mimic-star worlds require CUDA."
+                        )
+                    width = 3 * self._impulses.shape[1] + 2 * self._mf_impulses.shape[1] + 2 * self._max_world_dofs
+                    self._cpu_mf_gs_momentum = wp.zeros((self._world_count, width), dtype=float, device=model.device)
+                else:
+                    self._cpu_mf_gs_momentum = wp.zeros((1, 1), dtype=float, device=model.device)
             elif row_phases:
                 # One kernel per row phase the schedule launches, each with its phase compiled in.
                 has_internal_rows, has_velocity_limits = self._internal_row_phases()
@@ -13257,6 +13276,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._pgs_solve_mf_gs_kernel = next(iter(self._pgs_solve_mf_gs_kernels.values()))
             self._init_local_solve_kernels(device_arch, mf_rows)
         if self._nesterov_momentum and self._propagation_active and self._split_momentum is None:
+            if not model.device.is_cuda:
+                raise NotImplementedError(
+                    "SolverSteel on CPU supports nesterov_momentum=True only for sweeps that run whole in one launch; "
+                    "the split momentum of propagation solves requires CUDA."
+                )
             # Without generalized rows (every articulation a rod tree) the row setup above does not run; the
             # propagation sweep still carries Nesterov's history across its launches.
             self._setup_split_momentum(model)
@@ -23198,8 +23222,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                 int(friction_start_iteration),
                 int(iteration_offset),
                 int(self._contact_patch_jacobi),
+                int(self._nesterov_momentum),
+                int(self._momentum_patch_anchors),
+                int(
+                    self._max_world_dofs > _MOMENTUM_WARP_WIDTH
+                    and self._articulation_constraint_max > _MOMENTUM_WARP_WIDTH
+                ),
             ],
-            outputs=[self._impulses, self._mf_impulses, self._cpu_mf_gs_v, self._v_out],
+            outputs=[self._impulses, self._mf_impulses, self._cpu_mf_gs_v, self._v_out, self._cpu_mf_gs_momentum],
             device=self.model.device,
         )
 
