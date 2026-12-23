@@ -63,6 +63,7 @@ from .kernels import (
     contact_restitution_fires,
     contact_row_points,
     mixed_contact_restitution,
+    surface_contact_target,
 )
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
@@ -223,6 +224,9 @@ class ContactGeometry:
     path: wp.array[int]
     art_a: wp.array[int]
     art_b: wp.array[int]
+    # ``Contacts.rigid_contact_surface_velocity`` (may be null) and ``contact_surface_normal_velocity``.
+    surface_velocity: wp.array[wp.vec3]
+    surface_normal_velocity: int
 
 
 @wp.struct
@@ -357,6 +361,14 @@ def classify_time_of_impact_contacts(
         timed = False
     if not resp_b and _moving_body(body_b, art_b, body_v_s):
         timed = False
+    # The normal row's target: the surface's normal velocity with contact_surface_normal_velocity, else zero.
+    normal_target = float(0.0)
+    if geo.surface_normal_velocity != 0:
+        normal_target = surface_contact_target(geo.surface_velocity, c, normal)
+    # A surface moving along the normal is not ground either: the law assumes a still surface, so the contact
+    # keeps the default law, whose row targets and rebounds the surface velocity.
+    if normal_target != 0.0:
+        timed = False
     split = False
     alpha = float(0.0)
     if timed:
@@ -385,6 +397,7 @@ def classify_time_of_impact_contacts(
             bodies.origin,
             body_v_s,
             restitution_velocity_threshold,
+            normal_target,
         )
         fires = rebound > 0.0 and contact_restitution_fires(phi, u_free, dt)
         ground = not resp_a or not resp_b

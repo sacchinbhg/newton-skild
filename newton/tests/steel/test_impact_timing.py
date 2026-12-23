@@ -827,6 +827,94 @@ def test_time_of_impact_extent_follows_model_notifications(test, device):
         built = fresh
 
 
+def test_time_of_impact_rejects_temporal_iterations(test, device):
+    """Raise at construction instead of silently leaving every impact on the default law."""
+    model = _drop_worlds(device, [1.0e-3], 0.5, 0.0)
+    options = {"articulated_contact_response": "propagation", "contact_hertz": 20.0, "temporal_iterations": True}
+    # Non-vacuity: the same options construct without the timing.
+    newton.solvers.SolverSteel(model, **options)
+    with test.assertRaisesRegex(ValueError, "restitution_time_of_impact=True does not support temporal_iterations"):
+        newton.solvers.SolverSteel(model, restitution_time_of_impact=True, **options)
+
+
+def test_time_of_impact_with_substeps_times_each_substep(test, device):
+    """Time an impact inside either substep as two plain steps of ``dt / 2`` time it, under gravity."""
+    dt, speed, restitution = 2.0e-3, 3.0, 0.5
+    # Impacts in the first and in the second substep.
+    fractions = np.array([0.05, 0.2, 0.4, 0.6, 0.8, 0.95])
+    model = _drop_worlds(device, fractions * speed * dt, restitution, GRAVITY)
+    joint_qd = np.zeros(6 * len(fractions))
+    joint_qd[2::6] = -speed
+    ends = {}
+    for timed in (False, True):
+        for substeps, step_dt, steps in ((2, dt, 1), (1, 0.5 * dt, 2)):
+            _start, end, count = _run(model, joint_qd, timed, step_dt, steps=steps, run_to_run=True, substeps=substeps)
+            test.assertEqual(count, len(fractions))
+            ends[timed, substeps] = (end.body_q.numpy()[:, 2] - RADIUS, end.body_qd.numpy()[:, 2])
+    for timed in (False, True):
+        for k in range(2):
+            np.testing.assert_allclose(ends[timed, 2][k], ends[timed, 1][k], atol=1.0e-7, err_msg=f"timed={timed}")
+    # The half-step law of the substep that holds the impact; a second-substep impact starts from the
+    # first substep's free drift.
+    half = 0.5 * dt
+    expected = []
+    for phi in fractions * speed * dt:
+        u0 = -speed
+        if phi + half * (u0 - GRAVITY * half) > 0.0:
+            next_phi, u0 = phi + half * (u0 - GRAVITY * half), u0 - GRAVITY * half
+            _t, _rebound, gap = _timed_impact(next_phi, u0, u0 - GRAVITY * half, restitution, half)
+        else:
+            _t, rebound, gap = _timed_impact(phi, u0, u0 - GRAVITY * half, restitution, half)
+            gap += half * (rebound - GRAVITY * half)
+        expected.append(gap)
+    np.testing.assert_allclose(ends[True, 2][0], expected, atol=2.0e-8)
+    # Non-vacuity: the default law ends farther out.
+    test.assertTrue(np.all(ends[False, 2][0] - ends[True, 2][0] > 1.0e-5))
+
+
+def _surface_impact(device, phi, speed, surface_velocity, timed):
+    """Step a sphere closing on the ground at ``speed`` from gap ``phi`` with a caller-filled surface velocity."""
+    model = _drop_worlds(device, [phi], 0.5, 0.0)
+    mode = wp.DeterministicMode.RUN_TO_RUN
+    solver = _solver(model, timed, deterministic=mode, contact_surface_normal_velocity=True)
+    state_0, state_1 = model.state(), model.state()
+    state_0.joint_qd.assign(np.array([0.0, 0.0, -speed, 0.0, 0.0, 0.0], dtype=np.float32))
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=mode)
+    contacts = pipeline.contacts()
+    pipeline.collide(state_0, contacts)
+    test_count = int(contacts.rigid_contact_count.numpy()[0])
+    contacts.rigid_contact_surface_velocity = wp.full(
+        contacts.rigid_contact_max, wp.vec3(*surface_velocity), device=device
+    )
+    solver.step(state_0, state_1, model.control(), contacts, 1.0e-3)
+    return state_1.body_q.numpy()[0, 2] - RADIUS, state_1.body_qd.numpy()[0, 2], test_count
+
+
+def test_time_of_impact_leaves_impacts_on_normally_moving_surfaces_on_the_default_law(test, device):
+    """Keep an impact on a surface moving along its normal on the default law, which rebounds from that surface.
+
+    A tangential surface velocity (a conveyor) leaves the normal law and the timing as on a still surface.
+    """
+    dt, speed, restitution = 1.0e-3, 2.0, 0.5
+    phi = 0.4 * speed * dt
+    for surface in (-0.5, 0.5):
+        ends = {timed: _surface_impact(device, phi, speed, (0.0, 0.0, surface), timed) for timed in (False, True)}
+        test.assertEqual(ends[True][2], 1)
+        test.assertEqual(ends[True][:2], ends[False][:2], f"surface={surface}")
+        # The ground is shape 0, so the surface moves at -s along +z and the ball closes on it at s - speed:
+        # it leaves at -s + e (speed - s).
+        test.assertAlmostEqual(float(ends[True][1]), -surface + restitution * (speed - surface), delta=1.0e-4)
+    for surface in ((0.0, 0.0, 0.0), (0.5, 0.0, 0.0)):
+        gap, velocity, count = _surface_impact(device, phi, speed, surface, True)
+        default_gap = _surface_impact(device, phi, speed, surface, False)[0]
+        test.assertEqual(count, 1)
+        # Timed: free flight to the surface, then the rebound, as on a still surface.
+        test.assertAlmostEqual(float(gap), restitution * (speed * dt - phi), delta=2.0e-8, msg=str(surface))
+        test.assertAlmostEqual(float(velocity), restitution * speed, delta=1.0e-5, msg=str(surface))
+        test.assertGreater(float(default_gap - gap), 1.0e-4, str(surface))
+
+
 class TestSteelImpactTiming(unittest.TestCase):
     pass
 
@@ -849,6 +937,9 @@ for _fn in (
     test_time_of_impact_guard_follows_a_shape_moved_after_construction,
     test_time_of_impact_guard_follows_a_shape_grown_after_construction,
     test_time_of_impact_extent_follows_model_notifications,
+    test_time_of_impact_rejects_temporal_iterations,
+    test_time_of_impact_with_substeps_times_each_substep,
+    test_time_of_impact_leaves_impacts_on_normally_moving_surfaces_on_the_default_law,
 ):
     add_function_test(TestSteelImpactTiming, _fn.__name__, _fn, devices=get_test_devices())
 add_function_test(

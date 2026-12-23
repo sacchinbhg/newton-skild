@@ -3896,6 +3896,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ball bouncing under gravity stays on the integrator's own free-flight parabola. Without
                 forces the rebound velocity is unchanged. The position shift conserves a pair's momentum.
                 Resting, pressed, sliding, articulated and multi-partner contacts keep the default law.
+                A contact whose surface moves along its normal (a kinematic or prescribed body, or a
+                ``Contacts.rigid_contact_surface_velocity`` with a normal component when
+                ``contact_surface_normal_velocity=True``) also keeps the default law, which rebounds from
+                the moving surface; a tangential surface velocity does not stop the timing. With
+                ``substeps > 1`` each substep times its own impacts over its own ``dt / substeps``.
+                ``temporal_iterations=True`` raises :class:`ValueError`, and ``differentiable=True``, rod
+                materials, rigid-body velocity limits and ``velocity_terms_theta`` raise
+                :class:`NotImplementedError`. Contacts routed to the propagation rows (for example free
+                bodies with ``articulated_contact_response="propagation"``) are not timed.
                 This is not continuous collision detection: it times the step's contacts and finds no
                 contact of its own. Default ``False``.
             contact_speculative_scale: Fraction of a positive contact gap that the contact
@@ -15118,6 +15127,14 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise NotImplementedError("restitution_time_of_impact=True does not support rigid-body velocity limits")
         if self._ivt_buffers is not None:
             raise NotImplementedError("restitution_time_of_impact=True does not support velocity_terms_theta")
+        if self._temporal_iterations:
+            # Temporal iterations advance the contact gaps sweep by sweep on the propagation rows, where no impact
+            # is timed; the option would silently do nothing.
+            raise ValueError(
+                "restitution_time_of_impact=True does not support temporal_iterations=True: temporal iterations "
+                "advance contact gaps within the step themselves and route every contact to the propagation rows, "
+                "where no impact is timed"
+            )
         # Without restitution no contact rebounds, so no impact is ever timed.
         if not self._enable_restitution:
             return
@@ -15174,6 +15191,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         geo.path = self._contact_path
         geo.art_a = self._contact_art_a
         geo.art_b = self._contact_art_b
+        geo.surface_velocity = contacts.rigid_contact_surface_velocity
+        geo.surface_normal_velocity = int(self._contact_surface_normal_velocity)
         return geo, self._time_of_impact_bodies(), model.shape_body, state_in.body_q
 
     def _time_of_impact_bodies(self):
