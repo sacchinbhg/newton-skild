@@ -738,50 +738,148 @@ def test_world_source_under_graph_capture(test, device):
         with test.assertRaisesRegex(RuntimeError, "device array"):
             sim.solver.restore_step_history(history, world_source=source)
 
-
-def test_world_source_restores_contact_history_of_selected_worlds(test, device):
-    """Restoring one world's saved history with contacts replays it while the other worlds continue undisturbed."""
-    model = _contact_scene(device, BRANCH_WORLDS)
-    rows = _state_rows(model)
-    options, pipeline_options, _scene = CONTACT_CONFIGS["sticky_report"]
-    targets = [SOURCE_TARGET, OTHER_TARGET, SOURCE_TARGET, OTHER_TARGET]
-    original = _Sim(model, options, pipeline_options)
-    _set_arm_targets(original, targets)
-    original.run(20)
-    replayed = _outputs(original, 6)
-
+    # Under the rotating color order, a captured restore that sends a world back to another color step writes
+    # nothing; one that keeps every world runs eagerly.
+    options, pipeline_options, _scene = CONTACT_CONFIGS["colored_propagation"]
     sim = _Sim(model, options, pipeline_options)
-    _set_arm_targets(sim, targets)
     sim.run(20)
     history = sim.solver.step_history(sim.pipeline)
     sim.solver.save_step_history(history, state=sim.state_in)
-    saved = _read_state(sim.state_in)
     sim.run(5)
+    keep = wp.full(BRANCH_WORLDS, -1, dtype=wp.int32, device=device)
+    sim.solver.restore_step_history(history, state=sim.state_in, world_source=keep)
     live = sim.solver.step_history(sim.pipeline)
     sim.solver.save_step_history(live, state=sim.state_in)
     continued = sim.save_state()
     following = _outputs(sim, 6)
+    sim.load_state(continued)
+    sim.solver.restore_step_history(live, state=sim.state_in)
+    source = wp.array([-1, 1, -1, -1], dtype=wp.int32, device=device)
+    with wp.ScopedCapture(device=device) as scoped:
+        sim.solver.restore_step_history(history, state=sim.state_in, world_source=source)
+    wp.capture_launch(scoped.graph)
+    for want, got in zip(following, _outputs(sim, 6), strict=True):
+        for name, values in got.items():
+            np.testing.assert_array_equal(values, want[name])
 
-    # Back to the continued point, then world 1 alone goes back to the first save.
-    for selection in ("world_source", "world_mask"):
+
+def _restore_world_one(sim, history, selection, device):
+    """Restore world 1 alone from ``history``, selecting it with ``world_source`` or ``world_mask``."""
+    if selection == "world_source":
+        source = wp.array([-1, 1, -1, -1], dtype=wp.int32, device=device)
+        sim.solver.restore_step_history(history, state=sim.state_in, world_source=source)
+    else:
+        mask = wp.array([False, True, False, False, False], dtype=wp.bool, device=device)
+        sim.solver.restore_step_history(history, state=sim.state_in, world_mask=mask)
+
+
+def test_world_source_restores_contact_history_of_selected_worlds(test, device):
+    """Restoring one world's saved history with contacts replays it while the other worlds continue undisturbed.
+
+    The rotating color order walks every world's colors by one shared color step, so there a restore that sends a
+    world back in time raises and writes nothing; a restore whose saved and live color steps agree replays exactly.
+    The colored row solve, and with it the color step, needs CUDA; on CPU every order replays.
+    """
+    model = _contact_scene(device, BRANCH_WORLDS)
+    rows = _state_rows(model)
+    colored = CONTACT_CONFIGS["colored_propagation"]
+    configs = {
+        "sticky_report": CONTACT_CONFIGS["sticky_report"],
+        "colored_rotating": colored,
+        "colored_contact": ({**colored[0], "propagation_color_order": "contact"}, *colored[1:]),
+    }
+    targets = [SOURCE_TARGET, OTHER_TARGET, SOURCE_TARGET, OTHER_TARGET]
+    for config_name, (options, pipeline_options, _scene) in configs.items():
+        original = _Sim(model, options, pipeline_options)
+        _set_arm_targets(original, targets)
+        original.run(20)
+        replayed = _outputs(original, 6)
+
+        sim = _Sim(model, options, pipeline_options)
+        _set_arm_targets(sim, targets)
+        sim.run(20)
+        history = sim.solver.step_history(sim.pipeline)
+        sim.solver.save_step_history(history, state=sim.state_in)
+        saved = _read_state(sim.state_in)
+        sim.run(5)
+        live = sim.solver.step_history(sim.pipeline)
+        sim.solver.save_step_history(live, state=sim.state_in)
+        continued = sim.save_state()
+        following = _outputs(sim, 6)
+        shared_walk = (
+            options.get("propagation_color_order") == "rotating" and "propagation.color_step" in history.buffer_names
+        )
+
+        # Back to the continued point, then world 1 alone goes back to the first save.
+        for selection in ("world_source", "world_mask"):
+            with test.subTest(config_name, selection=selection):
+                sim.load_state(continued)
+                sim.solver.restore_step_history(live, state=sim.state_in)
+                for name, array in _state_arrays(sim.state_in).items():
+                    merged = array.numpy()
+                    merged[rows[name] == 1] = saved[name][rows[name] == 1]
+                    array.assign(merged)
+                if shared_walk:
+                    with test.assertRaisesRegex(ValueError, "rotating"):
+                        _restore_world_one(sim, history, selection, device)
+                    # Nothing was restored: the continued run goes on as before.
+                    sim.load_state(continued)
+                    for want, got in zip(following, _outputs(sim, 6), strict=True):
+                        for name, values in got.items():
+                            np.testing.assert_array_equal(values, want[name])
+                    continue
+                _restore_world_one(sim, history, selection, device)
+                for own, other, current in zip(replayed, following, _outputs(sim, 6), strict=True):
+                    for name, values in current.items():
+                        selected = rows[name] == 1
+                        np.testing.assert_array_equal(values[selected], own[name][selected])
+                        np.testing.assert_array_equal(values[~selected], other[name][~selected])
+
+            # Saved and live color steps agree right after a save, so a per-world restore of it replays exactly.
+            with test.subTest(config_name, selection=selection, after_save=True):
+                sim.load_state(continued)
+                sim.solver.restore_step_history(live, state=sim.state_in)
+                _restore_world_one(sim, live, selection, device)
+                for want, got in zip(following, _outputs(sim, 6), strict=True):
+                    for name, values in got.items():
+                        np.testing.assert_array_equal(values, want[name])
+
+
+def test_rotating_color_step_refusal_writes_nothing(test, device):
+    """A per-world restore refused for its color step leaves the states and every carried buffer untouched.
+
+    Several selected worlds go back to the saved color step at once, with ``world_source`` and with ``world_mask``.
+    """
+    model = _contact_scene(device, BRANCH_WORLDS)
+    options, pipeline_options, _scene = CONTACT_CONFIGS["colored_propagation"]
+    sim = _Sim(model, options, pipeline_options)
+    sim.run(20)
+    history = sim.solver.step_history(sim.pipeline)
+    sim.solver.save_step_history(history, state=sim.state_in)
+    test.assertIn("propagation.color_step", history.buffer_names)
+    sim.run(5)
+    probe = sim.solver.step_history(sim.pipeline)
+
+    def snapshot():
+        sim.solver.save_step_history(probe, state=sim.state_in)
+        carried = {name: probe._field(name).storage.numpy().copy() for name in probe.buffer_names}
+        return carried, [_read_state(state) for state in sim.states]
+
+    selections = {
+        "world_source": {"world_source": wp.array([0, 1, -1, 3], dtype=wp.int32, device=device)},
+        "world_mask": {"world_mask": wp.array([True, True, False, True, False], dtype=wp.bool, device=device)},
+    }
+    for selection, kwargs in selections.items():
         with test.subTest(selection):
-            sim.load_state(continued)
-            sim.solver.restore_step_history(live, state=sim.state_in)
-            for name, array in _state_arrays(sim.state_in).items():
-                merged = array.numpy()
-                merged[rows[name] == 1] = saved[name][rows[name] == 1]
-                array.assign(merged)
-            if selection == "world_source":
-                source = wp.array([-1, 1, -1, -1], dtype=wp.int32, device=device)
-                sim.solver.restore_step_history(history, state=sim.state_in, world_source=source)
-            else:
-                mask = wp.array([False, True, False, False, False], dtype=wp.bool, device=device)
-                sim.solver.restore_step_history(history, state=sim.state_in, world_mask=mask)
-            for own, other, current in zip(replayed, following, _outputs(sim, 6), strict=True):
-                for name, values in current.items():
-                    selected = rows[name] == 1
-                    np.testing.assert_array_equal(values[selected], own[name][selected])
-                    np.testing.assert_array_equal(values[~selected], other[name][~selected])
+            before_carried, before_states = snapshot()
+            with test.assertRaisesRegex(ValueError, "rotating"):
+                sim.solver.restore_step_history(history, state=sim.state_in, **kwargs)
+            after_carried, after_states = snapshot()
+            for name, values in before_carried.items():
+                np.testing.assert_array_equal(after_carried[name], values, err_msg=name)
+            for before, after in zip(before_states, after_states, strict=True):
+                for name, values in before.items():
+                    np.testing.assert_array_equal(after[name], values, err_msg=name)
 
 
 def test_world_source_rejects_unsplittable_history(test, device):
@@ -1209,12 +1307,13 @@ class TestSteelStepHistory(unittest.TestCase):
     pass
 
 
-# Graph capture, virtual memory, carried kinematics and cables need CUDA.
+# Graph capture, virtual memory, carried kinematics, cables and the colored row solve need CUDA.
 for _fn in (
     test_restore_replays_articulated_scenes,
     test_restore_replays_virtual_memory_patches,
     test_restore_replays_under_graph_capture,
     test_world_source_under_graph_capture,
+    test_rotating_color_step_refusal_writes_nothing,
     test_restore_carries_kinematics_into_either_state,
     test_capture_rejects_host_buffer_parity,
 ):

@@ -12,8 +12,9 @@ to the target's, sorted by key. A source world's rows keep their relative order 
 step sees the same rows in the same order as the source's next step would.
 
 Every step runs on the device from the ``world_source`` array, so the restore can be captured once its work
-buffers exist. A merge that does not fit (past the contact capacity, or saved and live frames of different contact
-buffers) writes nothing and flags ``status``.
+buffers exist. A merge that does not fit (past the contact capacity, saved and live frames of different contact
+buffers, or under ``propagation_color_order="rotating"`` saved and live color steps that differ) writes nothing and
+flags ``status``.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ _SENTINEL_HOST = 0x7FFFFFFFFFFFFFFF
 MERGE_OK = 0
 MERGE_OVERFLOW = 1
 MERGE_OTHER_CONTACTS = 2
+MERGE_OTHER_COLOR_STEP = 3
 
 # Tags of the live frame; the merged frame takes its place, so they stay.
 _LIVE_TAGS = frozenset(
@@ -196,6 +198,19 @@ class WorldMerge:
             dim=layout.world_count,
             inputs=[source, layout.world_count],
             outputs=[self.source],
+            device=self.device,
+        )
+
+    def check_color_step(self, saved: wp.array, live: wp.array) -> None:
+        """Write nothing if a world takes saved history while the saved and live color steps differ.
+
+        The color step sets every world's color walk, so a restored world could not replay its saved steps.
+        """
+        wp.launch(
+            _check_same_color_step,
+            dim=self.layout.world_count,
+            inputs=[saved, live, self.source],
+            outputs=[self.status],
             device=self.device,
         )
 
@@ -600,6 +615,16 @@ def _publish_token(target: int, status: wp.array[wp.int32], token: wp.array[wp.i
 def _check_same_stream(saved: wp.array[wp.int32], live: wp.array[wp.int32], status: wp.array[wp.int32]):
     if saved[0] != 0 and live[0] != 0 and saved[0] != live[0]:
         status[1] = MERGE_OTHER_CONTACTS
+
+
+@wp.kernel(enable_backward=False)
+def _check_same_color_step(
+    saved: wp.array[wp.int32], live: wp.array[wp.int32], source: wp.array[wp.int32], status: wp.array[wp.int32]
+):
+    """Flag a restore that sends a world back to a saved color step other than the live one."""
+    if source[wp.tid()] >= 0 and saved[0] != live[0]:
+        # Every selected world may flag at once; the atomic store keeps the write race-free.
+        wp.atomic_max(status, 1, MERGE_OTHER_COLOR_STEP)
 
 
 @wp.kernel(enable_backward=False)

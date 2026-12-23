@@ -16,7 +16,13 @@ import warp as wp
 from ...core.reset import reset_world_selected
 from .friction_patches import _CARRIED_HISTORY_FIELDS, WARP_DETERMINISM_OFF
 from .kernels import publish_fk_id_source
-from .step_history_worlds import MERGE_OTHER_CONTACTS, MERGE_OVERFLOW, WorldLayout, WorldMerge
+from .step_history_worlds import (
+    MERGE_OTHER_COLOR_STEP,
+    MERGE_OTHER_CONTACTS,
+    MERGE_OVERFLOW,
+    WorldLayout,
+    WorldMerge,
+)
 
 if TYPE_CHECKING:
     from ...sim.collide import CollisionPipeline
@@ -318,6 +324,12 @@ class StepHistory:
                 return
             device_source = wp.array(host.astype(np.int32), dtype=wp.int32, device=model.device)
         merge = WorldMerge(self, solver, layout, device_source)
+        color_step = None
+        if solver._propagation_color_order == "rotating" and "propagation.color_step" in self.buffer_names:
+            # The color step sets every world's color walk, so a world sent back in time replays only while the
+            # saved and live steps agree; the other worlds keep the live one.
+            color_step = self._field("propagation.color_step")
+            merge.check_color_step(color_step.storage, color_step.live(solver))
         contact = [field for field in self._fields if field.rows == _ROWS_CONTACT]
         if contact:
             merge.build_contacts()
@@ -344,6 +356,13 @@ class StepHistory:
                 raise ValueError(
                     "restore_step_history with world_source needs the saved and live contact history of the same "
                     "Contacts buffer; nothing was restored."
+                )
+            if status[1] == MERGE_OTHER_COLOR_STEP:
+                raise ValueError(
+                    "With propagation_color_order='rotating', a per-world restore needs the saved color step "
+                    f"({int(color_step.storage.numpy()[0])}) to equal the live one "
+                    f"({int(color_step.live(solver).numpy()[0])}), as right after the save: it sets every world's "
+                    "color walk. Restore every world instead; nothing was restored."
                 )
         solver._coupling_history_snapshot_pending = False
         solver._coupling_history_restore_pending = False
@@ -690,6 +709,8 @@ def _row_worlds(solver: SolverSteel, fields: list[_Field]) -> list[wp.array | No
 
 
 # Shared buffers that hold one solver-wide value rather than per-world data; a per-world restore keeps them live.
+# Under propagation_color_order="rotating" the color step sets every world's color walk, so a per-world restore
+# requires the saved and live values to agree.
 _SOLVER_WIDE_BUFFERS = frozenset({"propagation.color_step"})
 
 

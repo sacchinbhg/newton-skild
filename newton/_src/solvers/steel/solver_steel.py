@@ -6995,7 +6995,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 a masked restore requires a history without them (see
                 :attr:`StepHistory.world_maskable <newton.solvers.SolverSteel.StepHistory.world_maskable>`).
                 Contact history is merged per world as with ``world_source``; such a restore reads the mask
-                on the host, cannot be captured, and cannot select the global entry.
+                on the host, cannot be captured, and cannot select the global entry. Under
+                ``propagation_color_order="rotating"`` it needs equal saved and live color steps, as with
+                ``world_source``.
             contacts: The contact buffer the next steps will use. When given, raise :class:`ValueError`
                 if the saved warm-start, sleep or matching history refers to another buffer; a history
                 saved before any contact pass refers to none. Reads the history back from the device, so
@@ -7021,8 +7023,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 of different layouts, make the restore check the pairing on the host. With worlds of one
                 layout and an ``int32`` device array, the restore runs on the device and can be captured once
                 an eager restore of this history has allocated its work buffers; a captured merge that does
-                not fit restores nothing. Graphs of the steps captured before a restore stay valid.
-                Exclusive with ``world_mask``.
+                not fit restores nothing. Under ``propagation_color_order="rotating"`` one color step sets
+                the color walk of every world, so a restore that selects any world needs the saved color step
+                to equal the live one, as right after the save or a full restore of this history; otherwise
+                it raises :class:`ValueError` and restores nothing (a captured one restores nothing). Graphs
+                of the steps captured before a restore stay valid. Exclusive with ``world_mask``.
 
         .. experimental::
         """
