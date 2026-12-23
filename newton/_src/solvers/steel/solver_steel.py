@@ -290,9 +290,11 @@ from .kernels import (
     local_solve_launch_gate,
     map_contact_slots,
     map_propagation_contact_units,
+    mark_drive_blocking_contacts,
     mark_propagation_bodies,
     mask_passive_spring_stiffness,
     max_propagation_articulation_activity,
+    measure_augmented_drive_constraint_force,
     offset64,
     place_propagation_ring_overflow,
     populate_connect_J_for_size,
@@ -343,6 +345,7 @@ from .kernels import (
     scatter_augmented_drive_dof_K,
     scatter_qdd_from_groups,
     select_shared_model_sources,
+    share_drive_blocking_through_mimics,
     snapshot_contact_warmstart,
     snapshot_dense_contact_row_start,
     snapshot_propagation_cache_qd_base,
@@ -4518,6 +4521,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         if drive_effort_saturation == "total" and drive_mode == "augmented" and self._update_mass_matrix_interval != 1:
             raise ValueError("drive_effort_saturation='total' requires update_mass_matrix_interval=1")
         self._drive_effort_saturation = drive_effort_saturation
+        markers = self._kernel_overrides.get("drive_blocking_markers", ())
+        if callable(markers):
+            markers = (markers,)
+        self._drive_blocking_markers = tuple(markers)
         self._drive_saturation_active = False
         drive_stiffness_theta = float(drive_stiffness_theta)
         if not 0.0 <= drive_stiffness_theta <= 1.0:
@@ -10936,6 +10943,16 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._aug_row_dof_index = wp.zeros((total_rows,), dtype=wp.int32, device=device)
         self._aug_row_K = wp.zeros((total_rows,), dtype=wp.float32, device=device)
         self._drive_saturation_active = self._drive_effort_saturation == "total" and self._drive_mode == "augmented"
+        if self._drive_saturation_active:
+            # The constraint force on each limited drive DOF in the last step, and the velocity it belongs to.
+            self._drive_held_force = wp.zeros_like(model.joint_qd)
+            self._drive_held_qd = wp.full(model.joint_dof_count, float("nan"), dtype=wp.float32, device=device)
+            self._drive_start_qd = wp.zeros_like(model.joint_qd)
+            self._drive_blocked = wp.zeros(model.joint_dof_count, dtype=wp.int32, device=device)
+            # Mimic rows pass a contact's flag between a follower and its reference.
+            mimic = model.joint_mimic_joint
+            has_mimic = mimic is not None and bool((mimic.numpy() >= 0).any())
+            self._drive_contact_blocked = wp.zeros_like(self._drive_blocked) if has_mimic else None
 
     def _release_generic_tree_buffers(self, meta4: np.ndarray) -> None:
         """Replace the generic tree kernels' per-body buffers with stand-ins when only the rod kernels run.
@@ -13938,7 +13955,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._rod_material.carried_bias(self, state_in, state_aug, dt)
         self._stage1_joint_tau(state_in, state_aug, state_out, control, dt)
         if self._drive_saturation_active:
-            self._stage1_saturate_drives(state_in, state_aug, control, dt)
+            self._stage1_saturate_drives(state_in, state_aug, control, contacts, dt)
         if self._rod_material is not None:
             self._rod_material.linearize(model, state_in, state_aug, self._articulation_origin, dt)
         parent_wrench_prescale = None
@@ -14199,6 +14216,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
         if self._rod_material is not None:
             self._rod_material.commit(model, state_out)
+        if self._drive_saturation_active:
+            self._measure_saturated_drive_constraint_force(state_aug, state_out, dt)
         return state_out
 
     def _profile_stage(self, name: str | None) -> None:
@@ -15895,9 +15914,76 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         return stage3_qd
 
-    def _stage1_saturate_drives(self, state_in: State, state_aug: State, control: Control, dt: float) -> None:
-        """Replace the implicit terms of saturated effort-limited drives (``drive_effort_saturation="total"`` override)."""
+    def _drive_blocking_marker_list(self) -> tuple:
+        """Return the callables that add blocking flags of constraints outside the contact list.
+
+        These are the ``drive_blocking_markers`` kernel override (a callable or a sequence of them) and, if the
+        installed ``response_provider`` has one, its ``mark_drive_blocking`` method. Each is called as
+        ``marker(solver, state_in, state_aug, control, contacts, dt, flags)`` and may OR bits into the per-DOF
+        ``int32`` array ``flags`` (bit 1: a constraint of this step can resist positive motion of the DOF, bit 2:
+        negative motion), with capture-safe launches on the current stream. It must not clear bits.
+        """
+        markers = self._drive_blocking_markers
+        provider_marker = getattr(self._installed_response, "mark_drive_blocking", None)
+        if provider_marker is not None:
+            markers = (*markers, provider_marker)
+        return markers
+
+    def _stage1_saturate_drives(
+        self, state_in: State, state_aug: State, control: Control, contacts: Contacts | None, dt: float
+    ) -> None:
+        """Replace the implicit terms of saturated effort-limited drives (``drive_effort_saturation="total"`` override).
+
+        The blocking flags ``_drive_blocked`` that the saturation kernel reads are built in this order: zero them,
+        flag the DOFs that a contact of the step can stop (:func:`mark_drive_blocking_contacts`), let the other
+        constraint stages OR in their bits (:meth:`_drive_blocking_marker_list`), then pass every flag through the
+        mimic rows (:func:`share_drive_blocking_through_mimics`). Then the saturation test runs.
+        """
         model = self.model
+        self._drive_blocked.zero_()
+        if contacts is not None and contacts.rigid_contact_max > 0 and model.shape_count:
+            wp.launch(
+                mark_drive_blocking_contacts,
+                dim=contacts.rigid_contact_max,
+                inputs=[
+                    self._vmm_step_contact_count(contacts),
+                    contacts.rigid_contact_shape0,
+                    contacts.rigid_contact_shape1,
+                    contacts.rigid_contact_point0,
+                    contacts.rigid_contact_point1,
+                    contacts.rigid_contact_normal,
+                    model.shape_body,
+                    state_in.body_q,
+                    self._body_to_joint,
+                    self._body_to_articulation,
+                    self._articulation_origin,
+                    model.joint_ancestor,
+                    model.joint_qd_start,
+                    model.joint_dof_dim,
+                    state_aug._joint_S_s,
+                ],
+                outputs=[self._drive_blocked],
+                device=model.device,
+            )
+        # Other constraint stages OR their bits in next (see ``_drive_blocking_marker_list``).
+        for marker in self._drive_blocking_marker_list():
+            marker(self, state_in, state_aug, control, contacts, dt, self._drive_blocked)
+        if self._drive_contact_blocked is not None:
+            # Last, every flag passes one mimic link (follower to reference and back).
+            wp.copy(self._drive_contact_blocked, self._drive_blocked)
+            wp.launch(
+                share_drive_blocking_through_mimics,
+                dim=model.joint_count,
+                inputs=[
+                    model.joint_mimic_joint,
+                    model.joint_mimic_coeffs,
+                    model.joint_qd_start,
+                    model.joint_dof_dim,
+                    self._drive_contact_blocked,
+                ],
+                outputs=[self._drive_blocked],
+                device=model.device,
+            )
         wp.launch(
             saturate_augmented_drives,
             dim=(model.articulation_count, self._articulation_max_dofs),
@@ -15930,8 +16016,46 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._aug_row_counts,
                 self._aug_row_dof_index,
                 state_aug._joint_tau,
+                self._drive_held_force,
+                self._drive_held_qd,
+                self._drive_blocked,
             ],
-            outputs=[self._aug_row_K],
+            outputs=[self._aug_row_K, self._drive_start_qd],
+            device=model.device,
+        )
+
+    def _measure_saturated_drive_constraint_force(self, state_aug: State, state_out: State, dt: float) -> None:
+        """Record the constraint force on each limited drive DOF for the next step's saturation test."""
+        model = self.model
+        wp.launch(
+            measure_augmented_drive_constraint_force,
+            dim=(model.articulation_count, self._articulation_max_dofs),
+            inputs=[
+                model.articulation_start,
+                self._articulation_joint_end,
+                model.joint_type,
+                model.joint_qd_start,
+                model.joint_dof_dim,
+                model.joint_ancestor,
+                model.joint_child,
+                state_aug._body_I_s,
+                state_aug._joint_S_s,
+                self._joint_armature_device,
+                model.joint_target_ke,
+                model.joint_target_kd,
+                model.joint_effort_limit,
+                int(model._fk_joint_order is None),
+                self._articulation_max_dofs,
+                dt,
+                self._dynamics_art_active,
+                self._aug_row_counts,
+                self._aug_row_dof_index,
+                self._aug_row_K,
+                self._v_hat,
+                self._v_out,
+                state_out.joint_qd,
+            ],
+            outputs=[self._drive_held_force, self._drive_held_qd],
             device=model.device,
         )
 

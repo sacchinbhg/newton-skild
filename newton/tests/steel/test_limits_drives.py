@@ -3,6 +3,7 @@
 
 """Joint limits, velocity limits, joint friction and joint drives of SolverSteel."""
 
+import functools
 import inspect
 import itertools
 import unittest
@@ -2580,6 +2581,328 @@ def test_total_saturation_releases_a_light_link_without_a_kick(test, device):
     test.assertLess(np.max(np.abs(history[25:, 1])), 0.25)
 
 
+_FINGER_MASS, _FINGER_KE, _FINGER_KD, _FINGER_LIMIT, _FINGER_LEAD = 0.0043, 2.0e4, 300.0, 13.0, 0.0087
+
+
+def _finger_and_block(device, block_mass, *, spring=(0.0, 0.0), floor=False, ideal=False):
+    """A 4.3 g slider finger, its drive at 13 N, touching a frictionless block on its own slider (no gravity).
+
+    ``spring`` = ``(k, b)`` holds the block on an implicit spring at its start, like a pad. ``floor`` adds a
+    static slab that touches the finger from below (contact normal across the drive). ``ideal`` gives the finger
+    no drive gains: the caller applies the effort limit as a body force.
+    """
+    half = 0.005
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.0)
+    finger = builder.add_link(mass=_FINGER_MASS, inertia=wp.mat33(np.eye(3) * 1.0e-6))
+    builder.add_shape_box(finger, hx=half, hy=half, hz=half, cfg=cfg)
+    finger_joint = builder.add_joint_prismatic(
+        -1,
+        finger,
+        axis=newton.Axis.X,
+        target_ke=0.0 if ideal else _FINGER_KE,
+        target_kd=0.0 if ideal else _FINGER_KD,
+        effort_limit=_FINGER_LIMIT,
+    )
+    builder.add_articulation([finger_joint])
+    block = builder.add_link(mass=block_mass, inertia=wp.mat33(np.eye(3) * 1.0e-3))
+    builder.add_shape_box(block, hx=half, hy=half, hz=half, cfg=cfg)
+    block_joint = builder.add_joint_prismatic(
+        -1,
+        block,
+        axis=newton.Axis.X,
+        parent_xform=wp.transform(wp.vec3(2.0 * half, 0.0, 0.0), wp.quat_identity()),
+        target_ke=spring[0],
+        target_kd=spring[1],
+    )
+    builder.add_articulation([block_joint])
+    if floor:
+        slab = wp.transform(wp.vec3(-0.05, 0.0, -half - 0.005), wp.quat_identity())
+        builder.add_shape_box(-1, xform=slab, hx=0.06, hy=0.02, hz=0.005, cfg=cfg)
+    return builder.finalize(device=device)
+
+
+def _push_block(model, solver, steps, dt, load, *, release_step=None, spring=(0.0, 0.0), ideal=False):
+    """Drive the finger ``_FINGER_LEAD`` ahead of itself into the block, which ``load(t)`` pushes back.
+
+    Returns per step the finger velocity, the drive force ``m_f a_f + N``, the contact force
+    ``N = M a_b + load - spring`` measured from the two bodies' velocity changes (the block's spring is implicit:
+    ``-(k (q + dt qd') + b qd')``), and the finger's start-of-step position and velocity. From ``release_step`` on
+    the block is moved out of reach. ``ideal`` applies the effort limit to the finger as a body force.
+    """
+    if not callable(load):
+        load = functools.partial(lambda value, _t: value, load)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    control = model.control()
+    block_mass = float(model.body_mass.numpy()[1])
+    history = []
+    for step in range(steps):
+        q = state_0.joint_q.numpy().copy()
+        qd = state_0.joint_qd.numpy().copy()
+        if step == release_step:
+            q[1] += 1.0
+            state_0.joint_q.assign(q)
+            newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        push = load(step * dt)
+        force = np.zeros((2, 6), dtype=np.float32)
+        force[1, 0] = -push
+        if ideal:
+            force[0, 0] = _FINGER_LIMIT
+        state_0.body_f.assign(force)
+        control.joint_target_q.assign(np.array([q[0] + _FINGER_LEAD, 0.0], dtype=np.float32))
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, dt)
+        state_0, state_1 = state_1, state_0
+        qd_new = state_0.joint_qd.numpy()
+        spring_force = -(spring[0] * (q[1] + dt * qd_new[1]) + spring[1] * qd_new[1])
+        contact = block_mass * (qd_new[1] - qd[1]) / dt + push - spring_force
+        history.append((qd_new[0], _FINGER_MASS * (qd_new[0] - qd[0]) / dt + contact, contact, q[0], qd[0]))
+    return np.asarray(history)
+
+
+def test_total_saturation_delivers_the_limit_through_a_contact(test, device):
+    """Push with exactly the effort limit while a contact holds the drive saturated, at any closing speed and step.
+
+    The saturation test sees the contact force through the previous step's constraint force. Without it the
+    4.3 g finger would leave saturation in a free step, and the secant drive acted as a damper on the closing
+    speed (13 N - 35 N s/m * v at 120 Hz, - 25 N s/m * v at 480 Hz in this scene).
+    """
+    load, block_mass = 6.0, 2.0
+    for dt in (1.0 / 120.0, 1.0 / 240.0, 1.0 / 480.0):
+        with test.subTest(dt=dt):
+            model = _finger_and_block(device, block_mass)
+            solver = _saturation_solver(model, "total")
+            # Up to 0.2 m/s closing speed, where the drive's own force u stays far above the limit.
+            steps = int(round(0.08 / dt))
+            history = _push_block(model, solver, steps, dt, load)
+            # The held force lags one step: the first steps after the touch converge on the limit geometrically.
+            np.testing.assert_allclose(history[1:4, 1], _FINGER_LIMIT, rtol=1.0e-2)
+            speed, drive = history[4:, 0], history[4:, 1]
+            test.assertGreater(speed.max(), 0.15)
+            u = _FINGER_KE * (_FINGER_LEAD - dt * speed) - _FINGER_KD * speed
+            test.assertGreater(u.min(), 2.0 * _FINGER_LIMIT)
+            np.testing.assert_allclose(drive, _FINGER_LIMIT, rtol=1.0e-3)
+            # The finger and block accelerate together at (L - load) / (m + M).
+            accel = (_FINGER_LIMIT - load) / (block_mass + _FINGER_MASS)
+            np.testing.assert_allclose(np.diff(history[4:, 0]) / dt, accel, rtol=1.0e-3)
+
+
+def test_total_saturation_releases_a_held_finger_without_a_kick(test, device):
+    """End the step on the free clamped solution when the contact that held a saturated drive goes away.
+
+    The previous step's contact force still counts at the release, but the drive's line also runs through the
+    free end of the step, so the 4.3 g finger does not take the full ``dt L / m`` (6.3 m/s at 480 Hz).
+    """
+    dt = 1.0 / 480.0
+    model = _finger_and_block(device, 2.0)
+    solver = _saturation_solver(model, "total")
+    history = _push_block(model, solver, 30, dt, 6.0, release_step=20)
+    q0, qd0 = history[20, 3], history[20, 4]
+    c = dt * _FINGER_KE + _FINGER_KD
+    u = -(_FINGER_KE * (q0 - (q0 + _FINGER_LEAD) + dt * qd0) + _FINGER_KD * qd0)
+    test.assertGreater(u, _FINGER_LIMIT)
+    f_free = _FINGER_MASS * u / (_FINGER_MASS + dt * c)
+    test.assertLess(f_free, _FINGER_LIMIT)
+    np.testing.assert_allclose(history[20, 0], qd0 + dt * f_free / _FINGER_MASS, rtol=1.0e-3)
+    test.assertLess(history[20, 0] - qd0, 0.5 * dt * _FINGER_LIMIT / _FINGER_MASS)
+
+
+def test_total_saturation_holds_the_limit_on_a_pad_without_chatter(test, device):
+    """Deliver the limit at every step while a pad-like block on a spring moves under the finger.
+
+    A 20 g plate on a spring (pad, 3e3 N/m, and stiff, 3e4 N/m) is pulled away by a half-sine load, so the contact
+    force on the finger changes from step to step. The previous step's force alone would lag one step and the
+    drive force would chatter (rms 0.9 N at 120 Hz); with the contact of the step stopping the finger, the drive
+    acts as the constant force at its limit and the finger moves as one pushed by a body force of exactly the
+    limit.
+    """
+    for (k, b), dt in itertools.product(((3.0e3, 3.0), (3.0e4, 10.0)), (1.0 / 120.0, 1.0 / 480.0)):
+        with test.subTest(k=k, dt=dt):
+            steps = int(round(0.4 / dt))
+
+            def load(t):
+                return -4.0 * np.sin(np.pi * (t - 0.25) / 0.05) if 0.25 <= t < 0.3 else 0.0
+
+            runs = {}
+            for ideal in (False, True):
+                model = _finger_and_block(device, 0.02, spring=(k, b), ideal=ideal)
+                solver = _saturation_solver(model, "total")
+                runs[ideal] = _push_block(model, solver, steps, dt, load, spring=(k, b), ideal=ideal)
+            # From 0.1 s, after the touch has settled.
+            settled = int(0.1 / dt)
+            np.testing.assert_allclose(runs[False][settled:, 1], _FINGER_LIMIT, atol=1.0e-3)
+            gap = runs[False][settled:, 0] - runs[True][settled:, 0]
+            np.testing.assert_allclose(gap, 0.0, atol=1.0e-3 * np.abs(runs[True][settled:, 0]).max())
+
+
+def test_total_saturation_ignores_contacts_across_the_drive(test, device):
+    """Keep the kick guard when the only contact left after a release lies across the drive's axis.
+
+    A slab touches the finger from below; its contact cannot stop the finger along its axis, so when the block
+    goes the drive still ends the step on the free clamped solution.
+    """
+    dt = 1.0 / 480.0
+    model = _finger_and_block(device, 2.0, floor=True)
+    solver = _saturation_solver(model, "total")
+    history = _push_block(model, solver, 30, dt, 6.0, release_step=20)
+    np.testing.assert_allclose(history[4:20, 1], _FINGER_LIMIT, rtol=1.0e-3)
+    q0, qd0 = history[20, 3], history[20, 4]
+    c = dt * _FINGER_KE + _FINGER_KD
+    u = -(_FINGER_KE * (q0 - (q0 + _FINGER_LEAD) + dt * qd0) + _FINGER_KD * qd0)
+    f_free = _FINGER_MASS * u / (_FINGER_MASS + dt * c)
+    np.testing.assert_allclose(history[20, 0], qd0 + dt * f_free / _FINGER_MASS, rtol=1.0e-3)
+
+
+def _mimic_gripper(device, spring):
+    """A driven reference finger with no shape and its mimic follower, whose box presses a 20 g plate on a spring.
+
+    The follower's contact reaches the driven DOF only through the mimic row. The plate starts 2 mm away.
+    """
+    half = 0.005
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.0)
+    base = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-3))
+    base_joint = builder.add_joint_fixed(-1, base)
+    reference = builder.add_link(mass=_FINGER_MASS, inertia=wp.mat33(np.eye(3) * 1.0e-6))
+    reference_joint = builder.add_joint_prismatic(
+        base,
+        reference,
+        axis=newton.Axis.X,
+        parent_xform=wp.transform(wp.vec3(0.0, 0.1, 0.0), wp.quat_identity()),
+        target_ke=_FINGER_KE,
+        target_kd=_FINGER_KD,
+        target_q=0.012,
+        effort_limit=_FINGER_LIMIT,
+    )
+    follower = builder.add_link(mass=_FINGER_MASS, inertia=wp.mat33(np.eye(3) * 1.0e-6))
+    builder.add_shape_box(follower, hx=half, hy=2.0 * half, hz=2.0 * half, cfg=cfg)
+    follower_joint = builder.add_joint_prismatic(base, follower, axis=newton.Axis.X)
+    builder.add_articulation([base_joint, reference_joint, follower_joint])
+    builder.set_joint_mimic(follower_joint, reference_joint, coeffs=(0.0, 1.0))
+    plate = builder.add_link(mass=0.02, inertia=wp.mat33(np.eye(3) * 1.0e-4))
+    builder.add_shape_box(plate, hx=half, hy=2.0 * half, hz=2.0 * half, cfg=cfg)
+    plate_joint = builder.add_joint_prismatic(
+        -1,
+        plate,
+        axis=newton.Axis.X,
+        parent_xform=wp.transform(wp.vec3(2.0 * half + 0.002, 0.0, 0.0), wp.quat_identity()),
+        target_ke=spring[0],
+        target_kd=spring[1],
+    )
+    builder.add_articulation([plate_joint])
+    return builder.finalize(device=device)
+
+
+def test_total_saturation_holds_the_limit_through_a_mimic_follower(test, device):
+    """Hold the limit without overshoot while a mimic follower's contact holds the driven reference finger.
+
+    The contact flag of the follower passes to its reference through the mimic row. Without it the held drive
+    used the one-step-late line, and the drive force overshot while the fingers settled on the plate (17 N on
+    the soft plate, 27 N on the stiff one at 480 Hz, for a 13 N limit).
+    """
+    dt = 1.0 / 480.0
+    for spring in ((3.0e3, 3.0), (3.0e4, 10.0)):
+        with test.subTest(spring=spring):
+            model = _mimic_gripper(device, spring)
+            solver = _saturation_solver(model, "total", iterations=200)
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+            control = model.control()
+            k, b = spring
+            drive = []
+            for _ in range(int(round(0.15 / dt))):
+                q = state_0.joint_q.numpy().copy()
+                qd = state_0.joint_qd.numpy().copy()
+                pipeline.collide(state_0, contacts)
+                solver.step(state_0, state_1, control, contacts, dt)
+                state_0, state_1 = state_1, state_0
+                qd_new = state_0.joint_qd.numpy()
+                contact = 0.02 * (qd_new[2] - qd[2]) / dt + (k * (q[2] + dt * qd_new[2]) + b * qd_new[2])
+                drive.append(contact + 2.0 * _FINGER_MASS * (qd_new[0] - qd[0]) / dt)
+            drive = np.asarray(drive)
+            # The touch step keeps the implicit terms (no held force yet, documented); from the next step on the
+            # drive force stays within the limit.
+            touch = int(np.argmax(drive > 0.5 * _FINGER_LIMIT))
+            test.assertLess(drive[touch + 1 :].max(), _FINGER_LIMIT + 1.0e-3)
+            # From 20 ms on (the touch ramps up over the first steps, as the held force builds).
+            np.testing.assert_allclose(drive[int(0.02 / dt) :], _FINGER_LIMIT, atol=1.0e-3)
+
+
+@wp.kernel
+def _flag_dof_at_upper_limit(q: wp.array[float], upper: wp.array[float], dof: int, flags: wp.array[int]):
+    if q[dof] >= upper[dof] - 1.0e-4:
+        wp.atomic_or(flags, dof, 1)
+
+
+def test_total_saturation_shares_marker_flags_through_mimics(test, device):
+    """Pass a flag from a non-contact marker on a mimic follower to its driven reference DOF.
+
+    The follower presses its own joint limit (no contacts at all); a test-only ``drive_blocking_markers`` entry
+    flags it while it sits on the limit. The mimic share runs after every marker, so the flag reaches the
+    reference DOF and its held drive becomes the constant force at the limit (slope 0, held force -L).
+    """
+
+    def marker(solver, state_in, state_aug, control, contacts, dt, flags):
+        wp.launch(
+            _flag_dof_at_upper_limit,
+            dim=1,
+            inputs=[state_in.joint_q, solver.model.joint_limit_upper, 1, flags],
+            device=solver.model.device,
+        )
+
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    base = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-3))
+    base_joint = builder.add_joint_fixed(-1, base)
+    reference = builder.add_link(mass=_FINGER_MASS, inertia=wp.mat33(np.eye(3) * 1.0e-6))
+    reference_joint = builder.add_joint_prismatic(
+        base,
+        reference,
+        axis=newton.Axis.X,
+        target_ke=_FINGER_KE,
+        target_kd=_FINGER_KD,
+        target_q=0.012,
+        effort_limit=_FINGER_LIMIT,
+    )
+    follower = builder.add_link(mass=_FINGER_MASS, inertia=wp.mat33(np.eye(3) * 1.0e-6))
+    follower_joint = builder.add_joint_prismatic(
+        base, follower, axis=newton.Axis.X, limit_lower=-1.0, limit_upper=0.002
+    )
+    builder.add_articulation([base_joint, reference_joint, follower_joint])
+    builder.set_joint_mimic(follower_joint, reference_joint, coeffs=(0.0, 1.0))
+    model = builder.finalize(device=device)
+    results = {}
+    for with_marker in (False, True):
+        overrides = {"drive_effort_saturation": "total"}
+        if with_marker:
+            overrides["drive_blocking_markers"] = (marker,)
+        with kernel_overrides(overrides):
+            solver = SolverSteel(model, enable_joint_limits=True)
+        state_0, state_1 = model.state(), model.state()
+        control = model.control()
+        for _ in range(60):
+            solver.step(state_0, state_1, control, None, 1.0 / 480.0)
+            state_0, state_1 = state_1, state_0
+        results[with_marker] = (
+            solver._drive_blocked.numpy().copy(),
+            float(solver._aug_row_K.numpy()[0]),
+            float(solver._drive_held_force.numpy()[0]),
+        )
+    blocked, row_K, held = results[True]
+    test.assertEqual(int(blocked[1]) & 1, 1)
+    test.assertEqual(int(blocked[0]) & 1, 1)
+    test.assertEqual(row_K, 0.0)
+    test.assertAlmostEqual(held, -_FINGER_LIMIT, delta=1.0e-3 * _FINGER_LIMIT)
+    # Without the marker nothing flags the reference, and the held drive keeps a nonzero slope.
+    blocked, row_K, _ = results[False]
+    test.assertEqual(int(blocked[0]), 0)
+    test.assertGreater(row_K, 0.0)
+
+
 def test_total_saturation_options_are_validated(test, device):
     """Reject an unknown saturation mode and the total mode with a reused mass factorization."""
     model = _limited_slider(device, ke=100.0, kd=1.0, target=0.0, limit=1.0)
@@ -2636,6 +2959,12 @@ for _func in (
     test_total_saturation_bounds_the_reaction_to_an_external_load,
     test_total_saturation_keeps_unsaturated_drives_bitwise,
     test_total_saturation_releases_a_light_link_without_a_kick,
+    test_total_saturation_delivers_the_limit_through_a_contact,
+    test_total_saturation_releases_a_held_finger_without_a_kick,
+    test_total_saturation_holds_the_limit_on_a_pad_without_chatter,
+    test_total_saturation_ignores_contacts_across_the_drive,
+    test_total_saturation_holds_the_limit_through_a_mimic_follower,
+    test_total_saturation_shares_marker_flags_through_mimics,
     test_total_saturation_options_are_validated,
     test_total_saturation_is_read_once_at_construction,
 ):
