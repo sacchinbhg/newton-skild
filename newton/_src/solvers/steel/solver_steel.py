@@ -4734,6 +4734,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._substeps = operator.index(substeps)
         if self._substeps < 1:
             raise ValueError("substeps must be positive")
+        if temporal_iterations and differentiable:
+            raise ValueError("temporal_iterations does not support differentiable=True")
         if self._substeps > 1 and differentiable:
             raise ValueError("substeps > 1 does not support differentiable=True")
         self._substep_state = model.state() if self._substeps > 1 else None
@@ -7248,7 +7250,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         their anchors and warm starts. Reattach detached local joints with
         :meth:`set_local_joint_endpoints`. Call before capturing the step, or include this operation
         in the captured graph.
-        This experimental operation excludes connect and mimic constraints.
+        This experimental operation excludes connect and mimic constraints. A differentiable solver
+        can edit membership only for untaped production steps. Use a fresh solver for taped steps.
 
         Args:
             state: Next input state, including initialized coordinates for newly active slots.
@@ -7258,6 +7261,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             Solver-owned integer mask per body, updated in place on subsequent
             calls. A zero entry excludes the body's shapes from collision.
         """
+        if self._differentiable_step is not None and (
+            not self._differentiable_step.production_forward or wp._src.context.runtime.tape is not None
+        ):
+            raise ValueError("Runtime membership requires an untaped production step")
         apply_membership(self, state, active)
         return self._slot_bodies
 
@@ -14259,6 +14266,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         """
         if self._contact_compliance:
             _contact_compliance.validate_step(self)
+        if self._differentiable_step is not None and self._runtime_slots and wp._src.context.runtime.tape is not None:
+            raise ValueError("Taped Steel steps require fixed articulation membership")
         if self._local_joints is not None:
             self._local_joints.validate_control(control)
         if self._substeps > 1 and (
