@@ -1028,24 +1028,32 @@ def test_dof_force_flag_refreshes_joint_damping(test, device, solve_mode="serial
 
 
 def test_free_propagation_armature(test, device):
-    """Include free-body armature in the velocity predictor at construction and after notification."""
+    """Include free-body armature in the propagation velocity predictor at construction and after notification."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(builder)
     for x in (0.0, 2.0):
         body = builder.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()))
         builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
     model = builder.finalize(device=device)
+    model.steel.rigid_body_angular_damping.zero_()
     state, out = model.state(), model.state()
-    state.body_f.fill_(wp.spatial_vector(8.0, 0.0, 0.0, 0.0, 0.0, 0.0))
-    model.joint_armature.fill_(1.0)
-    solver = SolverSteel(model, articulated_contact_response="propagation")
-    for armature in (1.0, 3.0):
-        with test.subTest(armature=armature):
-            if armature == 3.0:
-                model.joint_armature.fill_(armature)
-                solver.notify_model_changed(ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES)
-            solver.step(state, out, None, None, 0.125)
-            expected = 1.0 / (model.body_mass.numpy() + armature)
-            np.testing.assert_allclose(out.body_qd.numpy()[:, 0], expected, atol=2e-6)
+    state.body_f.fill_(wp.spatial_vector(8.0, 0.0, 0.0, 0.01, 0.0, 0.0))
+    mass = model.body_mass.numpy()
+    inertia = model.body_inertia.numpy()[:, 0, 0]
+    dt = 0.125
+    # The CPU runs the serial propagation sweep for either solve mode.
+    for solve_mode in ("serial", "colored") if wp.get_device(device).is_cuda else ("serial",):
+        model.joint_armature.fill_(1.0)
+        solver = SolverSteel(model, solve_mode=solve_mode, articulated_contact_response="propagation")
+        for armature in (1.0, 3.0):
+            with test.subTest(solve_mode=solve_mode, armature=armature):
+                if armature == 3.0:
+                    model.joint_armature.fill_(armature)
+                    solver.notify_model_changed(ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES)
+                solver.step(state, out, None, None, dt)
+                body_qd = out.body_qd.numpy()
+                np.testing.assert_allclose(body_qd[:, 0], 8.0 * dt / (mass + armature), atol=2e-6)
+                np.testing.assert_allclose(body_qd[:, 3], 0.01 * dt / (inertia + armature), rtol=1e-5)
 
 
 def test_dof_inertial_flag_refreshes_armature(test, device, solve_mode="serial"):
