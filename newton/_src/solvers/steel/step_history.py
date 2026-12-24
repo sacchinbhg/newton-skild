@@ -720,46 +720,16 @@ def _row_worlds(solver: SolverSteel, fields: list[_Field]) -> list[wp.array | No
     """World index of each leading-axis row, ``world_count`` for global entities, per world-local field."""
     model = solver.model
     world_count = int(model.world_count)
-
-    def canonical(world):
-        world = np.asarray(world, dtype=np.int32)
-        return np.where((world >= 0) & (world < world_count), world, world_count).astype(np.int32)
-
     cache: dict[str, np.ndarray] = {}
-
-    def worlds(kind: str) -> np.ndarray:
-        if kind in cache:
-            return cache[kind]
-        if kind == _ROWS_WORLD:
-            values = np.arange(world_count + 1, dtype=np.int32)
-        elif kind == _ROWS_ARTICULATION:
-            values = canonical(model.articulation_world.numpy())
-        elif kind == _ROWS_BODY:
-            values = canonical(model.body_world.numpy())
-        elif kind == _ROWS_JOINT:
-            values = canonical(model.joint_world.numpy())
-            articulation = model.joint_articulation.numpy()
-            tree = articulation >= 0
-            values[tree] = worlds(_ROWS_ARTICULATION)[articulation[tree]]
-        elif kind == _ROWS_LOCAL:
-            values = worlds(_ROWS_JOINT)[solver._local_joints.joints.numpy()]
-        elif kind in (_ROWS_DOF, _ROWS_COORD):
-            starts = (model.joint_qd_start if kind == _ROWS_DOF else model.joint_q_start).numpy()
-            values = np.repeat(worlds(_ROWS_JOINT), np.diff(starts))
-        elif kind == _ROWS_CONNECT:
-            values = canonical(model.articulation_world.numpy()[solver._connect_art_np])
-        else:
-            raise AssertionError(kind)
-        cache[kind] = values
-        return values
-
     out = []
     for field in fields:
         if field.rows not in _WORLD_ROWS:
             out.append(None)
             continue
+        if field.rows not in cache:
+            cache[field.rows] = _kind_worlds(solver, field.rows)
+        values = cache[field.rows]
         rows = field.live(solver).shape[0]
-        values = worlds(field.rows)
         padded = np.full(rows, world_count, dtype=np.int32)
         padded[: min(rows, len(values))] = values[:rows]
         out.append(wp.array(padded, dtype=wp.int32, device=model.device))
@@ -816,6 +786,17 @@ def _kind_worlds(solver: SolverSteel, kind: str) -> np.ndarray:
     if kind == _ROWS_CONNECT:
         return canonical(model.articulation_world.numpy()[solver._connect_art_np])
     raise AssertionError(kind)
+
+
+def _kind_rank_keys(solver: SolverSteel, kind: str) -> np.ndarray | None:
+    """Order of a kind's rows within their world, where it is not the row order; ``None`` otherwise.
+
+    The ``local`` rows follow the color order of the standalone joints, which need not agree between worlds, so a
+    per-world restore pairs them by the rank of their joint in its world instead.
+    """
+    if kind == _ROWS_LOCAL:
+        return solver._local_joints.joints.numpy()
+    return None
 
 
 def _require_state(state: State | None, method: str) -> State:
