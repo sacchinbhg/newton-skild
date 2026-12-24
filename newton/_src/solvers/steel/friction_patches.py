@@ -2677,6 +2677,24 @@ def warmstart_dt_scale(dt: float, history: wp.array[float]):
 
 
 @wp.func
+def warmstart_contact_decay(
+    c: int,
+    decay: float,
+    articulated_decay: float,
+    contact_art_a: wp.array[int],
+    contact_art_b: wp.array[int],
+    art_articulated: wp.array[wp.int32],
+):
+    """Decay of contact ``c``'s carried impulses: ``articulated_decay`` when a side is an articulated body (response
+    DOFs, not a free body), ``decay`` for a free-body contact, whichever row family the contact routes to."""
+    a = contact_art_a[c]
+    b = contact_art_b[c]
+    if (a >= 0 and art_articulated[a] != 0) or (b >= 0 and art_articulated[b] != 0):
+        return articulated_decay
+    return decay
+
+
+@wp.func
 def coupled_patch_partner(parents: wp.array2d[int], mu: wp.array2d[float], world: int, normal: int):
     """Return the normal row of the other anchor coupled with ``normal``'s by the ellipsoid bound, or -1."""
     if normal + 2 >= mu.shape[1] or mu[world, normal + 2] >= 0.0:
@@ -2716,13 +2734,18 @@ def seed_patch_impulses(
     mu: wp.array2d[float],
     impulses: wp.array2d[float],
     decay: float,
+    articulated_decay: float,
+    contact_art_a: wp.array[int],
+    contact_art_b: wp.array[int],
+    art_articulated: wp.array[wp.int32],
     dt: float,
     history: wp.array[float],
 ):
     """Transport cached patch impulses and project every anchor's seed onto its patch cone.
 
     Anchors without patch history keep the contact-matched warm start, bounded by the region's load.
-    Carried impulses are scaled by ``decay`` and by the step ratio :func:`warmstart_dt_scale`.
+    Carried impulses are scaled by the contact's decay (:func:`warmstart_contact_decay`) and by the step ratio
+    :func:`warmstart_dt_scale`.
     """
     c = wp.tid()
     if c >= count[0] or path[c] != route or slot[c] < 0 or slots_needed[c] < 3:
@@ -2732,7 +2755,8 @@ def seed_patch_impulses(
     value = wp.vec2(impulses[w, s + 1], impulses[w, s + 2])
     source = frame.source[c]
     if source >= 0:
-        tangent = prev.tangent_impulse[source] * (decay * warmstart_dt_scale(dt, history))
+        carried = warmstart_contact_decay(c, decay, articulated_decay, contact_art_a, contact_art_b, art_articulated)
+        tangent = prev.tangent_impulse[source] * (carried * warmstart_dt_scale(dt, history))
         if frame.body_a[c] >= 0:
             tangent = wp.transform_vector(q[frame.body_a[c]], tangent)
         n = frame.normal[c]

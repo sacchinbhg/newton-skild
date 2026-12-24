@@ -36,6 +36,7 @@ from .friction_patches import (
     FrictionPatches,
     articulated_rolling_coefficient,
     free_rigid_angular_friction_coefficients,
+    warmstart_contact_decay,
     warmstart_dt_scale,
 )
 
@@ -10292,6 +10293,10 @@ def gather_contact_warmstart(
     row_contact: wp.array2d[int],
     contact_units: wp.array[float],
     decay: float,
+    articulated_decay: float,
+    contact_art_a: wp.array[int],
+    contact_art_b: wp.array[int],
+    art_articulated: wp.array[wp.int32],
     dt: float,
     history: wp.array[float],
     contact_generation: wp.array[wp.int32],
@@ -10321,7 +10326,8 @@ def gather_contact_warmstart(
     refer to an unsolved set.
     A friction row is seeded only when both steps allocated it for the contact
     (contacts may change between one and three rows). Unmatched contacts stay cold.
-    Seeded impulses are scaled by ``decay`` and by ``dt / history[0]``, the ratio of the
+    Seeded impulses are scaled by the contact's decay (:func:`warmstart_contact_decay`: ``articulated_decay`` when a
+    side is an articulated body, else ``decay``) and by ``dt / history[0]``, the ratio of the
     step to the previous one (impulses are proportional to the step for steady loads),
     then the tangent impulse is transported to the current tangent frame and clamped to
     the current friction cone.
@@ -10348,6 +10354,7 @@ def gather_contact_warmstart(
     if mi < 0:
         return
     dt_scale = warmstart_dt_scale(dt, history)
+    carried = warmstart_contact_decay(c, decay, articulated_decay, contact_art_a, contact_art_b, art_articulated)
     prev_slot = prev_slot_sorted[mi]
     if prev_slot < 0 or prev_slot >= max_constraints:
         return
@@ -10356,7 +10363,7 @@ def gather_contact_warmstart(
         propagation_row_type_of(row_type, world, new_slot) == PGS_CONSTRAINT_TYPE_CONTACT
         and propagation_row_type_of(prev_row_type, world, prev_slot) == PGS_CONSTRAINT_TYPE_CONTACT
     ):
-        impulses[world, new_slot] = decay * dt_scale * prev_impulses[world, prev_slot]
+        impulses[world, new_slot] = carried * dt_scale * prev_impulses[world, prev_slot]
         if has_support != 0:
             support[world, new_slot] = dt_scale * prev_support[world, prev_slot]
     for r in range(1, 3):
@@ -10370,7 +10377,7 @@ def gather_contact_warmstart(
             and propagation_row_type_of(prev_row_type, world, prev_r) == PGS_CONSTRAINT_TYPE_FRICTION
             and propagation_row_parent_of(prev_row_parent, world, prev_r) == prev_slot
         ):
-            impulses[world, new_r] = decay * dt_scale * prev_impulses[world, prev_r]
+            impulses[world, new_r] = carried * dt_scale * prev_impulses[world, prev_r]
 
     _transport_warmstart_contact(
         contact_normal[c],

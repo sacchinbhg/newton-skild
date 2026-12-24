@@ -8002,6 +8002,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._unplaced_parents = wp.array(self._find_unplaced_parents(model), dtype=wp.int32, device=model.device)
         self._unplaced_parent_qd = wp.zeros(self._unplaced_parents.size, dtype=wp.spatial_vector, device=model.device)
         self._classify_free_rigid_bodies(model)
+        # Articulations whose contacts the support seed never reaches (response DOFs, not a free body): the warm-start
+        # gathers tell their contacts from free-body contacts on every row family.
+        articulated = np.zeros(max(model.articulation_count, 1), dtype=np.int32)
+        if self._is_free_rigid is not None:
+            articulated[: model.articulation_count] = (np.asarray(self._model_plan.response_dof_count) > 0) & (
+                self._is_free_rigid.numpy() == 0
+            )
+        self._ws_art_articulated = wp.array(articulated, dtype=wp.int32, device=model.device)
         self._compact_contact_jacobian = bool(
             model.device.is_cuda
             # The compact builder writes no rolling rows.
@@ -15921,11 +15929,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 # already hold the previous solve, so the seed runs only on freshly built rows.
                 self._seed_support_warmstart(contacts, state_aug, dt)
         if self._friction_anchors_enabled and not reuse_rows and has_contacts and self._contact_warmstart:
-            # Carried anchors replace the identity-matched tangent impulses of their rows, with the same per-route
-            # decay as the gather (articulated rows do not decay when the support seed is on).
+            # Carried anchors replace the identity-matched tangent impulses of their rows, with the same per-contact
+            # decay as the gather (articulated contacts do not decay when the support seed is on).
+            decay = float(self._contact_warmstart_decay)
             for route, parents, mu, impulses in self._patch_row_arrays():
-                decay = self._warmstart_route_decay(route)
-                if decay <= 0.0:
+                articulated_decay = self._warmstart_route_decay(route)
+                if decay <= 0.0 and articulated_decay <= 0.0:
                     continue
                 wp.launch(
                     seed_patch_impulses,
@@ -15944,6 +15953,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                         mu,
                         impulses,
                         decay,
+                        articulated_decay,
+                        self._contact_art_a,
+                        self._contact_art_b,
+                        self._ws_art_articulated,
                         dt,
                         self._ws_history_dt,
                     ],
@@ -18570,8 +18583,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
 
     def _warmstart_route_decay(self, route: int) -> float:
-        """Decay of one row family's carried impulses. With the support seed, only free-body rows decay (toward the
-        support); articulated contact rows, which get no support, carry their impulses fully."""
+        """Decay of the articulated contacts' carried impulses in one row family. With the support seed, only
+        free-body contacts decay (toward the support, with ``contact_warmstart_decay`` on every route: the
+        propagation response puts them on propagation rows); articulated contacts, which get no support, carry
+        their impulses fully. The gathers pick the decay per contact (:func:`warmstart_contact_decay`)."""
         if self._contact_warmstart_support_sweeps > 0 and route != 1:
             return 1.0
         return float(self._contact_warmstart_decay)
@@ -18650,7 +18665,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 row_mu,
                 self._propagation_row_contact if route == 2 else self._no_row_contact,
                 self._contact_units,
+                float(self._contact_warmstart_decay),
                 self._warmstart_route_decay(route),
+                self._contact_art_a,
+                self._contact_art_b,
+                self._ws_art_articulated,
                 dt,
                 self._ws_history_dt,
                 contacts.contact_generation,
