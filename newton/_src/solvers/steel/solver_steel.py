@@ -7453,7 +7453,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         The history covers everything a step carries into the next one: warm-start impulses and the
         contact slots they map to, friction-patch anchors, sleep state and latched contact forces,
         mass-matrix factors kept between refreshes, carried kinematics and delayed velocity terms,
-        loop-closure anchors, rod material history, membership and local joint bindings. The caller
+        loop-closure anchors, rod material history, the held constraint force of ``"total"`` drive
+        saturation, membership and local joint bindings. The caller
         owns template handles and their generations. The supplied or solver-owned pipeline contributes the
         previous frame of the pipeline's contact matcher. Constraint status flags, row watermarks and
         virtual-memory demand are reports of past steps and are not part of it.

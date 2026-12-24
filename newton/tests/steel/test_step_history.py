@@ -792,6 +792,19 @@ def test_history_holds_every_carried_buffer(test, device):
             "propagation.connect_impulse",
         ),
     }
+    # Drives at a low effort limit, which the falling boxes hold through contacts, saturate in "total" mode.
+    saturated = _contact_scene(device)
+    revolute_dof = np.repeat(saturated.joint_type.numpy(), np.diff(saturated.joint_qd_start.numpy())) == int(
+        newton.JointType.REVOLUTE
+    )
+    limits = saturated.joint_effort_limit.numpy()
+    saturated.joint_effort_limit.assign(np.where(revolute_dof, 0.3, limits).astype(limits.dtype))
+    configs["total_drive_saturation"] = (
+        saturated,
+        {**ARTICULATED, "iterations": 8, "contact_warmstart": True},
+        LATEST,
+        "drive_saturation.held_force",
+    )
     if wp.get_device(device).is_cuda:
         configs["colored_propagation"] = (
             _contact_scene(device),
@@ -826,6 +839,7 @@ def test_history_holds_every_carried_buffer(test, device):
             "mass_factor.closure_direct_sparse.Ha",
         )
     kernel_options = {
+        "total_drive_saturation": {"drive_effort_saturation": "total"},
         "sparse_mass_interval": {"sparse_mass_matrix": True},
         "sparse_closure_mass_interval": {
             "closure_direct_factor": "sparse",
@@ -838,6 +852,7 @@ def test_history_holds_every_carried_buffer(test, device):
             sim = _Sim(model, options, pipeline_options, overrides=kernel_options.get(name))
             test.assertEqual(sim.solver._sparse_mass_matrix_active, name == "sparse_mass_interval")
             test.assertEqual(sim.solver._closure_direct_sparse is not None, name == "sparse_closure_mass_interval")
+            test.assertEqual(sim.solver._drive_saturation_active, name == "total_drive_saturation")
             _check_carried_buffers(test, sim, sentinel)
 
 

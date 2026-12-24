@@ -2597,6 +2597,11 @@ def _finger_and_block(device, block_mass, *, spring=(0.0, 0.0), floor=False, ide
     static slab that touches the finger from below (contact normal across the drive). ``ideal`` gives the finger
     no drive gains: the caller applies the effort limit as a body force.
     """
+    return _finger_and_block_builder(block_mass, spring=spring, floor=floor, ideal=ideal).finalize(device=device)
+
+
+def _finger_and_block_builder(block_mass, *, spring=(0.0, 0.0), floor=False, ideal=False):
+    """The builder of :func:`_finger_and_block`."""
     half = 0.005
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.0)
@@ -2625,7 +2630,7 @@ def _finger_and_block(device, block_mass, *, spring=(0.0, 0.0), floor=False, ide
     if floor:
         slab = wp.transform(wp.vec3(-0.05, 0.0, -half - 0.005), wp.quat_identity())
         builder.add_shape_box(-1, xform=slab, hx=0.06, hy=0.02, hz=0.005, cfg=cfg)
-    return builder.finalize(device=device)
+    return builder
 
 
 def _push_block(model, solver, steps, dt, load, *, release_step=None, spring=(0.0, 0.0), ideal=False):
@@ -3145,6 +3150,164 @@ def test_total_saturation_masked_reset_keeps_other_worlds_held_force(test, devic
     np.testing.assert_array_equal(trajectories[True][:, [1, 3]], trajectories[False][:, [1, 3]])
 
 
+class _PadPush:
+    """Fingers that push 20 g blocks on pad springs, one finger per world, at 480 Hz in ``"total"`` mode.
+
+    Each finger is driven ``_FINGER_LEAD`` ahead of itself, so it presses its block at the effort limit. Each world
+    keeps its own step count, and a load ``3 + 2 sin(2 pi 25 t + world)`` N pushes its block back, so the contact
+    force on the finger changes from step to step and the worlds differ.
+    """
+
+    DT = 1.0 / 480.0
+
+    def __init__(self, device, world_count, saturation="total"):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        template = _finger_and_block_builder(0.02, spring=(3.0e3, 3.0))
+        for _ in range(world_count):
+            builder.add_world(template)
+        self.model = builder.finalize(device=device)
+        self.world_count = world_count
+        self.pipeline = newton.CollisionPipeline(self.model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+        self.contacts = self.pipeline.contacts()
+        # Without friction anchors (the contacts are frictionless) every buffer of the history splits by world.
+        self.solver = _saturation_solver(
+            self.model, saturation, deterministic=wp.DeterministicMode.RUN_TO_RUN, friction_anchor_beta=0.0
+        )
+        self.states = [self.model.state(), self.model.state()]
+        newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.states[0])
+        self.control = self.model.control()
+        self.ticks = np.zeros(world_count, dtype=np.int64)
+        self.parity = 0
+
+    @property
+    def state(self):
+        """The State the next step reads."""
+        return self.states[self.parity]
+
+    def step(self):
+        state_in, state_out = self.states[self.parity], self.states[1 - self.parity]
+        q = state_in.joint_q.numpy().copy()
+        target = np.zeros_like(q)
+        target[0::2] = q[0::2] + _FINGER_LEAD
+        self.control.joint_target_q.assign(target)
+        t = self.ticks * self.DT
+        force = np.zeros((2 * self.world_count, 6), dtype=np.float32)
+        force[1::2, 0] = -(3.0 + 2.0 * np.sin(2.0 * np.pi * 25.0 * t + np.arange(self.world_count)))
+        state_in.body_f.assign(force)
+        self.pipeline.collide(state_in, self.contacts)
+        self.solver.step(state_in, state_out, self.control, self.contacts, self.DT)
+        self.parity = 1 - self.parity
+        self.ticks += 1
+        return np.concatenate((self.state.joint_q.numpy().copy(), self.state.joint_qd.numpy().copy()))
+
+    def run(self, steps):
+        return np.asarray([self.step() for _ in range(steps)])
+
+    def save(self):
+        return (
+            self.parity,
+            self.ticks.copy(),
+            [s.joint_q.numpy().copy() for s in self.states],
+            [s.joint_qd.numpy().copy() for s in self.states],
+        )
+
+    def load(self, saved, worlds=None):
+        """Load ``saved`` into every world, or only into ``worlds`` (the State the next step reads)."""
+        parity, ticks, q, qd = saved
+        if worlds is None:
+            self.parity = parity
+            self.ticks[:] = ticks
+            pairs = zip(self.states, q, qd, strict=True)
+        else:
+            self.ticks[worlds] = ticks[worlds]
+            # Each world has two one-DOF joints.
+            rows = np.repeat(np.isin(np.arange(self.world_count), worlds), 2)
+            live_q, live_qd = self.state.joint_q.numpy().copy(), self.state.joint_qd.numpy().copy()
+            live_q[rows] = q[parity][rows]
+            live_qd[rows] = qd[parity][rows]
+            pairs = ((self.state, live_q, live_qd),)
+        for state, joint_q, joint_qd in pairs:
+            state.joint_q.assign(joint_q)
+            state.joint_qd.assign(joint_qd)
+            newton.eval_fk(self.model, state.joint_q, state.joint_qd, state)
+
+
+def test_total_saturation_step_history_replays_the_held_force(test, device):
+    """Save and restore the held constraint force and velocity, so the steps after a restore repeat bit for bit.
+
+    The saturation test of each step reads the constraint force of the previous step and the velocity it belongs
+    to. ``step_history()`` did not hold them, so the replay after a restore read the held force of the time of the
+    restore: with a finger pushing a 20 g block on a pad, every replayed step differed on CPU. A masked restore brings
+    back only the selected worlds' held force; the other worlds continue on their own trajectory.
+    """
+    names = ("drive_saturation.held_force", "drive_saturation.held_qd")
+    explicit = _PadPush(device, 1, saturation="explicit")
+    test.assertFalse(set(names) & set(explicit.solver.step_history(explicit.pipeline).buffer_names))
+
+    sim = _PadPush(device, 2)
+    sim.run(6)
+    history = sim.solver.step_history(sim.pipeline)
+    test.assertTrue(history.world_maskable)
+    # The fingers (even DOFs) press their blocks at the limit: the held force is carried, not a cleared value.
+    held_force, held_qd = sim.solver._drive_held_force.numpy().copy(), sim.solver._drive_held_qd.numpy().copy()
+    test.assertTrue(np.all(np.abs(held_force[0::2]) > 1.0), held_force)
+    test.assertTrue(np.all(np.isfinite(held_qd[0::2])), held_qd)
+    sim.solver.save_step_history(history, state=sim.state)
+    saved = sim.save()
+    reference = sim.run(10)
+    # The held force changes over the steps, so a restore has to bring it back.
+    stale = (sim.solver._drive_held_force.numpy().copy(), sim.solver._drive_held_qd.numpy().copy())
+    test.assertFalse(np.array_equal(stale[0], held_force))
+
+    with test.subTest("restore"):
+        sim.load(saved)
+        sim.solver.restore_step_history(history, state=sim.state)
+        test.assertEqual(sim.solver.step_history_mismatches(history), {})
+        np.testing.assert_array_equal(sim.run(10), reference)
+
+    # The history holds both arrays as DOF rows, as saved and changed by the steps.
+    test.assertTrue(set(names) <= set(history.buffer_names))
+    np.testing.assert_array_equal(history.buffers[names[0]].numpy(), held_force)
+    np.testing.assert_array_equal(history.buffers[names[1]].numpy(), held_qd)
+    sim.run(1)
+    test.assertTrue(set(names) <= set(sim.solver.step_history_mismatches(history)))
+
+    with test.subTest("stale held force"):
+        # The rest of the history alone does not replay: the held force is what the steps carry.
+        sim.load(saved)
+        sim.solver.restore_step_history(history, state=sim.state)
+        sim.solver._drive_held_force.assign(stale[0])
+        sim.solver._drive_held_qd.assign(stale[1])
+        replay = sim.run(10)
+        # On CPU the finger's velocity is 8.5e-3 m/s off at the first replayed step.
+        test.assertGreater(float(np.abs(replay - reference).max()), 1.0e-4)
+
+    with test.subTest("masked restore"):
+        sim.load(saved)
+        sim.solver.restore_step_history(history, state=sim.state)
+        sim.run(10)
+        # World 1's own continuation from here, through a second history.
+        later = sim.solver.step_history(sim.pipeline)
+        sim.solver.save_step_history(later, state=sim.state)
+        continued = sim.save()
+        following = sim.run(10)
+        sim.load(continued)
+        sim.solver.restore_step_history(later, state=sim.state)
+        # Bring world 0 back to the first save; world 1 stays where it is.
+        sim.load(saved, worlds=[0])
+        mask = wp.array([True, False, False], dtype=wp.bool, device=device)
+        sim.solver.restore_step_history(history, world_mask=mask, state=sim.state)
+        restored = (sim.solver._drive_held_force.numpy().copy(), sim.solver._drive_held_qd.numpy().copy())
+        np.testing.assert_array_equal(restored[0][:2], held_force[:2])
+        np.testing.assert_array_equal(restored[1][:2], held_qd[:2])
+        np.testing.assert_array_equal(restored[0][2:], later.buffers[names[0]].numpy()[2:])
+        np.testing.assert_array_equal(restored[1][2:], later.buffers[names[1]].numpy()[2:])
+        replay = sim.run(10)
+        # World 0 (q index 0, 1; qd index 4, 5) replays; world 1 (q index 2, 3; qd index 6, 7) runs on.
+        np.testing.assert_array_equal(replay[:, [0, 1, 4, 5]], reference[:, [0, 1, 4, 5]])
+        np.testing.assert_array_equal(replay[:, [2, 3, 6, 7]], following[:, [2, 3, 6, 7]])
+
+
 def test_total_saturation_options_are_validated(test, device):
     """Reject an unknown saturation mode and the total mode with a reused mass factorization."""
     model = _limited_slider(device, ke=100.0, kd=1.0, target=0.0, limit=1.0)
@@ -3210,6 +3373,7 @@ for _func in (
     test_total_saturation_flags_a_lever_at_any_distance_from_the_root,
     test_total_saturation_reset_forgets_the_held_force,
     test_total_saturation_masked_reset_keeps_other_worlds_held_force,
+    test_total_saturation_step_history_replays_the_held_force,
     test_total_saturation_options_are_validated,
     test_total_saturation_is_read_once_at_construction,
 ):
