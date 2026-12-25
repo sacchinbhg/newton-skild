@@ -2968,7 +2968,7 @@ def test_friction_patch_ellipsoid_with_mixed_body_orders(test, device):
     direction = rng.normal(size=first.joint_dof_count)
     direction /= np.linalg.norm(direction)
     differences = {}
-    loss = functools.partial(_patch_box_loss, deterministic=True)
+    loss = functools.partial(_patch_box_loss, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     for name, differentiable_options in adjoints.items():
         options = {
             **_ELLIPSOID_OPTIONS,
