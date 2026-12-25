@@ -540,6 +540,8 @@ def _history_buffers(solver: SolverSteel):
             yield f"local_d6.{name}", attrgetter(f"_local_joints.{name}"), _ROWS_JOINT, None
         yield "local_d6.accumulated", attrgetter("_local_joints.accumulated"), _ROWS_LOCAL, None
     if solver._contact_warmstart and solver._world_count:
+        if solver._support_warmstart_active:
+            yield "warm_start.prev_support_impulses", attrgetter("_ws_prev_support_impulses"), _ROWS_CONTACT, None
         # Membership edits use the last contact owners to invalidate stale warm starts.
         for name in ("contact_art_a", "contact_art_b"):
             yield f"warm_start.{name}", attrgetter(f"_{name}"), _ROWS_CONTACT, None
