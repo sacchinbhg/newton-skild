@@ -113,8 +113,10 @@ from .friction import FRICTION_PAIR_CUDA, PATCH_ELLIPSOID_CUDA, coupled_contact_
 from .friction_patches import (
     _FrictionPatchState,
     finish_patch_impulses,
+    finish_patch_impulses_solved_pressure,
     link_patch_rows,
     seed_patch_impulses,
+    store_pressure_centers,
 )
 from .immediate_block import ImmediateBlock
 from .immediate_coloring import ImmediateColoring, packed_responses, packed_restitution
@@ -3162,6 +3164,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     double_buffer = _ConstructionOption()
     friction_anchor_beta = _ConstructionOption()
     friction_patch_limit_surface = _ConstructionOption()
+    friction_patch_center_of_pressure = _ConstructionOption()
     friction_history_compact = _ConstructionOption()
     friction_locations_max = _ConstructionOption()
     reuse_kinematics = _ConstructionOption()
@@ -3501,6 +3504,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         double_buffer: bool = False,
         friction_anchor_beta: float | None = None,
         friction_patch_limit_surface: Literal["anchors", "ellipsoid"] = "anchors",
+        friction_patch_center_of_pressure: Literal["com", "solved"] = "com",
         friction_history_compact: bool = False,
         friction_locations_max: int | None = None,
         contact_regularization: float = 0.0,
@@ -3956,6 +3960,20 @@ class SolverSteel(SolverBase, CouplingInterface):
                 uniform-pressure value and sliding with spin follows maximum dissipation. It runs on the CPU solve
                 path and in the CUDA matrix-free Gauss-Seidel sweep, with ``friction_mode="fixed_normal"`` and the
                 serial immediate sweep.
+            friction_patch_center_of_pressure: Where a two-anchor region's friction resultant and twist pivot
+                sit. ``"com"`` (the default) uses the projection of the center of mass of a body held by contacts
+                alone against static geometry, else the anchors' midpoint. ``"solved"`` (experimental) uses the
+                center of pressure of the previous step's solved normal impulses of the region (their first moment,
+                which redundant coplanar contacts do not change), carried in the frame of the smaller body, where
+                one body of the pair is held by contacts alone and this region was its only loaded region in the
+                previous step. Its own balance then fixes the center, so a sliding body's friction moment loads
+                its front edge and a pushed or tipping load moves the center. Other regions keep the ``"com"``
+                estimate: a pinch, and a body with more than one loaded region (on two supports, or with a load on
+                top), since a common shift of their centers does not change the solve. A region's first step, and
+                the first step after :meth:`reset` of its world, also use the ``"com"`` estimate. Requires
+                ``friction_patch_limit_surface="ellipsoid"``: the region's limit surface is then centered there and
+                does not depend on which footprint diagonal holds the anchors. With ``friction_anchor_beta=0`` the
+                option has no effect.
             friction_history_compact: Carry the friction-anchor history as a packed table of the
                 live friction locations (the carried fields only, in key order) instead of
                 mirroring the whole contact frame. While no record is dropped the carried history,
@@ -5218,6 +5236,34 @@ class SolverSteel(SolverBase, CouplingInterface):
                 "the solver uses point friction and the option has no effect.",
                 NewtonWarning,
                 stacklevel=2,
+            )
+        if friction_patch_center_of_pressure not in ("com", "solved"):
+            raise ValueError(
+                "friction_patch_center_of_pressure must be 'com' or 'solved', "
+                f"got {friction_patch_center_of_pressure!r}"
+            )
+        if friction_patch_center_of_pressure == "solved" and friction_patch_limit_surface != "ellipsoid":
+            raise ValueError(
+                'friction_patch_center_of_pressure="solved" requires friction_patch_limit_surface="ellipsoid", '
+                f"got {friction_patch_limit_surface!r}"
+            )
+        if friction_patch_center_of_pressure == "solved" and not self._friction_anchors_enabled:
+            warnings.warn(
+                'friction_patch_center_of_pressure="solved" places friction patches; with friction_anchor_beta=0 '
+                "the solver uses point friction and the option has no effect.",
+                NewtonWarning,
+                stacklevel=2,
+            )
+        self._friction_patch_center_of_pressure = friction_patch_center_of_pressure
+        self._friction_patch_solved_pressure = (
+            friction_patch_center_of_pressure == "solved" and self._friction_anchors_enabled
+        )
+        if self._friction_patch_solved_pressure and differentiable:
+            raise ValueError('differentiable=True requires friction_patch_center_of_pressure="com"')
+        if self._friction_patch_solved_pressure and friction_history_compact:
+            raise NotImplementedError(
+                'friction_patch_center_of_pressure="solved" needs the full friction history '
+                "(friction_history_compact=False): released anchors carry the center"
             )
         self._friction_history_compact = bool(friction_history_compact)
         self._friction_locations_max = None if friction_locations_max is None else int(friction_locations_max)
@@ -12242,6 +12288,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             else wp.zeros(max_contacts if self._friction_anchors_enabled else 1, dtype=wp.vec2, device=device),
             ellipsoid=self._friction_patch_ellipsoid,
             compact=self._friction_history_compact,
+            pressure=self._friction_patch_solved_pressure,
             history_max=self._friction_locations_max,
             virtual_memory=patch_vmm,
             initial_capacity=65536 if self._virtual_memory_initial_rows is not None else None,
@@ -15140,9 +15187,39 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._friction_anchors_enabled and (batch_input is None or last_substep):
             patch_input = state_in if batch_input is None else batch_input
             if has_contacts:
+                if self._friction_patch_solved_pressure:
+                    self._friction_patches.body_regions.zero_()
                 for route, parents, mu, impulses in self._patch_row_arrays():
+                    # Before finish_patch_impulses releases sliding anchors, whose regions still carry a center.
+                    if self._friction_patch_solved_pressure:
+                        wp.launch(
+                            store_pressure_centers,
+                            dim=contacts.rigid_contact_max,
+                            inputs=[
+                                self._vmm_step_contact_count(contacts),
+                                self._friction_patches.current,
+                                self._friction_patches.view,
+                                patch_input.body_q,
+                                state_out.body_q,
+                                state_out.body_qd,
+                                model.body_com,
+                                self._body_to_articulation,
+                                contacts.rigid_contact_surface_velocity,
+                                self._friction_patches.body_radius,
+                                self._contact_world,
+                                self._contact_slot,
+                                self._contact_path,
+                                self._contact_slots_needed,
+                                route,
+                                impulses,
+                                self._friction_patches.body_regions,
+                            ],
+                            device=model.device,
+                        )
                     wp.launch(
-                        finish_patch_impulses,
+                        finish_patch_impulses_solved_pressure
+                        if self._friction_patch_solved_pressure
+                        else finish_patch_impulses,
                         dim=contacts.rigid_contact_max,
                         inputs=[
                             self._vmm_step_contact_count(contacts),

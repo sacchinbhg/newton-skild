@@ -544,6 +544,8 @@ def _history_buffers(solver: SolverSteel):
             yield f"warm_start.history_{name}", attrgetter(f"_ws_history_{name}"), _ROWS_CONTACT, None
     if solver._friction_anchors_enabled:
         patches = solver._friction_patches
+        if patches.pressure:
+            yield "friction_patches.body_regions", attrgetter("_friction_patches.body_regions"), _ROWS_BODY, None
         # The next step stores its current frame into the previous one, including rows it does not rebuild,
         # such as patch members and frozen pairs, so both frames are history.
         for frame in ("previous", "current"):
