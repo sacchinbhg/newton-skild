@@ -4053,7 +4053,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``"fixed_normal"`` and ``contact_compliance`` require) construction warns
                 and friction uses ``mu`` alone. Not supported with ``friction_history_compact``
                 or ``friction_patch_limit_surface="ellipsoid"`` (construction raises
-                :class:`NotImplementedError`). Construction and an eager
+                :class:`NotImplementedError`), or with ``differentiable=True``, whose forward and
+                adjoints use only the kinetic bound (construction raises :class:`ValueError`).
+                Construction and an eager
                 ``SHAPE_PROPERTIES`` notification raise :class:`ValueError` for a scaled
                 static coefficient that is not finite in float32. The code path is fixed at
                 construction, so a captured step and a captured notification replay edits
@@ -4344,9 +4346,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 particles, rod joints, loop-closing joints or DISTANCE joint limits, and the solver uses
                 ``row_schedule="interleaved"``, ``friction_mode="fixed_normal"``, ``velocity_terms_theta=0``,
                 ``virtual_memory_buffers=False``, no joint friction, compliance, adhesion, velocity iterations,
-                fused drive velocity limits, bilateral pre-elimination, articulated rolling friction or
-                hydroelastic shapes with contact torsion. ``friction_patch_limit_surface="ellipsoid"`` also raises
-                with the barrier adjoint or contact torsion. Free-body rolling friction in a model with an
+                fused drive velocity limits, bilateral pre-elimination, articulated rolling friction,
+                ``stick_slip_friction`` on friction patches or hydroelastic shapes with contact torsion.
+                ``friction_patch_limit_surface="ellipsoid"`` also raises with the barrier adjoint or contact
+                torsion. Free-body rolling friction in a model with an
                 articulated body raises under the implicit adjoint unless
                 ``DifferentiableOptions.implicit_regularization`` is at most ``1e-4``: held rolling rows of a free
                 body that the articulation presses, such as a slender part in a grasp, can leave the held contact
