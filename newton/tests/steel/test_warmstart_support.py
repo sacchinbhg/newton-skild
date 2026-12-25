@@ -334,74 +334,91 @@ def test_support_seed_keeps_decay_on_propagation_rows(test, device):
 
 
 def _propagation_normal_impulses(solver, contacts, art):
-    """Summed normal impulse of the propagation contacts of articulation ``art`` and of the other contacts."""
+    """Per-contact normal impulse on the propagation rows (NaN for a contact off them) and whether a side of the
+    contact is articulation ``art``, in the contact order of the last step."""
     count = int(contacts.rigid_contact_count.numpy()[0])
     path = solver._contact_path.numpy()[:count]
     world = solver._contact_world.numpy()[:count]
     slot = solver._contact_slot.numpy()[:count]
     on_rows = (path == 2) & (slot >= 0)
+    values = np.full(count, np.nan)
+    values[on_rows] = solver._propagation_impulses.numpy()[world[on_rows], slot[on_rows]]
     of_art = (solver._contact_art_a.numpy()[:count] == art) | (solver._contact_art_b.numpy()[:count] == art)
-    values = solver._propagation_impulses.numpy()[world[on_rows], slot[on_rows]]
-    return float(values[of_art[on_rows]].sum()), float(values[~of_art[on_rows]].sum())
+    return values, of_art
 
 
 def test_support_seed_decays_per_contact_under_propagation(test, device):
     """Propagation rows hold articulated and free-body contacts together: with the seed on, each contact keeps its own
-    decay, so an unrelated free body (same world or another) does not make the articulated contacts decay."""
+    decay, so an unrelated free body (same world or another) does not make the articulated contacts decay.
+
+    The seeds are compared per contact with the previous impulse of the contact it matched: the stacked boxes' faces
+    are aligned, so a manifold point can jump to another clip feature between steps (with platform rounding or a
+    10 um offset), and the matcher then starts that contact cold.
+    """
     dt = 1.0 / 120.0
     det = wp.DeterministicMode.RUN_TO_RUN if wp.get_device(device).is_cuda else None
     for same_world in (True, False):
-        with test.subTest(same_world=same_world):
-            builder = newton.ModelBuilder()
-            cfg = newton.ModelBuilder.ShapeConfig(mu=0.7)
-            builder.add_ground_plane(cfg=cfg)
-            # A 10 cm box on a three-axis prismatic joint and a free two-box stack 3 m away (or in world 1).
-            builder.begin_world()
-            xform = wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity())
-            link = builder.add_link(xform=xform)
-            axes = [newton.ModelBuilder.JointDofConfig(axis=axis) for axis in ((1, 0, 0), (0, 1, 0), (0, 0, 1))]
-            builder.add_articulation([builder.add_joint_d6(-1, link, linear_axes=axes, parent_xform=xform)])
-            builder.add_shape_box(
-                link, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(density=1000.0, mu=0.7)
-            )
-            if not same_world:
-                builder.end_world()
+        for offset in (0.0, 1.0e-5):
+            with test.subTest(same_world=same_world, offset=offset):
+                builder = newton.ModelBuilder()
+                cfg = newton.ModelBuilder.ShapeConfig(mu=0.7)
+                builder.add_ground_plane(cfg=cfg)
+                # A 10 cm box on a three-axis prismatic joint and a free two-box stack 3 m away (or in world 1).
                 builder.begin_world()
-            x = 3.0 if same_world else 0.0
-            for k in range(2):
-                body = builder.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.03 + k * 0.0601), wp.quat_identity()))
-                builder.add_shape_box(body, hx=0.03, hy=0.03, hz=0.03, cfg=cfg)
-            builder.end_world()
-            model = builder.finalize(device=device)
-            model.set_gravity((3.0, 0.0, -_G))
-            solver = newton.solvers.SolverSteel(
-                model,
-                iterations=12,
-                contact_warmstart=True,
-                contact_warmstart_decay=0.5,
-                contact_warmstart_support_sweeps=4,
-                articulated_contact_response="propagation",
-                deterministic=det,
-            )
-            pipeline = _pipeline(model, det)
-            contacts = pipeline.contacts()
-            state_0, state_1 = model.state(), model.state()
-            control = model.control()
-            for _ in range(60):
+                xform = wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity())
+                link = builder.add_link(xform=xform)
+                axes = [newton.ModelBuilder.JointDofConfig(axis=axis) for axis in ((1, 0, 0), (0, 1, 0), (0, 0, 1))]
+                builder.add_articulation([builder.add_joint_d6(-1, link, linear_axes=axes, parent_xform=xform)])
+                builder.add_shape_box(
+                    link, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(density=1000.0, mu=0.7)
+                )
+                if not same_world:
+                    builder.end_world()
+                    builder.begin_world()
+                x = 3.0 if same_world else 0.0
+                for k in range(2):
+                    xform = wp.transform(wp.vec3(x + offset * (k + 1), 0.0, 0.03 + k * 0.0601), wp.quat_identity())
+                    builder.add_shape_box(builder.add_body(xform=xform), hx=0.03, hy=0.03, hz=0.03, cfg=cfg)
+                builder.end_world()
+                model = builder.finalize(device=device)
+                model.set_gravity((3.0, 0.0, -_G))
+                solver = newton.solvers.SolverSteel(
+                    model,
+                    iterations=12,
+                    contact_warmstart=True,
+                    contact_warmstart_decay=0.5,
+                    contact_warmstart_support_sweeps=4,
+                    articulated_contact_response="propagation",
+                    deterministic=det,
+                )
+                pipeline = _pipeline(model, det)
+                contacts = pipeline.contacts()
+                state_0, state_1 = model.state(), model.state()
+                control = model.control()
+                for _ in range(60):
+                    pipeline.collide(state_0, contacts)
+                    solver.step(state_0, state_1, control, contacts, dt)
+                    state_0, state_1 = state_1, state_0
+                link_art = int(solver._body_to_articulation.numpy()[link])
+
+                previous, _ = _propagation_normal_impulses(solver, contacts, link_art)
+                # With no sweep the solved impulses are the seeds.
+                solver._iterations = 0
                 pipeline.collide(state_0, contacts)
                 solver.step(state_0, state_1, control, contacts, dt)
-                state_0, state_1 = state_1, state_0
-            link_art = int(solver._body_to_articulation.numpy()[link])
-
-            previous = _propagation_normal_impulses(solver, contacts, link_art)
-            test.assertGreater(min(previous), 0.0)
-            # With no sweep the solved impulses are the seeds.
-            solver._iterations = 0
-            pipeline.collide(state_0, contacts)
-            solver.step(state_0, state_1, control, contacts, dt)
-            seeded = _propagation_normal_impulses(solver, contacts, link_art)
-            test.assertAlmostEqual(seeded[0] / previous[0], 1.0, delta=1.0e-5)
-            test.assertAlmostEqual(seeded[1] / previous[1], 0.5, delta=1.0e-5)
+                seeded, of_art = _propagation_normal_impulses(solver, contacts, link_art)
+                match = contacts.rigid_contact_match_index.numpy()[: seeded.size]
+                on_rows = ~np.isnan(seeded)
+                matched = on_rows & (match >= 0)
+                carried = previous[match[matched]]
+                test.assertFalse(np.isnan(carried).any())
+                art = of_art[matched]
+                test.assertGreater(float(carried[art].sum()), 0.0)
+                test.assertGreater(float(carried[~art].sum()), 0.0)
+                np.testing.assert_allclose(seeded[matched][art], carried[art], rtol=1.0e-5, atol=0.0)
+                np.testing.assert_allclose(seeded[matched][~art], 0.5 * carried[~art], rtol=1.0e-5, atol=0.0)
+                # Contacts the matcher did not match start cold.
+                np.testing.assert_array_equal(seeded[on_rows & (match < 0)], 0.0)
 
 
 class TestSteelWarmstartSupport(unittest.TestCase):
