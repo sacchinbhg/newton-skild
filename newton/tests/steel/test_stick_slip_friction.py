@@ -349,6 +349,23 @@ def test_ellipsoid_limit_surface_is_refused(test, device):
         SolverSteel(model, stick_slip_friction=True, friction_patch_limit_surface="ellipsoid", friction_anchor_beta=0.0)
 
 
+def test_differentiable_is_refused(test, device):
+    """The differentiable step's mirrored forward and adjoints build only kinetic bounds, so the option is refused."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.add_ground_plane(cfg=_config(MU_KINETIC, MU_STATIC))
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, HALF), wp.quat_identity()))
+    builder.add_shape_box(body, hx=HALF, hy=HALF, hz=HALF, cfg=_config(MU_KINETIC, MU_STATIC))
+    model = builder.finalize(device=device, requires_grad=True)
+    with test.assertRaisesRegex(ValueError, "differentiable=True requires stick_slip_friction=False"):
+        SolverSteel(model, stick_slip_friction=True, differentiable=True)
+    # Without stick-slip the differentiable step is accepted (the option alone is covered by the other tests).
+    SolverSteel(model, differentiable=True)
+    # Point friction ignores the static coefficient, so the option only warns and the differentiable step is exact.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NewtonWarning)
+        SolverSteel(model, stick_slip_friction=True, differentiable=True, friction_anchor_beta=0.0)
+
+
 def _pad_breakaway(device, center_mu, rows=1):
     """Return the break-away pull over the weight of a body on ``rows`` rows of three adjacent pads.
 
@@ -1769,6 +1786,7 @@ for _fn in (
     test_point_friction_warns_and_uses_mu,
     test_compact_friction_history_is_refused,
     test_ellipsoid_limit_surface_is_refused,
+    test_differentiable_is_refused,
     test_pinch_between_articulated_pads_holds_up_to_the_static_bound,
     test_patch_keeps_the_static_coefficient_of_the_loaded_pad,
     test_kinematic_platform_mass_does_not_change_sliding_friction,
