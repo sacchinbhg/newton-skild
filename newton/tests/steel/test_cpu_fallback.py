@@ -196,6 +196,13 @@ class TestSteelCpuFallback(unittest.TestCase):
                 arms, nesterov_momentum=True, articulated_contact_response="propagation", enable_joint_limits=True
             )
 
+    def test_cpu_momentum_skips_the_cuda_scratch(self):
+        """The CPU twin keeps its own momentum history; it does not allocate the native kernel's scratch."""
+        solver = SolverSteel(_build("cpu", "box_stack"), nesterov_momentum=True)
+        self.assertIsNotNone(solver._cpu_mf_gs_momentum)
+        self.assertGreater(solver._cpu_mf_gs_momentum.shape[1], 1)
+        self.assertIsNone(solver._momentum_scratch)
+
     def test_cpu_momentum_extrapolates_from_the_third_sweep(self):
         """The restarted Nesterov step has no lookahead before its third sweep, as in the fused CUDA kernel."""
 
@@ -327,6 +334,7 @@ _MOMENTUM_SCENES = {
         functools.partial(_build, scene="arm_velocity_limits"),
         {
             **_SCENES["arm_velocity_limits"][1],
+            "enable_joint_limits": False,
             "fuse_joint_velocity_limits": True,
             "articulation_constraint_max": 64,
             "free_body_constraint_max": 64,
@@ -337,6 +345,7 @@ _MOMENTUM_SCENES = {
         functools.partial(_build, scene="arm_velocity_limits"),
         {
             **_SCENES["arm_velocity_limits"][1],
+            "enable_joint_limits": False,
             "velocity_limit_mode": "stateless",
             "articulation_constraint_max": 64,
             "free_body_constraint_max": 64,

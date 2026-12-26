@@ -13233,8 +13233,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             if split_momentum:
                 self._setup_split_momentum(model)
             self._momentum_scratch = None
-            # A native sweep needs its own history only if it owns a full group of iterations.
-            if self._nesterov_momentum and (not split_momentum or self._row_schedule == "contact_then_internal"):
+            # A native sweep needs its own history only if it owns a full group of iterations. The CPU twin keeps
+            # its history in _cpu_mf_gs_momentum instead.
+            if (
+                model.device.is_cuda
+                and self._nesterov_momentum
+                and (not split_momentum or self._row_schedule == "contact_then_internal")
+            ):
                 self._allocate_mf_gs_momentum_scratch()
             if not model.device.is_cuda:
                 # CPU fallback: _launch_mf_gs_phase runs the world-serial twin of the native kernel.
