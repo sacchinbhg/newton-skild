@@ -3150,6 +3150,75 @@ def test_total_saturation_masked_reset_keeps_other_worlds_held_force(test, devic
     np.testing.assert_array_equal(trajectories[True][:, [1, 3]], trajectories[False][:, [1, 3]])
 
 
+def test_total_saturation_written_state_drops_the_held_force_without_reset(test, device):
+    """Count the held force only for the coordinate the solver published, also without ``reset()``.
+
+    A finger pressed on a static wall holds -13 N and publishes ``qd = 0`` (exactly, on CPU). Written 5 cm back with
+    ``qd = 0`` and stepped without ``reset()``, the held force counted because only the velocity matched: the finger
+    took the full ``dt L / m`` kick (6.30 m/s at 480 Hz) instead of a fresh solver's free clamped step (5.82 m/s).
+    """
+    dt = 1.0 / 480.0
+    model = _finger_on_wall(device)
+    solver, pipeline, contacts, state, control = _press_finger_on_wall(model)
+    test.assertAlmostEqual(float(solver._drive_held_force.numpy()[0]), -_FINGER_LIMIT, delta=1.0e-2)
+    published = state.joint_qd.numpy().copy()
+    fresh_state = _write_back(model, state, [0], published)
+    written = _step_from(model, solver, pipeline, contacts, state, control, dt)
+    expected = _step_from(model, _saturation_solver(model, "total"), pipeline, contacts, fresh_state, control, dt)
+    np.testing.assert_array_equal(written.joint_qd.numpy(), expected.joint_qd.numpy())
+    np.testing.assert_array_equal(written.joint_q.numpy(), expected.joint_q.numpy())
+    test.assertLess(float(written.joint_qd.numpy()[0]), 0.95 * dt * _FINGER_LIMIT / _FINGER_MASS)
+
+
+def test_total_saturation_coupled_restart_repeats_the_first_solve(test, device):
+    """Restore the held drive state when a coupler restarts a step, so the restarted solve repeats the first one.
+
+    A finger pushes a 20 g block on a pad at its limit. A coupler that restarts the step writes the step's input
+    state again and calls ``coupling_notify_input_state_update(..., iteration_restart=True)``. The held force, its
+    velocity and coordinate, and the start velocity were not saved for the restart: the first solve overwrote them,
+    the restarted solve dropped the held force, and on CPU the finger's velocity differed by 8.5e-3 m/s.
+    """
+    dt = 1.0 / 480.0
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.add_world(_finger_and_block_builder(0.02, spring=(3.0e3, 3.0)))
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    solver = _saturation_solver(model, "total")
+    solver.coupling_notify_iteration_restarts(True)
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    control = model.control()
+
+    def step(tick):
+        q = state_0.joint_q.numpy().copy()
+        target = np.zeros_like(q)
+        target[0] = q[0] + _FINGER_LEAD
+        control.joint_target_q.assign(target)
+        force = np.zeros((2, 6), dtype=np.float32)
+        force[1, 0] = -(3.0 + 2.0 * np.sin(2.0 * np.pi * 25.0 * tick * dt))
+        state_0.body_f.assign(force)
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, dt)
+
+    for tick in range(6):
+        step(tick)
+        state_0, state_1 = state_1, state_0
+    test.assertGreater(abs(float(solver._drive_held_force.numpy()[0])), 1.0)
+    q_in, qd_in = state_0.joint_q.numpy().copy(), state_0.joint_qd.numpy().copy()
+    flags = newton.StateFlags.JOINT_Q | newton.StateFlags.JOINT_QD
+    solves = []
+    for attempt in range(3):
+        state_0.joint_q.assign(q_in)
+        state_0.joint_qd.assign(qd_in)
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        solver.coupling_notify_input_state_update(state_0, flags, iteration_restart=attempt > 0, dt=dt)
+        step(6)
+        solves.append(np.concatenate((state_1.joint_q.numpy(), state_1.joint_qd.numpy())))
+    np.testing.assert_array_equal(solves[1], solves[0])
+    np.testing.assert_array_equal(solves[2], solves[0])
+
+
 class _PadPush:
     """Fingers that push 20 g blocks on pad springs, one finger per world, at 480 Hz in ``"total"`` mode.
 
@@ -3373,6 +3442,8 @@ for _func in (
     test_total_saturation_flags_a_lever_at_any_distance_from_the_root,
     test_total_saturation_reset_forgets_the_held_force,
     test_total_saturation_masked_reset_keeps_other_worlds_held_force,
+    test_total_saturation_written_state_drops_the_held_force_without_reset,
+    test_total_saturation_coupled_restart_repeats_the_first_solve,
     test_total_saturation_step_history_replays_the_held_force,
     test_total_saturation_options_are_validated,
     test_total_saturation_is_read_once_at_construction,

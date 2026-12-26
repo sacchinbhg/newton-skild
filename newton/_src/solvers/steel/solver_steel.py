@@ -4835,6 +4835,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             markers = (markers,)
         self._drive_blocking_markers = tuple(markers)
         self._drive_saturation_active = False
+        # Copies of the held drive state for coupled iteration restarts, reserved when restarts are enabled.
+        self._drive_history_snapshot = None
         drive_stiffness_theta = float(drive_stiffness_theta)
         if not 0.0 <= drive_stiffness_theta <= 1.0:
             raise ValueError(f"drive_stiffness_theta must be in [0, 1], got {drive_stiffness_theta}")
@@ -7597,7 +7599,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         iteration_restart: bool = False,
         dt: float = 0.0,
     ) -> None:
-        """Schedule a save or rewind of friction-patch and rod-material history for the next step.
+        """Schedule a save or rewind of friction-patch, rod-material and held drive history for the next step.
 
         A kinematic write (joint or body state flags) also drops the carried kinematics of every
         articulation with ``reuse_kinematics`` on. When the coupler may restart a step, the next step
@@ -7618,7 +7620,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._fk_id_valid.zero_()
         if not self._coupling_iteration_restarts:
             return
-        if not self._friction_anchors_enabled and not (self._rod_material and self._rod_material.has_history):
+        if (
+            not self._friction_anchors_enabled
+            and not (self._rod_material and self._rod_material.has_history)
+            and not self._drive_saturation_active
+        ):
             return
         # step() runs both, so a graph captured from the coupled step records them; a reset cancels both.
         if iteration_restart:
@@ -7647,6 +7653,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._friction_patches.reserve_history_snapshot()
             if self._rod_material is not None:
                 self._rod_material.reserve_history_snapshot()
+            if self._drive_saturation_active and self._drive_history_snapshot is None:
+                # A restarted solve must read the held drive state of the step's start, not the first solve's.
+                self._drive_history_snapshot = tuple(wp.empty_like(live) for live in self._drive_history_arrays())
+
+    def _drive_history_arrays(self) -> tuple[wp.array, ...]:
+        """The held drive state of ``"total"`` saturation that a step carries into the next one."""
+        return (self._drive_held_force, self._drive_held_qd, self._drive_held_q, self._drive_start_qd)
 
     @override
     def coupling_eval_gravity_acceleration(
@@ -11542,6 +11555,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             # The constraint force on each limited drive DOF in the last step, and the velocity it belongs to.
             self._drive_held_force = wp.zeros_like(model.joint_qd)
             self._drive_held_qd = wp.full(model.joint_dof_count, float("nan"), dtype=wp.float32, device=device)
+            # The published joint coordinate of each limited drive DOF: a written state that keeps the velocity but
+            # moves the DOF does not continue the last step, so its held force does not count.
+            self._drive_held_q = wp.zeros_like(model.joint_qd)
             # The articulation of each tree DOF (-1 for loop-closure DOFs), to clear the history in reset().
             dof_articulation = np.full(max(model.joint_dof_count, 1), -1, dtype=np.int32)
             qd_start = model.joint_qd_start.numpy()
@@ -14568,14 +14584,21 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=self.model.device,
             )
         self._check_rigid_body_velocity_limit_slots()
+        drive_snapshot = self._drive_history_snapshot if self._drive_saturation_active else None
         if self._coupling_history_restore_pending:
             self._friction_patches.restore_history()
             if self._rod_material is not None and self._rod_material.has_history:
                 self._rod_material.transfer_history(restore=True)
+            if drive_snapshot is not None:
+                for live, saved in zip(self._drive_history_arrays(), drive_snapshot, strict=True):
+                    wp.copy(live, saved)
         elif self._coupling_history_snapshot_pending:
             self._friction_patches.snapshot_history()
             if self._rod_material is not None and self._rod_material.has_history:
                 self._rod_material.transfer_history(restore=False)
+            if drive_snapshot is not None:
+                for live, saved in zip(self._drive_history_arrays(), drive_snapshot, strict=True):
+                    wp.copy(saved, live)
         self._coupling_history_restore_pending = False
         self._coupling_history_snapshot_pending = False
         if self._contact_torsion_enabled:
@@ -16875,6 +16898,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 state_aug._joint_tau,
                 self._drive_held_force,
                 self._drive_held_qd,
+                self._drive_held_q,
                 self._drive_blocked,
             ],
             outputs=[self._aug_row_K, self._drive_start_qd],
@@ -16911,8 +16935,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._v_hat,
                 self._v_out,
                 state_out.joint_qd,
+                model.joint_q_start,
+                state_out.joint_q,
             ],
-            outputs=[self._drive_held_force, self._drive_held_qd],
+            outputs=[self._drive_held_force, self._drive_held_qd, self._drive_held_q],
             device=model.device,
         )
 

@@ -6100,6 +6100,7 @@ def saturate_augmented_drives(
     tau: wp.array[float],
     held_force: wp.array[float],
     held_qd: wp.array[float],
+    held_q: wp.array[float],
     drive_blocked: wp.array[int],
     # outputs
     row_K: wp.array[float],
@@ -6126,8 +6127,8 @@ def saturate_augmented_drives(
 
     ``held_force`` is the generalized force that the constraint solve (contacts, joint limits) put on the DOF in
     the previous step, measured by :func:`measure_augmented_drive_constraint_force`; it counts while the DOF
-    starts from the velocity that step published (``held_qd``). The test then adds it to ``F``. A drive that
-    this force holds at its limit, for example a finger pressed on an object, gets the line through the held
+    starts from the velocity and coordinate that step published (``held_qd``, ``held_q``). The test then adds it
+    to ``F``. A drive that this force holds at its limit, for example a finger pressed on an object, gets the line through the held
     end ``(dv_h, f_h)``, ``f_h = +-L``, and the free end ``(dv*, f*)`` without that force: the step ends on
     ``f = L`` when the constraint force repeats, for any closing speed and step, and ends on the free solution
     without a kick when the constraint lets go. When a contact of the step can stop the DOF in the drive's
@@ -6156,18 +6157,17 @@ def saturate_augmented_drives(
         return
     axis = dof - joint_qd_start[joint]
     qd = joint_qd[dof]
+    q = joint_q[joint_q_start[joint] + axis]
     target_pos = joint_target_pos[joint_target_q_start[joint] + axis]
-    u = -(
-        ke * (joint_q[joint_q_start[joint] + axis] - target_pos + stiffness_theta * dt * qd)
-        + kd * (qd - joint_target_vel[dof])
-    )
+    u = -(ke * (q - target_pos + stiffness_theta * dt * qd) + kd * (qd - joint_target_vel[dof]))
     f0 = wp.clamp(u, -limit, limit)
     # The other generalized forces: tau holds them plus the clamped drive force.
     other = tau[dof] - f0
-    # The previous step's constraint force on the DOF, while the DOF continues from that step's velocity.
+    # The previous step's constraint force on the DOF, while the DOF continues from that step's velocity and
+    # coordinate (a state written elsewhere with the same velocity, for example 0, does not continue it).
     held = float(0.0)
     held_dv = float(0.0)
-    if held_qd[dof] == qd:
+    if held_qd[dof] == qd and held_q[dof] == q:
         held = held_force[dof]
         held_dv = qd - start_qd[dof]
     start_qd[dof] = qd
@@ -6370,16 +6370,20 @@ def measure_augmented_drive_constraint_force(
     v_hat: wp.array[float],
     v_solved: wp.array[float],
     qd_published: wp.array[float],
+    joint_q_start: wp.array[int],
+    q_published: wp.array[float],
     # outputs
     held_force: wp.array[float],
     held_qd: wp.array[float],
+    held_q: wp.array[float],
 ):
     """Measure the constraint force on each effort-limited drive DOF for the next step's saturation test.
 
     The constraint solve changes the unconstrained velocity ``v_hat`` by ``H^-1 J^T lambda``. With the DOF's
     augmented diagonal ``h`` (subtree mass, armature and the step's implicit drive and damping terms) the force
     is ``h (v - v_hat) / dt``, exact for a DOF that carries its subtree alone and the per-DOF view of
-    :func:`saturate_augmented_drives` otherwise. ``held_qd`` records the published velocity the force belongs to.
+    :func:`saturate_augmented_drives` otherwise. ``held_qd`` and ``held_q`` record the published velocity and
+    joint coordinate the force belongs to (``held_q`` only where a force can be measured).
     """
     articulation, slot = wp.tid()
     if slot >= row_counts[articulation]:
@@ -6401,6 +6405,7 @@ def measure_augmented_drive_constraint_force(
     )
     if joint < 0:
         return
+    held_q[dof] = q_published[joint_q_start[joint] + dof - joint_qd_start[joint]]
     mass = _drive_dof_subtree_mass(
         articulation_start[articulation],
         articulation_joint_end[articulation],
