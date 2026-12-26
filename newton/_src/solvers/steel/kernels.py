@@ -36,6 +36,7 @@ from .friction_patches import (
     FrictionPatches,
     articulated_rolling_coefficient,
     free_rigid_angular_friction_coefficients,
+    warmstart_contact_decay,
     warmstart_dt_scale,
 )
 
@@ -4827,7 +4828,7 @@ def _gyro_skew(v: wp.vec3):
 
 
 @wp.func
-def _gyroscopic_velocity(inertia: wp.mat33, effective_inertia: wp.mat33, omega: wp.vec3, predicted: wp.vec3, dt: float):
+def _gyroscopic_step(inertia: wp.mat33, effective_inertia: wp.mat33, omega: wp.vec3, predicted: wp.vec3, dt: float):
     """Replace the explicit gyroscopic kick with energy-preserving Cayley updates.
 
     Every solve has the form ``(A-S) w = (A+S) u``, with symmetric positive
@@ -4835,6 +4836,12 @@ def _gyroscopic_velocity(inertia: wp.mat33, effective_inertia: wp.mat33, omega: 
     of fixed-point convergence. Updating S from the midpoint approximates
     implicit midpoint without an unconverged Newton step injecting energy.
     External torque remains in u; only the gyroscopic kick is replaced.
+
+    Also returns the body-frame rotation of the step: the product of each
+    microstep's Cayley rotation ``(0.5 * h * w_mid, 1)`` at its midpoint
+    angular velocity, unnormalized. Turning the body by it carries the
+    end-of-step angular momentum back onto the start-of-step one (see
+    ``free_rigid_rotation="midpoint"``).
     """
     scale = wp.max(effective_inertia[0, 0], wp.max(effective_inertia[1, 1], effective_inertia[2, 2]))
     a = effective_inertia / scale
@@ -4848,6 +4855,7 @@ def _gyroscopic_velocity(inertia: wp.mat33, effective_inertia: wp.mat33, omega: 
     microsteps = wp.int32(wp.clamp(wp.ceil(2.0 * wp.abs(dt) * speed_bound), 1.0, 32.0))
     h = dt / float(microsteps)
     w = u
+    turn = wp.quat_identity()
     for _ in range(microsteps):
         u = w
         energy = wp.dot(u, a * u)
@@ -4858,6 +4866,15 @@ def _gyroscopic_velocity(inertia: wp.mat33, effective_inertia: wp.mat33, omega: 
             w = candidate
             if wp.dot(delta, a * delta) <= 1.0e-12 * energy:
                 break
+        half = (0.25 * h) * (u + w)
+        turn = turn * wp.quat(half[0], half[1], half[2], 1.0)
+    return w, turn
+
+
+@wp.func
+def _gyroscopic_velocity(inertia: wp.mat33, effective_inertia: wp.mat33, omega: wp.vec3, predicted: wp.vec3, dt: float):
+    """The end-of-step angular velocity of :func:`_gyroscopic_step`."""
+    w, _turn = _gyroscopic_step(inertia, effective_inertia, omega, predicted, dt)
     return w
 
 
@@ -4902,10 +4919,26 @@ def apply_free_root_velocity_corrections(
     joint_qd: wp.array[float],
     dt: float,
     joint_active: wp.array[int],
+    midpoint_rotation: int,
     v_hat: wp.array[float],
+    midpoint_offset: wp.array[wp.vec3],
+    midpoint_frame: wp.array[wp.quat],
+    midpoint_inertia: wp.array[wp.mat33],
+    midpoint_velocity: wp.array[wp.vec3],
 ):
-    """Fuse free-root transport with the isolated rigid-body gyroscopic update."""
+    """Fuse free-root transport with the isolated rigid-body gyroscopic update.
+
+    With ``midpoint_rotation`` nonzero the body turns by the step's midpoint rotation instead of
+    its end-of-step angular velocity (``free_rigid_rotation="midpoint"``). The predicted velocity
+    is then expressed in the turned frame, and the root records what
+    :func:`apply_free_root_midpoint_rotation` needs after the solve: the angular velocity to add to
+    the solved one in the orientation update, the turned frame (zero when the body takes the
+    end-of-step update), its body-frame inertia and the predicted angular velocity.
+    """
     root_index = wp.tid()
+    if midpoint_rotation != 0:
+        midpoint_offset[root_index] = wp.vec3(0.0)
+        midpoint_frame[root_index] = wp.quat(0.0, 0.0, 0.0, 0.0)
     if joint_active[free_root_joint_indices[root_index]] == 0:
         return
     d = _active_free_root_dof_start(free_root_joint_indices, joint_qd_start, kinematic_joint_mask, root_index)
@@ -4962,9 +4995,149 @@ def apply_free_root_velocity_corrections(
     effective = wp.transpose(basis) * angular * basis
     omega = wp.quat_rotate_inv(rotation, w)
     predicted = wp.quat_rotate_inv(rotation, predicted_world)
-    corrected = wp.quat_rotate(rotation, _gyroscopic_velocity(inertia, effective, omega, predicted, dt))
+    if midpoint_rotation == 0:
+        corrected = wp.quat_rotate(rotation, _gyroscopic_velocity(inertia, effective, omega, predicted, dt))
+        for k in range(3):
+            v_hat[d + 3 + k] = corrected[k]
+        return
+    body_velocity, turn = _gyroscopic_step(inertia, effective, omega, predicted, dt)
+    # q and -q are one rotation; the integrator's Cayley quaternion (0.5 * dt * w, 1) needs a
+    # positive scalar part. Near a half turn per step it cannot represent the turn: keep the
+    # end-of-step update.
+    if turn[3] < 0.0:
+        turn = -turn
+    if turn[3] <= 1.0e-3 * wp.length(turn):
+        corrected = wp.quat_rotate(rotation, body_velocity)
+        for k in range(3):
+            v_hat[d + 3 + k] = corrected[k]
+        return
+    # The turn carries the end-of-step body angular momentum back onto the start-of-step one, so
+    # the world angular momentum is unchanged. The end-of-step velocity lives in the turned frame,
+    # and the integrator's update with dt * w_turn reproduces the turn exactly.
+    turned = rotation * wp.normalize(turn)
+    corrected = wp.quat_rotate(turned, body_velocity)
+    w_turn = (2.0 / dt) * wp.quat_rotate(rotation, wp.vec3(turn[0], turn[1], turn[2]) / turn[3])
     for k in range(3):
         v_hat[d + 3 + k] = corrected[k]
+    midpoint_offset[root_index] = w_turn - corrected
+    midpoint_frame[root_index] = turned
+    midpoint_inertia[root_index] = effective
+    midpoint_velocity[root_index] = corrected
+
+
+@wp.kernel
+def apply_free_root_midpoint_rotation(
+    free_root_joint_indices: wp.array[int],
+    joint_q_start: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_child: wp.array[int],
+    kinematic_joint_mask: wp.array[int],
+    body_com: wp.array[wp.vec3],
+    joint_X_c: wp.array[wp.transform],
+    free_root_rotation: wp.array[wp.quat],
+    midpoint_offset: wp.array[wp.vec3],
+    midpoint_frame: wp.array[wp.quat],
+    midpoint_inertia: wp.array[wp.mat33],
+    midpoint_velocity: wp.array[wp.vec3],
+    joint_q: wp.array[float],
+    joint_qd: wp.array[float],
+    joint_qdd: wp.array[float],
+    velocity: wp.array[float],
+    dt: float,
+    joint_active: wp.array[int],
+    joint_q_new: wp.array[float],
+    joint_qd_new: wp.array[float],
+    published_correction: wp.array[wp.vec3],
+):
+    """Turn a free root by its midpoint rotation and publish the angular velocity of its momentum.
+
+    The orientation is re-integrated with the solved angular velocity plus the turn's offset; the
+    center of mass keeps the position the integrator gave it. The constraint impulses change the
+    world angular momentum by ``H dw`` (``H`` the start-of-step angular mass matrix and ``dw`` the
+    solved minus the predicted angular velocity), and the gyroscopic turn keeps the predicted one.
+    The published angular velocity is the one that carries this momentum in the end-of-step pose,
+    so the contact moment does not also turn the body's spin (which tips a fast top over), capped
+    so that it carries no more kinetic energy than the prediction plus the impulses' work. The
+    correction added to ``joint_qd_new`` is stored in ``published_correction``. Without a constraint
+    velocity change (``velocity`` equal to the prediction) there is nothing to publish: the
+    predicted velocity already lives in the turned frame.
+    """
+    root_index = wp.tid()
+    published_correction[root_index] = wp.vec3(0.0)
+    joint = free_root_joint_indices[root_index]
+    if joint_active[joint] == 0 or kinematic_joint_mask[joint] != 0:
+        return
+    turned = midpoint_frame[root_index]
+    if turned[3] == 0.0 and turned[0] == 0.0 and turned[1] == 0.0 and turned[2] == 0.0:
+        return
+    c = joint_q_start[joint]
+    d = joint_qd_start[joint]
+    solved = wp.vec3(
+        joint_qd[d + 3] + joint_qdd[d + 3] * dt,
+        joint_qd[d + 4] + joint_qdd[d + 4] * dt,
+        joint_qd[d + 5] + joint_qdd[d + 5] * dt,
+    )
+    w = solved + midpoint_offset[root_index]
+    r = wp.quat(joint_q[c + 3], joint_q[c + 4], joint_q[c + 5], joint_q[c + 6])
+    r_new = wp.normalize(r + wp.quat(w, 0.0) * r * (0.5 * dt))
+    r_old = wp.quat(joint_q_new[c + 3], joint_q_new[c + 4], joint_q_new[c + 5], joint_q_new[c + 6])
+    child_rotation = wp.transform_get_rotation(joint_X_c[joint])
+    r_ac = wp.transform_point(wp.transform_inverse(joint_X_c[joint]), body_com[joint_child[joint]])
+    p_old = wp.vec3(joint_q_new[c + 0], joint_q_new[c + 1], joint_q_new[c + 2])
+    p_new = p_old + wp.quat_rotate(r_old, r_ac) - wp.quat_rotate(r_new, r_ac)
+    for k in range(3):
+        joint_q_new[c + k] = p_new[k]
+    for k in range(4):
+        joint_q_new[c + 3 + k] = r_new[k]
+
+    predicted = midpoint_velocity[root_index]
+    change = wp.vec3(velocity[d + 3], velocity[d + 4], velocity[d + 5]) - predicted
+    if change[0] == 0.0 and change[1] == 0.0 and change[2] == 0.0:
+        return
+    inertia = midpoint_inertia[root_index]
+    start = free_root_rotation[root_index]
+    momentum = wp.quat_rotate(turned, inertia * wp.quat_rotate_inv(turned, predicted))
+    momentum = momentum + wp.quat_rotate(start, inertia * wp.quat_rotate_inv(start, change))
+    end = r_new * wp.quat_inverse(child_rotation)
+    published = wp.quat_rotate(end, wp.inverse(inertia) * wp.quat_rotate_inv(end, momentum))
+    # Energy guard: turning the body by the constraint velocity change moves its inertia under the
+    # fixed momentum, which can add kinetic energy at first order in dt. Never publish more than the
+    # predicted energy plus the impulses' work, dL . (w_pred + dw / 2) with the start-of-step angular
+    # mass matrix (as the solve measures it): scale the published velocity down to that budget.
+    solved_body = wp.quat_rotate_inv(start, predicted + change)
+    predicted_start = wp.quat_rotate_inv(start, predicted)
+    predicted_turned = wp.quat_rotate_inv(turned, predicted)
+    budget = wp.dot(predicted_turned, inertia * predicted_turned) + (
+        wp.dot(solved_body, inertia * solved_body) - wp.dot(predicted_start, inertia * predicted_start)
+    )
+    published_body = wp.quat_rotate_inv(end, published)
+    energy = wp.dot(published_body, inertia * published_body)
+    if energy > budget and budget > 0.0:
+        published = published * wp.sqrt(budget / energy)
+    correction = published - (predicted + change)
+    for k in range(3):
+        joint_qd_new[d + 3 + k] = joint_qd_new[d + 3 + k] + correction[k]
+    published_correction[root_index] = correction
+
+
+@wp.kernel
+def add_free_root_angular_velocity_offset(
+    free_root_joint_indices: wp.array[int],
+    joint_qd_start: wp.array[int],
+    kinematic_joint_mask: wp.array[int],
+    joint_active: wp.array[int],
+    offset: wp.array[wp.vec3],
+    joint_qd: wp.array[float],
+):
+    """Add a free root's angular ``offset`` to its published angular velocity."""
+    root_index = wp.tid()
+    joint = free_root_joint_indices[root_index]
+    if joint_active[joint] == 0 or kinematic_joint_mask[joint] != 0:
+        return
+    o = offset[root_index]
+    d = joint_qd_start[joint]
+    for k in range(3):
+        joint_qd[d + 3 + k] = joint_qd[d + 3 + k] + o[k]
 
 
 @wp.kernel
@@ -10120,6 +10293,10 @@ def gather_contact_warmstart(
     row_contact: wp.array2d[int],
     contact_units: wp.array[float],
     decay: float,
+    articulated_decay: float,
+    contact_art_a: wp.array[int],
+    contact_art_b: wp.array[int],
+    art_articulated: wp.array[wp.int32],
     dt: float,
     history: wp.array[float],
     contact_generation: wp.array[wp.int32],
@@ -10127,10 +10304,16 @@ def gather_contact_warmstart(
     history_generation: wp.array[wp.int32],
     history_stream: wp.array[wp.int32],
     max_constraints: int,
+    prev_support: wp.array2d[float],
+    has_support: int,
     # in/out
     impulses: wp.array2d[float],
+    support: wp.array2d[float],
 ):
     """Seed the impulses of one row family (dense or free-body) from the previous step by contact identity.
+
+    With ``has_support``, the contact rows' static support estimate (``prev_support`` to ``support``) is carried
+    the same way, scaled by the step ratio only.
 
     ``prev_slot_sorted`` maps a contact's index in the contact set the previous step
     solved to its first row then, so contacts keep their impulses when their rows move.
@@ -10143,7 +10326,8 @@ def gather_contact_warmstart(
     refer to an unsolved set.
     A friction row is seeded only when both steps allocated it for the contact
     (contacts may change between one and three rows). Unmatched contacts stay cold.
-    Seeded impulses are scaled by ``decay`` and by ``dt / history[0]``, the ratio of the
+    Seeded impulses are scaled by the contact's decay (:func:`warmstart_contact_decay`: ``articulated_decay`` when a
+    side is an articulated body, else ``decay``) and by ``dt / history[0]``, the ratio of the
     step to the previous one (impulses are proportional to the step for steady loads),
     then the tangent impulse is transported to the current tangent frame and clamped to
     the current friction cone.
@@ -10170,6 +10354,7 @@ def gather_contact_warmstart(
     if mi < 0:
         return
     dt_scale = warmstart_dt_scale(dt, history)
+    carried = warmstart_contact_decay(c, decay, articulated_decay, contact_art_a, contact_art_b, art_articulated)
     prev_slot = prev_slot_sorted[mi]
     if prev_slot < 0 or prev_slot >= max_constraints:
         return
@@ -10178,7 +10363,9 @@ def gather_contact_warmstart(
         propagation_row_type_of(row_type, world, new_slot) == PGS_CONSTRAINT_TYPE_CONTACT
         and propagation_row_type_of(prev_row_type, world, prev_slot) == PGS_CONSTRAINT_TYPE_CONTACT
     ):
-        impulses[world, new_slot] = decay * dt_scale * prev_impulses[world, prev_slot]
+        impulses[world, new_slot] = carried * dt_scale * prev_impulses[world, prev_slot]
+        if has_support != 0:
+            support[world, new_slot] = dt_scale * prev_support[world, prev_slot]
     for r in range(1, 3):
         new_r = new_slot + r
         prev_r = prev_slot + r
@@ -10190,7 +10377,7 @@ def gather_contact_warmstart(
             and propagation_row_type_of(prev_row_type, world, prev_r) == PGS_CONSTRAINT_TYPE_FRICTION
             and propagation_row_parent_of(prev_row_parent, world, prev_r) == prev_slot
         ):
-            impulses[world, new_r] = decay * dt_scale * prev_impulses[world, prev_r]
+            impulses[world, new_r] = carried * dt_scale * prev_impulses[world, prev_r]
 
     _transport_warmstart_contact(
         contact_normal[c],
@@ -10394,6 +10581,329 @@ def apply_mf_warmstart_impulses(
         if mf_local_body_b[world, i] == local_body:
             delta_velocity += mf_MiJt_b[world, i, component] * impulse
     velocity[global_dof] += delta_velocity
+
+
+@wp.kernel
+def sweep_mf_contact_support(
+    mf_constraint_count: wp.array[int],
+    mf_row_type: wp.array2d[int],
+    mf_body_count: wp.array[int],
+    mf_body_dof_start: wp.array2d[int],
+    mf_local_body_a: wp.array2d[int],
+    mf_local_body_b: wp.array2d[int],
+    mf_J_a: wp.array3d[float],
+    mf_J_b: wp.array3d[float],
+    mf_MiJt_a: wp.array3d[float],
+    mf_MiJt_b: wp.array3d[float],
+    mf_eff_mass_inv: wp.array2d[float],
+    mf_phi: wp.array2d[float],
+    mf_body_a: wp.array2d[int],
+    mf_body_b: wp.array2d[int],
+    body_radius: wp.array[float],
+    touch_fraction: float,
+    joint_qdd: wp.array[float],
+    dt: float,
+    sweeps: int,
+    sweep_tolerance: float,
+    decay: float,
+    # in/out
+    support: wp.array2d[float],
+    velocity: wp.array2d[float],
+    # out
+    mf_impulses: wp.array2d[float],
+    prev_support: wp.array2d[float],
+):
+    """Advance each world's static support estimate of its free-body contact normals and seed the solve with it.
+
+    The support problem is the step's contact problem without the start velocity, the Baumgarte push-out,
+    the restitution targets and the speculative allowance: from the velocity ``dt * qdd`` that the applied
+    and gravity loads alone give, no touching normal row may close. A row counts as touching while its
+    gap is at most ``touch_fraction`` times the smaller radius of its bodies; other rows hold no support.
+    The fixed band keeps the estimate from following small tilts of a rocking body. ``sweeps`` projected Gauss-Seidel sweeps continue from the estimate carried from the
+    previous step, so the estimate converges over steps to the impulses that hold the static loads. It
+    depends on the configuration and the loads only, not on the motion, so seeding the solve with it
+    carries no lagged dynamic impulse into the next step. Friction rows keep their own warm start.
+    """
+    world = wp.tid()
+    rows = mf_constraint_count[world]
+    bodies = mf_body_count[world]
+    for b in range(bodies):
+        start = mf_body_dof_start[world, b]
+        for k in range(6):
+            velocity[world, 6 * b + k] = dt * joint_qdd[start + k]
+    for i in range(rows):
+        if mf_row_type[world, i] != PGS_CONSTRAINT_TYPE_CONTACT:
+            continue
+        impulse = support[world, i]
+        if impulse == 0.0:
+            continue
+        la = mf_local_body_a[world, i]
+        lb = mf_local_body_b[world, i]
+        if la >= 0:
+            for k in range(6):
+                velocity[world, 6 * la + k] += mf_MiJt_a[world, i, k] * impulse
+        if lb >= 0:
+            for k in range(6):
+                velocity[world, 6 * lb + k] += mf_MiJt_b[world, i, k] * impulse
+    for i in range(rows):
+        if mf_row_type[world, i] != PGS_CONSTRAINT_TYPE_CONTACT or support[world, i] == 0.0:
+            continue
+        ba = mf_body_a[world, i]
+        bb = mf_body_b[world, i]
+        radius = float(1.0e30)
+        if ba >= 0:
+            radius = body_radius[ba]
+        if bb >= 0:
+            radius = wp.min(radius, body_radius[bb])
+        if mf_phi[world, i] > touch_fraction * radius:
+            # An open row drops its carried support.
+            impulse = -support[world, i]
+            support[world, i] = 0.0
+            la = mf_local_body_a[world, i]
+            lb = mf_local_body_b[world, i]
+            if la >= 0:
+                for k in range(6):
+                    velocity[world, 6 * la + k] += mf_MiJt_a[world, i, k] * impulse
+            if lb >= 0:
+                for k in range(6):
+                    velocity[world, 6 * lb + k] += mf_MiJt_b[world, i, k] * impulse
+    for _sweep in range(sweeps):
+        moved = bool(False)
+        for i in range(rows):
+            if mf_row_type[world, i] != PGS_CONSTRAINT_TYPE_CONTACT:
+                continue
+            la = mf_local_body_a[world, i]
+            lb = mf_local_body_b[world, i]
+            # Touching rows hold the load; rows separated by more than the touch tolerance hold none.
+            ba = mf_body_a[world, i]
+            bb = mf_body_b[world, i]
+            radius = float(1.0e30)
+            if ba >= 0:
+                radius = body_radius[ba]
+            if bb >= 0:
+                radius = wp.min(radius, body_radius[bb])
+            if mf_phi[world, i] > touch_fraction * radius:
+                continue
+            jv = float(0.0)
+            if la >= 0:
+                for k in range(6):
+                    jv += mf_J_a[world, i, k] * velocity[world, 6 * la + k]
+            if lb >= 0:
+                for k in range(6):
+                    jv += mf_J_b[world, i, k] * velocity[world, 6 * lb + k]
+            old = support[world, i]
+            new = wp.max(old - jv * mf_eff_mass_inv[world, i], 0.0)
+            delta = new - old
+            if wp.abs(delta) > sweep_tolerance * wp.max(old, new):
+                moved = True
+            if delta != 0.0:
+                support[world, i] = new
+                if la >= 0:
+                    for k in range(6):
+                        velocity[world, 6 * la + k] += mf_MiJt_a[world, i, k] * delta
+                if lb >= 0:
+                    for k in range(6):
+                        velocity[world, 6 * lb + k] += mf_MiJt_b[world, i, k] * delta
+        if not moved:
+            # Converged: every row moved less than the tolerance in this sweep.
+            break
+    # The carried impulses hold ``decay`` times the previous step's; decay them toward the support estimate.
+    # The estimate then moves to its history (this step's row order) and its buffer is cleared for the next
+    # step's gather.
+    for i in range(rows):
+        value = support[world, i]
+        if mf_row_type[world, i] == PGS_CONSTRAINT_TYPE_CONTACT:
+            mf_impulses[world, i] += (1.0 - decay) * value
+        prev_support[world, i] = value
+        support[world, i] = 0.0
+
+
+@wp.func
+def _support_row_open(
+    mf_phi: wp.array2d[float],
+    mf_body_a: wp.array2d[int],
+    mf_body_b: wp.array2d[int],
+    body_radius: wp.array[float],
+    touch_fraction: float,
+    world: int,
+    i: int,
+):
+    """Whether a free-body normal row is separated by more than the support estimate's touch tolerance."""
+    ba = mf_body_a[world, i]
+    bb = mf_body_b[world, i]
+    radius = float(1.0e30)
+    if ba >= 0:
+        radius = body_radius[ba]
+    if bb >= 0:
+        radius = wp.min(radius, body_radius[bb])
+    return mf_phi[world, i] > touch_fraction * radius
+
+
+@wp.func_native(
+    """
+auto v = x;
+#if defined(__CUDA_ARCH__)
+for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+v = __shfl_sync(0xffffffff, v, 0);
+#endif
+return v;
+"""
+)
+def _warp_sum8_f32(x: float) -> float:
+    """Sum of ``x`` over lanes 0-7 of a warp (all lanes must call it; ``x`` is zero on the other lanes). Every lane
+    gets lane 0's sum, so all lanes agree bit for bit."""
+    ...
+
+
+@wp.func_native(
+    """
+#if defined(__CUDA_ARCH__)
+unsigned m = __ballot_sync(0xffffffff, flag != 0);
+return __popc(m & ((1u << (threadIdx.x & 31)) - 1u));
+#else
+return 0;
+#endif
+"""
+)
+def _warp_lanes_before(flag: int) -> int:
+    """Number of lanes below this one in the warp whose ``flag`` is set (all lanes must call it)."""
+    ...
+
+
+@wp.func_native(
+    """
+#if defined(__CUDA_ARCH__)
+return __popc(__ballot_sync(0xffffffff, flag != 0));
+#else
+return flag != 0;
+#endif
+"""
+)
+def _warp_count(flag: int) -> int:
+    """Number of lanes in the warp whose ``flag`` is set (all lanes must call it)."""
+    ...
+
+
+@wp.func_native(
+    """
+#if defined(__CUDA_ARCH__)
+__syncwarp();
+#endif
+"""
+)
+def _warp_sync():
+    """Order the warp's earlier memory writes before its later reads."""
+    ...
+
+
+@wp.kernel
+def sweep_mf_contact_support_warp(
+    mf_constraint_count: wp.array[int],
+    mf_row_type: wp.array2d[int],
+    mf_body_count: wp.array[int],
+    mf_body_dof_start: wp.array2d[int],
+    mf_local_body_a: wp.array2d[int],
+    mf_local_body_b: wp.array2d[int],
+    mf_J_a: wp.array3d[float],
+    mf_J_b: wp.array3d[float],
+    mf_MiJt_a: wp.array3d[float],
+    mf_MiJt_b: wp.array3d[float],
+    mf_eff_mass_inv: wp.array2d[float],
+    mf_phi: wp.array2d[float],
+    mf_body_a: wp.array2d[int],
+    mf_body_b: wp.array2d[int],
+    body_radius: wp.array[float],
+    touch_fraction: float,
+    joint_qdd: wp.array[float],
+    dt: float,
+    sweeps: int,
+    sweep_tolerance: float,
+    decay: float,
+    # in/out
+    support: wp.array2d[float],
+    velocity: wp.array2d[float],
+    touching_rows: wp.array2d[int],
+    # out
+    mf_impulses: wp.array2d[float],
+    prev_support: wp.array2d[float],
+):
+    """:func:`sweep_mf_contact_support` with one warp per world: launch ``32 * worlds`` threads with a block size
+    that is a multiple of 32, so that each warp is one world.
+
+    The lanes first list the world's touching contact rows in parallel (32 rows at a time, with a ballot) and drop
+    the support of open rows; the serial sweeps then visit only the listed rows. Lane ``k < 6`` owns velocity
+    component ``k`` of every body, so each lane reads only the velocity entries it wrote, and a warp shuffle sum
+    forms each row's ``J v``. Every lane computes the same row update and writes the same support value."""
+    thread = wp.tid()
+    world = thread // 32
+    lane = thread % 32
+    rows = mf_constraint_count[world]
+    bodies = mf_body_count[world]
+    count = int(0)
+    for base in range(0, rows, 32):
+        i = base + lane
+        touching = int(0)
+        if i < rows:
+            if mf_row_type[world, i] == PGS_CONSTRAINT_TYPE_CONTACT:
+                if _support_row_open(mf_phi, mf_body_a, mf_body_b, body_radius, touch_fraction, world, i):
+                    support[world, i] = 0.0
+                else:
+                    touching = 1
+        slot = count + _warp_lanes_before(touching)
+        if touching != 0:
+            touching_rows[world, slot] = i
+        count += _warp_count(touching)
+    _warp_sync()
+    if lane < 6:
+        for b in range(bodies):
+            velocity[world, 6 * b + lane] = dt * joint_qdd[mf_body_dof_start[world, b] + lane]
+        for n in range(count):
+            i = touching_rows[world, n]
+            impulse = support[world, i]
+            if impulse != 0.0:
+                la = mf_local_body_a[world, i]
+                lb = mf_local_body_b[world, i]
+                if la >= 0:
+                    velocity[world, 6 * la + lane] += mf_MiJt_a[world, i, lane] * impulse
+                if lb >= 0:
+                    velocity[world, 6 * lb + lane] += mf_MiJt_b[world, i, lane] * impulse
+    for _sweep in range(sweeps):
+        moved = bool(False)
+        for n in range(count):
+            i = touching_rows[world, n]
+            la = mf_local_body_a[world, i]
+            lb = mf_local_body_b[world, i]
+            old = support[world, i]
+            part = float(0.0)
+            if lane < 6:
+                if la >= 0:
+                    part += mf_J_a[world, i, lane] * velocity[world, 6 * la + lane]
+                if lb >= 0:
+                    part += mf_J_b[world, i, lane] * velocity[world, 6 * lb + lane]
+            jv = _warp_sum8_f32(part)
+            new = wp.max(old - jv * mf_eff_mass_inv[world, i], 0.0)
+            delta = new - old
+            if wp.abs(delta) > sweep_tolerance * wp.max(old, new):
+                moved = True
+            if delta != 0.0:
+                if lane < 6:
+                    if la >= 0:
+                        velocity[world, 6 * la + lane] += mf_MiJt_a[world, i, lane] * delta
+                    if lb >= 0:
+                        velocity[world, 6 * lb + lane] += mf_MiJt_b[world, i, lane] * delta
+                support[world, i] = new
+        if not moved:
+            break
+    # Same row-to-lane map as the listing pass, so each lane reads the open rows it zeroed. The estimate moves to
+    # its history and its buffer is cleared for the next step's gather.
+    for base in range(0, rows, 32):
+        i = base + lane
+        if i < rows:
+            value = support[world, i]
+            if mf_row_type[world, i] == PGS_CONSTRAINT_TYPE_CONTACT:
+                mf_impulses[world, i] += (1.0 - decay) * value
+            prev_support[world, i] = value
+            support[world, i] = 0.0
 
 
 # =============================================================================
