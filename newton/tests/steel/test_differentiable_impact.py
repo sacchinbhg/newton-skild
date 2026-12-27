@@ -174,16 +174,40 @@ class _PushRollout:
             self.pipeline.collide(self.states[k], self.contacts)
             if gradient:
                 with tape:
-                    wp.launch(_write_force, dim=1, inputs=[self.theta], outputs=[self.controls[k].joint_f])
+                    wp.launch(
+                        _write_force,
+                        dim=1,
+                        inputs=[self.theta],
+                        outputs=[self.controls[k].joint_f],
+                        device=self.model.device,
+                    )
                     self.solver.step(self.states[k], self.states[k + 1], self.controls[k], self.contacts, self.dt)
             else:
-                wp.launch(_write_force, dim=1, inputs=[self.theta], outputs=[self.controls[k].joint_f])
+                wp.launch(
+                    _write_force,
+                    dim=1,
+                    inputs=[self.theta],
+                    outputs=[self.controls[k].joint_f],
+                    device=self.model.device,
+                )
                 self.solver.step(self.states[k], self.states[k + 1], self.controls[k], self.contacts, self.dt)
         if not gradient:
-            wp.launch(_box_target_loss, dim=1, inputs=[self.states[-1].joint_q, 0.1], outputs=[self.loss])
+            wp.launch(
+                _box_target_loss,
+                dim=1,
+                inputs=[self.states[-1].joint_q, 0.1],
+                outputs=[self.loss],
+                device=self.model.device,
+            )
             return float(self.loss.numpy()[0])
         with tape:
-            wp.launch(_box_target_loss, dim=1, inputs=[self.states[-1].joint_q, 0.1], outputs=[self.loss])
+            wp.launch(
+                _box_target_loss,
+                dim=1,
+                inputs=[self.states[-1].joint_q, 0.1],
+                outputs=[self.loss],
+                device=self.model.device,
+            )
         tape.backward(self.loss)
         loss, grad = float(self.loss.numpy()[0]), float(self.theta.grad.numpy()[0])
         tape.zero()
