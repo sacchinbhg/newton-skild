@@ -16552,6 +16552,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         return [
             self._vmm_step_contact_count(contacts),
             contacts.rigid_contact_normal,
+            contacts.rigid_contact_shape0,
+            contacts.rigid_contact_shape1,
+            self.model.shape_body,
             *self._contact_row_impulse_inputs(),
             inv_dt,
         ]
@@ -18501,6 +18504,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 row_parent,
                 contacts.rigid_contact_normal,
                 self._ws_prev_contact_normal,
+                contacts.rigid_contact_shape0,
+                contacts.rigid_contact_shape1,
+                self.model.shape_body,
                 row_mu,
                 self._propagation_row_contact if route == 2 else self._no_row_contact,
                 self._contact_units,

@@ -2270,9 +2270,10 @@ class TestSteelPersistentContacts(unittest.TestCase):
         # Seed both owners of the previous solve's tangent impulse. Persistent
         # anchors take precedence over the contact-matched cache when carried.
         patches = solver._friction_patches
-        tangent, _ = contact_tangent_basis(-old_normal)
+        flipped = bool(patches.current.flipped.numpy()[0])
+        tangent, _ = contact_tangent_basis(-old_normal, flipped)
         tangent *= 0.5
-        if patches.current.flipped.numpy()[0]:
+        if flipped:
             tangent = -tangent
         anchor_body = int(patches.current.body_a.numpy()[0])
         if anchor_body >= 0:

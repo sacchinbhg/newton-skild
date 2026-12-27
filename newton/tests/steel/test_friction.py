@@ -18,6 +18,7 @@ from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.friction import (
     FRICTION_PAIR_CUDA,
     PATCH_ELLIPSOID_CUDA,
+    contact_pair_reversed,
     contact_plane_basis,
     contact_tangent_basis,
     coupled_contact_cuda,
@@ -4260,44 +4261,143 @@ def test_split_box_rests_with_either_shape_order(test, device):
 
 
 def test_contact_tangent_basis_is_odd_in_the_normal(test, device):
-    """``contact_tangent_basis(-n) == -contact_tangent_basis(n)``; it is the plane basis for an upper normal.
+    """``contact_tangent_basis(-n, not r) == -contact_tangent_basis(n, r)``; it is the plane basis unless reversed.
 
-    For a lower normal the two bases share ``t0`` and differ in the sign of ``t1``, bitwise. The CUDA compiler may
-    contract the two calls for ``n`` and ``-n`` differently, so they agree to float rounding there.
+    A reversed pair shares ``t0`` with the plane basis and negates ``t1``, bitwise. The CUDA compiler may contract the
+    two calls for ``n`` and ``-n`` differently, so they agree to float rounding there.
     """
 
     @wp.kernel
     def bases(normals: wp.array[wp.vec3], out: wp.array2d[wp.vec3]):
         i = wp.tid()
         n = normals[i]
-        t0, t1 = contact_tangent_basis(n)
-        m0, m1 = contact_tangent_basis(-n)
+        t0, t1 = contact_tangent_basis(n, False)
+        m0, m1 = contact_tangent_basis(-n, True)
         p0, p1 = contact_plane_basis(n)
+        r0, r1 = contact_tangent_basis(n, True)
         out[i, 0] = t0
         out[i, 1] = t1
         out[i, 2] = m0
         out[i, 3] = m1
         out[i, 4] = p0
         out[i, 5] = p1
+        out[i, 6] = r0
+        out[i, 7] = r1
 
     rng = np.random.default_rng(7)
     normals = rng.normal(size=(512, 3))
     normals /= np.linalg.norm(normals, axis=1, keepdims=True)
     axes = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0], [1, 0, 1e-9], [0, 1, -1e-9]], dtype=np.float64)
     normals = np.concatenate([normals, axes, -axes]).astype(np.float32)
-    out = wp.zeros((len(normals), 6), dtype=wp.vec3, device=device)
+    out = wp.zeros((len(normals), 8), dtype=wp.vec3, device=device)
     wp.launch(bases, len(normals), [wp.array(normals, dtype=wp.vec3, device=device)], [out], device=device)
-    t0, t1, m0, m1, p0, p1 = (out.numpy()[:, k] for k in range(6))
+    t0, t1, m0, m1, p0, p1, r0, r1 = (out.numpy()[:, k] for k in range(8))
     atol = 0.0 if device.is_cpu else 1.0e-6
     np.testing.assert_allclose(m0, -t0, rtol=0.0, atol=atol)
     np.testing.assert_allclose(m1, -t1, rtol=0.0, atol=atol)
     n = normals
-    upper = (n[:, 2] > 0) | ((n[:, 2] == 0) & ((n[:, 1] > 0) | ((n[:, 1] == 0) & (n[:, 0] > 0))))
     np.testing.assert_array_equal(t0, p0)
-    np.testing.assert_array_equal(t1[upper], p1[upper])
-    np.testing.assert_array_equal(t1[~upper], -p1[~upper])
+    np.testing.assert_array_equal(t1, p1)
+    np.testing.assert_array_equal(r0, p0)
+    np.testing.assert_array_equal(r1, -p1)
     np.testing.assert_allclose(np.einsum("ij,ij->i", t0, t1), 0.0, atol=1.0e-6)
     np.testing.assert_allclose(np.einsum("ij,ij->i", t0, n), 0.0, atol=1.0e-6)
+
+
+def test_contact_tangent_basis_is_continuous_across_the_horizontal(test, device):
+    """Two nearly equal normals of one body order get nearly equal tangents, also on either side of ``z = 0``.
+
+    The sign of ``t1`` follows the pair's body order alone; one taken from each normal's half space gave the two
+    normals of a friction patch opposite ``t1``.
+    """
+
+    @wp.kernel
+    def bases(normals: wp.array[wp.vec3], out: wp.array2d[wp.vec3]):
+        i = wp.tid()
+        t0, t1 = contact_tangent_basis(normals[i], False)
+        out[i, 0] = t0
+        out[i, 1] = t1
+
+    # Horizontal normals (the capsule side of the patch below) tilted by 1e-5 across z = 0. The plane basis turns
+    # around its own poles, +/-x, so the normals stay away from them.
+    base = np.array([[0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.6, 0.8, 0.0], [-0.8, 0.6, 0.0]])
+    tilt = np.array([0.0, 0.0, 1.0e-5])
+    normals = np.concatenate([base + tilt, base - tilt])
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    out = wp.zeros((len(normals), 2), dtype=wp.vec3, device=device)
+    wp.launch(
+        bases, len(normals), [wp.array(normals.astype(np.float32), dtype=wp.vec3, device=device)], [out], device=device
+    )
+    upper, lower = out.numpy()[: len(base)], out.numpy()[len(base) :]
+    np.testing.assert_allclose(upper, lower, atol=1.0e-4)
+
+
+def test_contact_pair_reversed_matches_the_patch_key(test, device):
+    """``contact_pair_reversed`` is the patch frame's ``flipped``: bodies by index, then static shapes by index."""
+
+    @wp.kernel
+    def reversed_pairs(shape_body: wp.array[int], shape_a: wp.array[int], shape_b: wp.array[int], out: wp.array[int]):
+        i = wp.tid()
+        out[i] = int(contact_pair_reversed(shape_body, shape_a[i], shape_b[i]))
+
+    shape_body = np.array([2, 0, -1, 1, -1], dtype=np.int32)
+    pairs = [(0, 1), (1, 0), (0, 2), (2, 0), (2, 4), (4, 2), (3, 0), (0, 3), (-1, 0), (0, -1), (2, -1), (-1, 4)]
+    expected = [1, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, 1]
+    shape_a, shape_b = (wp.array([p[k] for p in pairs], dtype=int, device=device) for k in range(2))
+    out = wp.zeros(len(pairs), dtype=int, device=device)
+    wp.launch(
+        reversed_pairs,
+        len(pairs),
+        [wp.array(shape_body, dtype=int, device=device), shape_a, shape_b],
+        [out],
+        device=device,
+    )
+    np.testing.assert_array_equal(out.numpy(), expected)
+
+
+def _capsule_patch_deceleration(device, offsets_z, steps=1, dt=1.0 / 120.0, iterations=64, **options):
+    """Axial deceleration of a body sliding at 1 m/s along a static capsule on two spheres (one friction patch).
+
+    The capsule lies along x (radius 7 cm, half height 30 cm), gravity is -y. The body holds two 4 cm spheres at
+    x = -/+4 cm with z offsets ``offsets_z``, so the two contact normals point along +y, tilted by about
+    ``offset / 0.11`` in z. mu 0.5: Coulomb friction decelerates the body by ``mu g = 4.905`` m/s^2.
+    """
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Y, gravity=(0.0, -9.81, 0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, mu_torsional=0.0, mu_rolling=0.0, density=1000.0)
+    along_x = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.5 * np.pi)
+    builder.add_shape_capsule(-1, xform=wp.transform(wp.vec3(0.0), along_x), radius=0.07, half_height=0.3, cfg=cfg)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.11, 0.0), wp.quat_identity()))
+    for x, z in zip((-0.04, 0.04), offsets_z, strict=True):
+        builder.add_shape_sphere(body, xform=wp.transform(wp.vec3(x, 0.0, z), wp.quat_identity()), radius=0.04, cfg=cfg)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, iterations=iterations, **options)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    states = [model.state(), model.state()]
+    control = model.control()
+    qd = states[0].joint_qd.numpy()
+    qd[0] = 1.0
+    states[0].joint_qd.assign(qd)
+    newton.eval_fk(model, states[0].joint_q, states[0].joint_qd, states[0])
+    for _ in range(steps):
+        pipeline.collide(states[0], contacts)
+        states[0].clear_forces()
+        solver.step(states[0], states[1], control, contacts, dt)
+        states.reverse()
+    return (1.0 - float(states[0].body_qd.numpy()[body][0])) / (steps * dt)
+
+
+def test_patch_normals_straddling_the_horizontal_keep_full_friction(test, device):
+    """A two-anchor patch whose normals tilt to either side of ``z = 0`` keeps the full sliding friction ``mu g``.
+
+    The two contacts of the body sliding along the capsule share a patch with normals tilted by +/-9e-6 in z. With the
+    sign of each anchor's ``t1`` taken from its own normal, the ellipsoid saw the axial slide as a couple and halved
+    the deceleration (2.51 instead of 4.90 m/s^2).
+    """
+    for limit_surface, offsets in itertools.product(("anchors", "ellipsoid"), ((-1.0e-6, 1.0e-6), (1.0e-6, 1.0e-6))):
+        with test.subTest(limit_surface=limit_surface, offsets=offsets):
+            decel = _capsule_patch_deceleration(device, offsets, friction_patch_limit_surface=limit_surface)
+            test.assertAlmostEqual(decel, 0.5 * 9.81, delta=0.01)
 
 
 class TestSteelFrictionPatchEllipsoid(unittest.TestCase):
@@ -4317,6 +4417,9 @@ for _fn in (
     test_split_box_moves_as_with_one_shape_order,
     test_split_box_rests_with_either_shape_order,
     test_contact_tangent_basis_is_odd_in_the_normal,
+    test_contact_tangent_basis_is_continuous_across_the_horizontal,
+    test_contact_pair_reversed_matches_the_patch_key,
+    test_patch_normals_straddling_the_horizontal_keep_full_friction,
 ):
     add_function_test(TestSteelFrictionPatchEllipsoid, _fn.__name__, _fn, devices=get_test_devices())
 

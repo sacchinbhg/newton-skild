@@ -78,7 +78,7 @@ from ...math.spatial import velocity_at_point
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, JointType, ShapeFrictionMode
 from ..solver import contact_friction_mode
 from . import vmm as _vmm
-from .friction import contact_plane_basis, contact_tangent_basis, patch_ellipsoid_measure
+from .friction import contact_pair_reversed, contact_plane_basis, contact_tangent_basis, patch_ellipsoid_measure
 
 # Steel orders its own order-dependent atomics; Warp's deterministic lowering would overflow on its loops.
 # Every Steel kernel module sets this option.
@@ -294,7 +294,8 @@ def _prepare(
     frame.gap[c] = gap
     surface_a = _surface_point(q, a, point0[c], n, -margin0[c])
     surface_b = _surface_point(q, b, point1[c], n, margin1[c])
-    flip = int(ka > kb)
+    # contact_tangent_basis orients each row's tangents by this same order.
+    flip = int(contact_pair_reversed(shape_body, sa, sb))
     if flip != 0:
         t = a
         a = b
@@ -1458,7 +1459,7 @@ def _build(
                 n = -n
             patches.point_a[c] = pa
             patches.point_b[c] = pb
-            t0, t1 = contact_tangent_basis(n)
+            t0, t1 = contact_tangent_basis(n, frame.flipped[c] != 0)
             if frame.flipped[c] != 0:
                 error = -error
             patches.phi[c] = wp.vec2(wp.dot(t0, error), wp.dot(t1, error))
@@ -2654,8 +2655,8 @@ def orient_mf_patch_rows(
     Exchanging a row's sides (bodies and Jacobian halves) leaves the row itself, its impulse and its bias unchanged,
     so this applies to the rows of each :func:`patch_contact_reversed` contact. Patch sweeps then read the bodies of
     any one row of a region for all of them; with
-    :func:`~newton._src.solvers.steel.friction.contact_tangent_basis` odd in the normal, the region's tangent
-    impulses are also in one frame. A region listed one way is left unchanged.
+    :func:`~newton._src.solvers.steel.friction.contact_tangent_basis` odd under a swap of the bodies, the region's
+    tangent impulses are also in one frame. A region listed one way is left unchanged.
     """
     c = wp.tid()
     if c >= count[0] or path[c] != 1 or slot[c] < 0 or not patch_contact_reversed(owner, flipped, c):
@@ -2780,7 +2781,7 @@ def seed_patch_impulses(
         if frame.flipped[c] != 0:
             n = -n
             tangent = -tangent
-        t0, t1 = contact_tangent_basis(n)
+        t0, t1 = contact_tangent_basis(n, frame.flipped[c] != 0)
         value = wp.vec2(wp.dot(tangent, t0), wp.dot(tangent, t1))
     radius = wp.max(mu[w, s + 1] * patch_normal_load(parents, impulses, w, s), 0.0)
     partner = coupled_patch_partner(parents, mu, w, s)
@@ -2865,9 +2866,9 @@ def finish_patch_impulses(
         # Friction was filtered, but its normal rows still prove support.
         return
     n = frame.normal[c]
-    t0, t1 = contact_tangent_basis(n)
     if frame.flipped[c] != 0:
-        t0, t1 = contact_tangent_basis(-n)
+        n = -n
+    t0, t1 = contact_tangent_basis(n, frame.flipped[c] != 0)
     tangent = impulses[w, s + 1] * t0 + impulses[w, s + 2] * t1
     if frame.flipped[c] != 0:
         tangent = -tangent
