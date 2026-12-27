@@ -213,6 +213,40 @@ def link_reset_state(state_in: State, state_out: State) -> None:
     state_out.__dict__[_RESET_PREDECESSOR] = _previous_step_buffers(state_in) if taped else None
 
 
+def link_window_start(solver, state: State, previous: State | None) -> list[wp.array]:
+    """Let the next taped step from ``state`` link its cross-step history to the step that wrote ``previous``.
+
+    For a window of steps whose start ``State`` is written from outside, such as the next window of a chained
+    rollout: the solver carries its warm starts and anchors from the last step of the window before, so the first
+    step of this window links to that step, as on one tape over the whole horizon. ``previous`` is the end
+    ``State`` of the window before, while its tape still waits for its backward; it links only when its step is the
+    last taped step of ``solver``. Otherwise, and for ``previous=None``, the history is a constant to the window.
+
+    Returns the gradient arrays of the linked buffers: this window's backward deposits the carried adjoint there,
+    and the window before reads it in its own backward, so they must survive the zeroing of this window's tape.
+    """
+    state.__dict__.pop(_RESET_PREDECESSOR, None)
+    plan = getattr(solver, "_differentiable_step", None)
+    if not isinstance(plan, DifferentiableStep) or previous is None:
+        return []
+    buffers = previous.__dict__.get("_steel_differentiable_buffers")
+    if buffers is None or buffers.owner is not plan or not buffers.written:
+        return []
+    carried = buffers is plan._carry_buffers or buffers is plan._patch_history_buffers
+    mirrored = (
+        plan._ws_prev_impulses is not None
+        and buffers.contacts is not None
+        and plan._ws_prev_impulses is buffers.contacts.impulses[-1]
+    )
+    if not (carried or mirrored):
+        return []
+    state.__dict__[_RESET_PREDECESSOR] = buffers
+    pools = [buffers.gradients]
+    if buffers.contacts is not None:
+        pools.append(buffers.contacts.gradients)
+    return [array.grad for pool in pools for array in pool.arrays if array.grad is not None]
+
+
 # Smallest (worlds x row capacity) launch that _live_rows trims on the CPU.
 _LIVE_ROWS_MIN_THREADS = 1024
 

@@ -8,9 +8,11 @@ Use :class:`~newton.solvers.SolverSteel` as the canonical public solver class.
 
 from .checkpointing import CheckpointedRollout
 from .differentiable import DifferentiableDiagnostics, DifferentiableOptions
+from .torch_bridge import TorchRollout
 
 __all__ = [
     "CheckpointedRollout",
     "DifferentiableDiagnostics",
     "DifferentiableOptions",
+    "TorchRollout",
 ]
