@@ -2906,9 +2906,11 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     - On a CPU device both solve modes run world-serial portable kernels (``"colored"``
       sweeps in serial order). Features with only CUDA rows (contact compliance, a
-      ``friction_mode`` other than ``"fixed_normal"``, joint friction and ``nesterov_momentum``) raise
-      :class:`NotImplementedError` there, as does sleeping with ``solve_mode="colored"``;
-      contact torsion raises :class:`ValueError`.
+      ``friction_mode`` other than ``"fixed_normal"`` and joint friction) raise
+      :class:`NotImplementedError` there, as do ``nesterov_momentum=True`` with
+      ``row_schedule="phased"``, the propagation response or mimic-star worlds, and sleeping with
+      ``solve_mode="colored"``; contact torsion raises :class:`ValueError`. On CPU,
+      ``nesterov_momentum`` is off by default and runs only when set to ``True``.
     - Mimic relationships across articulations or on joints whose position and velocity
       coordinates differ (BALL, FREE, DISTANCE), loop-closing joints of other types, and
       loop closures between two dynamic articulations raise
@@ -4145,9 +4147,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 estimate, which depends on the loads and the configuration only, keeps resting contacts
                 from sinking. ``4`` with ``contact_warmstart_decay=0.5`` is a balanced choice. Friction rows
                 and the contact rows of articulated bodies get no support; so that a grasp keeps its carried
-                impulses, ``contact_warmstart_decay`` then applies to free-body rows only. ``0`` (default)
-                decays all rows toward zero. On CUDA, one warp visits the touching rows of a world
-                in sequence, so each sweep costs more as contacts per world increase.
+                impulses, ``contact_warmstart_decay`` then applies to free-body rows only. Friction-held
+                contacts can therefore still creep with decay below one. Under
+                ``articulated_contact_response="propagation"`` the contacts of free bodies are propagation rows,
+                which the estimate does not reach: they decay toward zero as without this option (the solver
+                warns). ``0`` (default) decays all rows toward zero. On CUDA, one warp visits the touching
+                rows of a world in sequence, so each sweep costs more as contacts per world increase.
             contact_patch_jacobi: Experimental, off by default. Solve each free-body friction patch with
                 order-free steps instead of one row after another: once per sweep, every normal row of the patch
                 takes its own projected update from the same velocity and the rows move together by the exact
@@ -4556,8 +4561,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 their own momentum step at each tree propagation instead, which holds a tied cable's grips;
                 the generalized and free-body rows keep this one. ``None`` enables it on CUDA outside temporal iterations, and on
                 rod models only that propagation-row step (Nesterov on their generalized rows lowered no arm
-                task's budget). ``True`` enables both on rod models, ``False`` neither. CPU uses plain sweeps, so at a fixed iteration count the
-                device defaults can produce different trajectories. Pass ``False`` for plain Gauss-Seidel
+                task's budget). ``True`` enables both on rod models, ``False`` neither. CPU runs plain sweeps
+                by default, so at a fixed iteration count the device defaults can produce different trajectories;
+                ``True`` on CPU runs the same momentum as CUDA (to float32 round-off) where the sweeps of a solve
+                run in one launch, and raises ``NotImplementedError`` for ``row_schedule="phased"``, the
+                propagation response and mimic-star worlds. Pass ``False`` for plain Gauss-Seidel
                 sweeps on CUDA. With the experimental sparse direct closure solve's contact rows
                 (``closure_direct_factor="sparse"`` with ``closure_direct_contacts="elim"`` or ``"sweep"``)
                 it defaults to disabled; ``True`` applies it to their sweep. Construction-only.
@@ -6015,6 +6023,19 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._has_free_rigid_bodies
             and (not self._propagation_active or (self._has_rigid_body_velocity_limits and not self._compact_free))
         )
+        if (
+            self._contact_warmstart_support_sweeps
+            and self._has_free_rigid_bodies
+            and not self._mf_contact_rows_possible
+        ):
+            warnings.warn(
+                "SolverSteel: contact_warmstart_support_sweeps does not reach free-body contacts under "
+                "articulated_contact_response='propagation' (they are propagation rows): their carried impulses "
+                "still decay toward zero with contact_warmstart_decay, while articulated contacts carry theirs "
+                "without decay.",
+                NewtonWarning,
+                stacklevel=2,
+            )
         # The propagation response leaves the free-body rows to velocity limits, at most two per axis of a free body.
         self._mf_row_capacity = self._free_body_constraint_max
         if (
@@ -13351,6 +13372,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._cpu_mf_meta_rhs = None
         self._cpu_mf_gs_v = None
+        self._cpu_mf_gs_momentum = None
         self._mf_gs_row_phases = False
         self._split_momentum = None
         self._split_momentum_rods = False
@@ -13518,8 +13540,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             if split_momentum:
                 self._setup_split_momentum(model)
             self._momentum_scratch = None
-            # A native sweep needs its own history only if it owns a full group of iterations.
-            if self._nesterov_momentum and (not split_momentum or self._row_schedule == "contact_then_internal"):
+            # A native sweep needs its own history only if it owns a full group of iterations. The CPU twin keeps
+            # its history in _cpu_mf_gs_momentum instead.
+            if (
+                model.device.is_cuda
+                and self._nesterov_momentum
+                and (not split_momentum or self._row_schedule == "contact_then_internal")
+            ):
                 self._allocate_mf_gs_momentum_scratch()
             if not model.device.is_cuda:
                 # CPU fallback: _launch_mf_gs_phase runs the world-serial twin of the native kernel.
@@ -13528,6 +13555,19 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._cpu_mf_gs_v = wp.zeros(
                     (self._world_count, self._max_world_dofs), dtype=float, device=model.device
                 )
+                # The twin's Nesterov history: [previous dense][previous free][lookahead dense][lookahead free]
+                # [previous velocity][velocity before limits][entry dense impulses].
+                if self._nesterov_momentum:
+                    if split_momentum or self._symmetric_momentum:
+                        raise NotImplementedError(
+                            "SolverSteel on CPU supports nesterov_momentum=True only for sweeps that run whole in one "
+                            "launch; the split momentum of row_schedule='phased' and propagation solves and the "
+                            "alternating sweeps of mimic-star worlds require CUDA."
+                        )
+                    width = 3 * self._impulses.shape[1] + 2 * self._mf_impulses.shape[1] + 2 * self._max_world_dofs
+                    self._cpu_mf_gs_momentum = wp.zeros((self._world_count, width), dtype=float, device=model.device)
+                else:
+                    self._cpu_mf_gs_momentum = wp.zeros((1, 1), dtype=float, device=model.device)
             elif row_phases:
                 # One kernel per row phase the schedule launches, each with its phase compiled in.
                 has_internal_rows, has_velocity_limits = self._internal_row_phases()
@@ -13548,6 +13588,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._pgs_solve_mf_gs_kernel = next(iter(self._pgs_solve_mf_gs_kernels.values()))
             self._init_local_solve_kernels(device_arch, mf_rows)
         if self._nesterov_momentum and self._propagation_active and self._split_momentum is None:
+            if not model.device.is_cuda:
+                raise NotImplementedError(
+                    "SolverSteel on CPU supports nesterov_momentum=True only for sweeps that run whole in one launch; "
+                    "the split momentum of propagation solves requires CUDA."
+                )
             # Without generalized rows (every articulation a rod tree) the row setup above does not run; the
             # propagation sweep still carries Nesterov's history across its launches.
             self._setup_split_momentum(model)
@@ -21644,12 +21689,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                 for offset, node in enumerate(reversed(path)):
                     depth[node] = base + offset + 1
             depth[depth < 0] = 0
+            # Each body's tree root, the topmost body up its inbound tree joints.
+            up = np.where(inbound >= 0, parents[np.maximum(inbound, 0)], -1)
+            root = np.arange(model.body_count, dtype=np.int32)
+            while np.any(up[root] >= 0):
+                root = np.where(up[root] >= 0, up[root], root)
             capacity = 2 * int(depth.max(initial=1)) + 1
             # The rows to refine are listed first; one scratch path per thread, slot-major, and the kernel
             # strides over the list. Threads are bounded by a 64 MiB scratch budget.
             all_rows = max(self._world_count * self._propagation_max_constraints, 1)
             threads = max(min(all_rows, 65536, (64 << 20) // (capacity * 28)), 32)
             self._propagation_body_depth = wp.array(depth, dtype=wp.int32, device=device)
+            self._propagation_body_root = wp.array(root, dtype=wp.int32, device=device)
             # Contact units refine only the rows of the units with a response slot (three rows each).
             listed = all_rows
             if self._contact_units_on and self._propagation_same_articulation_contact_max is not None:
@@ -23406,6 +23457,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 inputs=[
                     self._is_free_rigid,
                     self._body_to_articulation,
+                    self._propagation_body_root,
                     self._propagation_constraint_count,
                     self._propagation_body_a,
                     self._propagation_body_b,
@@ -23959,8 +24011,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                 int(friction_start_iteration),
                 int(iteration_offset),
                 int(self._contact_patch_jacobi),
+                int(self._nesterov_momentum),
+                int(self._momentum_patch_anchors),
+                int(
+                    self._max_world_dofs > _MOMENTUM_WARP_WIDTH
+                    and self._articulation_constraint_max > _MOMENTUM_WARP_WIDTH
+                ),
             ],
-            outputs=[self._impulses, self._mf_impulses, self._cpu_mf_gs_v, self._v_out],
+            outputs=[self._impulses, self._mf_impulses, self._cpu_mf_gs_v, self._v_out, self._cpu_mf_gs_momentum],
             device=self.model.device,
         )
 
