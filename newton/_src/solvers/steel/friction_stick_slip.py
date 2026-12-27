@@ -290,6 +290,7 @@ def _held_slip_inverse_mass(
     slots_needed: wp.array[int],
     route: int,
     rows: SlipRows,
+    mu: wp.array2d[float],
     impulses: wp.array2d[float],
     c: int,
     direction: wp.vec3,
@@ -298,9 +299,11 @@ def _held_slip_inverse_mass(
 
     With ``W = J H^-1 J^T`` over the region's tangent rows along ``direction`` (``t``) and its held normal rows (``n``),
     the response with the normals held is the Schur complement ``W_tt - W_tn W_nn^-1 W_nt``. The pooled friction
-    acts at every anchor of the region in equal shares, so the value is the mean over the anchors ``j`` of that
-    complement between ``c`` and ``j``. The held normals are the anchor's own and up to three members at the
-    footprint's extremes: the one farthest from the anchor and the farthest on either side of that line. Only members
+    acts at each anchor of the region in proportion to the anchor's friction bound in this step's rows (``mu`` of its
+    first tangent row: the lever-rule share of the static or kinetic coefficient), so the value is the sum over the
+    anchors ``j`` of that complement between ``c`` and ``j``, weighted by ``j``'s share of the pooled friction. A body
+    that translates then has the same response at every anchor. The held normals are the anchor's own and up to three
+    members at the footprint's extremes: the one farthest from the anchor and the farthest on either side of that line. Only members
     whose normal row carries an impulse this step are held: a speculative or separating member does not stop the
     bodies from moving toward it (a box on an edge whose far corners share the patch can still roll).
     Returns -1 if the rows show no response along the slip: ``W_tt <= 0``, or a complement that is not above the
@@ -357,6 +360,14 @@ def _held_slip_inverse_mass(
     sb = sa
     if anchor1 >= 0:
         sb = slot[anchor1] + 1
+    # The share of the pooled friction that anchor ``c`` carries: its row's bound over the two anchors' bounds, as
+    # finish_patch_impulses divides a coupled region's ellipsoid. Equal halves only where neither bound is positive.
+    own = float(1.0)
+    if anchor1 >= 0:
+        own = 0.5
+        total = wp.max(mu[w, sa], 0.0) + wp.max(mu[w, sb], 0.0)
+        if total > 0.0:
+            own = wp.max(mu[w, sa], 0.0) / total
     # M = W over [anchor tangent, other anchor tangent, held normals...]; unused entries stay zero.
     M = wp.spatial_matrix()
     # The anchors have three rows or more (slots_needed >= 3), so their tangent pair is ``slot + 1``, ``slot + 2``.
@@ -385,7 +396,7 @@ def _held_slip_inverse_mass(
     # The tangential terms before the normals are held: the scale of the roundoff that the elimination leaves.
     before = M[0, 0]
     if anchor1 >= 0:
-        before = 0.5 * (M[0, 0] + wp.abs(M[0, 1]))
+        before = own * M[0, 0] + (1.0 - own) * wp.abs(M[0, 1])
     # Hold the normals one at a time (the Schur complement by elimination). A footprint's normal rows are dependent
     # on a line or a point: a pivot that has vanished is a direction the earlier rows already hold; skip it.
     for k in range(2, 6):
@@ -402,7 +413,7 @@ def _held_slip_inverse_mass(
                 M[k, i] = 0.0
     value = M[0, 0]
     if anchor1 >= 0:
-        value = 0.5 * (M[0, 0] + M[0, 1])
+        value = own * M[0, 0] + (1.0 - own) * M[0, 1]
     if value <= _SLIP_RESPONSE_ROUNDOFF * before:
         # The held normals cancel the response down to roundoff: no response along the slip.
         return float(-1.0)
@@ -448,6 +459,7 @@ def record_slipped_anchors(
     body_to_articulation: wp.array[int],
     contact_surface_velocity: wp.array[wp.vec3],
     rows: SlipRows,
+    mu: wp.array2d[float],
     slip_inverse_mass: wp.array[float],
     slipped: wp.array[int],
 ):
@@ -456,8 +468,8 @@ def record_slipped_anchors(
     A release whose slip is slower than the speed the pair's kinetic friction removes at the anchor in one step is
     not flagged: at this step size it cannot be told from sticking, and an unconverged solve releases resting anchors
     at such speeds. That speed is ``kinetic * load * w``: ``load`` is the region's normal impulse and ``w`` the slip
-    response per unit of the region's pooled friction impulse, with the region's normal rows held
-    (:func:`_held_slip_inverse_mass`). On a face, ``w`` is ``1/m`` for any body: the held normals take the friction
+    response per unit of the region's pooled friction impulse, with the region's normal rows held, and the pooled
+    impulse split between the anchors as their rows' bounds ``mu`` split it (:func:`_held_slip_inverse_mass`). On a face, ``w`` is ``1/m`` for any body: the held normals take the friction
     torque. A link adds what its joints let it move along the slip. ``w`` is read from this step's dense articulated
     rows or free-body rows; with the option on, the solver keeps contact worlds out of the fused pair solves and the
     factor-coordinate paired route, so the dense rows hold every degree of freedom's response. Where they are not
@@ -492,7 +504,7 @@ def record_slipped_anchors(
     inv_mass = float(-1.0)
     if rows.mode != 0:
         inv_mass = _held_slip_inverse_mass(
-            patches, frame, world, slot, path, slots_needed, route, rows, impulses, c, direction
+            patches, frame, world, slot, path, slots_needed, route, rows, mu, impulses, c, direction
         )
     if inv_mass < 0.0:
         # No rows of this step in the world buffers, or rows with no positive response along the slip: the inverse

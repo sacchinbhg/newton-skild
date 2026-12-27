@@ -1490,6 +1490,84 @@ def test_frictionless_pair_stays_frictionless(test, device):
     np.testing.assert_allclose(speeds, 0.5, rtol=1.0e-3)
 
 
+def _off_center_plate_push(device, com_x, speed, hz=240.0, iterations=None, steps=30):
+    """Slide an 8 kg plate along +y under a pull of 0.55 m g through its center of mass offset ``com_x`` along x.
+
+    The plate (half-extents 0.5, 0.05, 0.02 m, inertia diagonal 0.01, 0.7, 0.7 kg m^2) rests on a plane with mu = 0.5
+    and mu_static = 0.6, so its patch's two anchors take lever shares 0.3 and 0.7 for ``com_x = 0.2``. After settling it
+    starts at ``speed`` [m/s] along +y. Returns the speed along +y after ``steps`` steps and the slip inverse masses of
+    the released anchors of the first step.
+    """
+    dt = 1.0 / hz
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.add_ground_plane(cfg=_config(0.5, 0.6))
+    inertia = wp.mat33(np.diag([0.01, 0.7, 0.7]).astype(np.float32))
+    body = builder.add_body(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 0.02), wp.quat_identity()),
+        mass=8.0,
+        inertia=inertia,
+        com=wp.vec3(com_x, 0.0, 0.0),
+    )
+    cfg = _config(0.5, 0.6)
+    cfg.density = 0.0
+    builder.add_shape_box(body, hx=0.5, hy=0.05, hz=0.02, cfg=cfg)
+    model = builder.finalize(device=device)
+    options = {} if iterations is None else {"iterations": iterations}
+    solver = SolverSteel(model, stick_slip_friction=True, **options)
+    solver._stick_slip_inverse_mass = wp.zeros(solver._friction_patches.capacity, dtype=float, device=device)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state, next_state, control = model.state(), model.state(), model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    for _ in range(int(round(0.25 * hz))):
+        pipeline.collide(state, contacts)
+        solver.step(state, next_state, control, contacts, dt)
+        state, next_state = next_state, state
+    joint_qd = np.zeros_like(state.joint_qd.numpy())
+    joint_qd[1] = speed
+    state.joint_qd.assign(joint_qd)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    pull = np.zeros((1, 6), dtype=np.float32)
+    pull[0, 1] = 0.55 * 8.0 * GRAVITY
+    first = None
+    for _ in range(steps):
+        pipeline.collide(state, contacts)
+        state.clear_forces()
+        state.body_f.assign(pull)
+        solver._stick_slip_inverse_mass.zero_()
+        solver.step(state, next_state, control, contacts, dt)
+        state, next_state = next_state, state
+        if first is None:
+            values = solver._stick_slip_inverse_mass.numpy()
+            first = values[values != 0.0]
+    return float(state.body_qd.numpy()[0, 1]), first
+
+
+def test_off_center_plate_translation_uses_the_anchor_shares(test, device):
+    """A plate that translates has the slip response 1/m at both anchors, whatever the anchors' shares.
+
+    With the center of mass 0.2 m off the footprint's middle the anchors carry 30% and 70% of the patch's friction.
+    Weighted equally, the response of a straight slide was 0.325 and 0.039 1/kg instead of 0.125: the second anchor
+    flagged a slip at 0.0175 m/s (below the 0.020 m/s that kinetic friction removes in one step), and the plate,
+    pulled at 0.55 m g between the two coefficients, kept sliding at 0.075 m/s after 30 steps instead of stopping.
+    """
+    for label, options in (
+        ("240 Hz", {}),
+        ("12 iterations", {"iterations": 12}),
+        ("120 Hz", {"hz": 120.0}),
+    ):
+        with test.subTest(label):
+            hz = options.get("hz", 240.0)
+            speed, first = _off_center_plate_push(device, 0.2, 0.0175 * 240.0 / hz, **options)
+            test.assertEqual(len(first), 2)
+            np.testing.assert_allclose(first, 0.125, rtol=1.0e-3)
+            test.assertLess(abs(speed), 1.0e-4)
+    # A plate sliding fast on both kinetic rows has the same response at both anchors.
+    _speed, first = _off_center_plate_push(device, 0.2, 0.5, steps=1)
+    test.assertEqual(len(first), 2)
+    np.testing.assert_allclose(first, 0.125, rtol=1.0e-3)
+
+
 @wp.kernel
 def _probe_row_entry(
     rows: SlipRows,
@@ -1808,6 +1886,7 @@ for _fn in (
     test_stale_static_coefficients_below_mu_share_a_patch,
     test_static_share_survives_an_underflowed_kinetic_share,
     test_static_bound_follows_the_anchor_shares,
+    test_off_center_plate_translation_uses_the_anchor_shares,
     test_static_coefficients_are_stored_only_with_the_option,
     test_step_history_repeats_the_slip_flags,
     test_ramp_holds_with_temporal_iterations,

@@ -4296,7 +4296,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 friction removes at the anchor in one step counts as sticking. That speed is
                 ``mu * load * w``: ``w`` is the slip response of the friction rows with the
                 region's normal rows held (``W_tt - W_tn W_nn^-1 W_nt`` of ``W = J H^-1 J^T``,
-                averaged over the region's anchors). A free body sliding on a face gets
+                summed over the region's anchors, each weighted by its row's share of the
+                region's friction bound). A free body sliding on a face gets
                 ``1/m``; on an edge or a corner ``w`` adds the rolling response. A link adds
                 only what its joints let it move along the slip, so its nominal mass does not
                 enter where its joints hold it. ``H`` holds the joints and the drives folded
@@ -15454,7 +15455,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if self._stick_slip_active:
                     # The anchors released by slipping start the pair's next anchors on the kinetic bound.
                     self._stick_slip_slipped.zero_()
-                    for route, parents, _mu, row_impulses in self._patch_row_arrays():
+                    for route, parents, mu, row_impulses in self._patch_row_arrays():
                         impulses = row_impulses
                         if route == 2 and self._temporal_impulses is not None:
                             # The slip speed compares with the step's friction, not with one temporal sweep's.
@@ -15483,6 +15484,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                                 self._body_to_articulation,
                                 contacts.rigid_contact_surface_velocity,
                                 self._stick_slip_rows(route),
+                                mu,
                                 self._stick_slip_inverse_mass,
                             ],
                             outputs=[self._stick_slip_slipped],
