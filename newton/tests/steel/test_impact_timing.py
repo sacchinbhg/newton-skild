@@ -976,7 +976,10 @@ def test_time_of_impact_guard_scopes_a_reported_hit_to_the_hitting_shape(test, d
         surface = 0.0 if slab is None else q[slab][2] + 0.05
         clearance = float(wp.transform_point(pose, wp.vec3(*local))[2]) - 0.01 - surface
         test.assertGreater(clearance, 1.0e-2, f"{partner}: probe ends {clearance * 1.0e3:+.3f} mm from the surface")
-        np.testing.assert_array_equal(q, ends[False].body_q.numpy().astype(np.float64), err_msg=partner)
+        # Untimed: the default law's end pose (the solve took the timed rebound target, equal here up to rounding).
+        np.testing.assert_allclose(
+            q, ends[False].body_q.numpy().astype(np.float64), rtol=0.0, atol=1.0e-6, err_msg=partner
+        )
         # Non-vacuity: without the probe the same landing is timed.
         model, ball, _slab, _local = _ball_with_low_probe(device, partner, probe=False)
         q_default, q_timed = (
