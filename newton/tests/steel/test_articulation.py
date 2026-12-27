@@ -1948,14 +1948,14 @@ def test_rows_remain_allocated(test, device):
 
 
 def test_prescribed_parent_closure_warns_and_falls_back(test, device):
-    """Disable elimination for the whole solver when a closure has a kinematic or world parent."""
+    """Disable elimination for the whole solver when a closure has a kinematic parent; a world parent is eliminated."""
     b, _, _, _ = _build_carried_load()
-    with test.assertWarnsRegex(newton.NewtonWarning, "kinematic or world parent.*whole solver"):
+    with test.assertWarnsRegex(newton.NewtonWarning, "kinematic parent.*whole solver"):
         solver = SolverSteel(b.finalize(device=device), enable_bilateral_preelimination=True)
     test.assertFalse(solver._preelim_active)
     test.assertEqual(solver._connect_count, 3)
 
-    # An eligible four-bar is eliminated alone, but not next to a world-parent closure.
+    # An eligible four-bar is eliminated alone, and next to a world-parent closure too: the world does not move.
     eligible = SolverSteel(
         _build_four_bar().finalize(device=device), solve_mode="serial", enable_bilateral_preelimination=True
     )
@@ -1966,11 +1966,173 @@ def test_prescribed_parent_closure_warns_and_falls_back(test, device):
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=r".*another joint already connects these bodies")
         b.add_joint_ball(-1, load, parent_xform=wp.transform(wp.vec3(1.0, 0.0, 0.5), wp.quat_identity()))
-    with test.assertWarnsRegex(newton.NewtonWarning, "whole solver"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", newton.NewtonWarning)
         mixed = SolverSteel(b.finalize(device=device), enable_bilateral_preelimination=True)
-    test.assertFalse(mixed._preelim_active)
-    test.assertEqual(mixed._preelim_count, 0)
+    test.assertTrue(mixed._preelim_active)
+    test.assertEqual(mixed._preelim_count, 2)
     test.assertEqual(mixed._connect_count, 2)
+
+
+def _slide_on_world_closed_platform(device, platform_mass, closure, **solver_kwargs):
+    """Return the platform's displacement [m], its spin [rad/s] and the box speed [m/s] after 16 steps at 240 Hz.
+
+    An 8 kg box slides at 0.9 m/s (``mu`` 0.3), 0.5 m off the platform's center, on a platform link on a free tree
+    joint that a loop closure to the world holds: ``"weld"`` (FIXED) or ``"hinge"`` (REVOLUTE about z). ``"tree_hinge"``
+    is the reference: the platform on a tree REVOLUTE joint about z, without a closure.
+    """
+    b = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.3, density=0.0)
+    inertia = wp.mat33(np.eye(3, dtype=np.float32) * platform_mass)
+    platform = b.add_link(mass=platform_mass, inertia=inertia)
+    if closure == "tree_hinge":
+        b.add_articulation([b.add_joint_revolute(parent=-1, child=platform, axis=(0.0, 0.0, 1.0))])
+    else:
+        b.add_articulation([b.add_joint_free(parent=-1, child=platform)])
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=r".*another joint already connects these bodies")
+            if closure == "weld":
+                b.add_joint_fixed(parent=-1, child=platform)
+            else:
+                b.add_joint_revolute(parent=-1, child=platform, axis=(0.0, 0.0, 1.0))
+    b.add_shape_box(platform, hx=5.0, hy=1.0, hz=0.05, cfg=cfg)
+    box_inertia = wp.mat33(np.eye(3, dtype=np.float32) * (8.0 * 2.0 * 0.1 * 0.1 / 3.0))
+    box = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.5, 0.15), wp.quat_identity()), mass=8.0, inertia=box_inertia)
+    b.add_shape_box(box, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
+    model = b.finalize(device=device)
+    solver = SolverSteel(model, **solver_kwargs)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    box_joint = int(np.flatnonzero(model.joint_child.numpy() == box)[0])
+    joint_qd = state_0.joint_qd.numpy()
+    joint_qd[model.joint_qd_start.numpy()[box_joint]] = 0.9
+    state_0.joint_qd.assign(joint_qd)
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    for _ in range(16):
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, 1.0 / 240.0)
+        state_0, state_1 = state_1, state_0
+    body_q, body_qd = state_0.body_q.numpy(), state_0.body_qd.numpy()
+    return float(np.linalg.norm(body_q[platform, :3])), float(body_qd[platform, 5]), float(body_qd[box, 0])
+
+
+def test_preelimination_holds_a_light_world_welded_link(test, device):
+    """Eliminate a closure to the world: a light platform welded to it holds under a heavy sliding box at 12 sweeps.
+
+    Iteratively, a 0.05 kg platform welded to the world moved 11 mm in 16 steps under an 8 kg box at 12 sweeps, and
+    the box received two thirds of its friction (0.769 instead of 0.704 m/s). A hinge closure that lets the platform
+    turn follows the same platform on a tree hinge.
+    """
+    expected = 0.9 - 0.3 * 9.81 * 16 / 240.0
+    options = {"iterations": 12, "enable_bilateral_preelimination": True}
+    for mass in (1.0, 0.05, 0.01):
+        with test.subTest(closure="weld", mass=mass):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", newton.NewtonWarning)
+                drift, _spin, speed = _slide_on_world_closed_platform(device, mass, "weld", **options)
+            test.assertLess(drift, 1.0e-5)
+            test.assertAlmostEqual(speed, expected, delta=1.0e-3)
+        with test.subTest(closure="hinge", mass=mass):
+            drift, spin, speed = _slide_on_world_closed_platform(device, mass, "hinge", **options)
+            _drift, ref_spin, ref_speed = _slide_on_world_closed_platform(device, mass, "tree_hinge", iterations=12)
+            test.assertLess(drift, 1.0e-5)
+            np.testing.assert_allclose(spin, ref_spin, rtol=5.0e-3)
+            np.testing.assert_allclose(speed, ref_speed, rtol=1.0e-3)
+
+
+def _spin_world_hinged_root(device, cap=None, linear_cap=None, edit_cap=None, notify=True, **solver_kwargs):
+    """Return ``(solver, wz)``: a 1 kg free root held by a world REVOLUTE closure about z, after one 1/60 s step.
+
+    The root starts at 5 rad/s about z without gravity; ``cap`` and ``linear_cap`` are its
+    ``steel:rigid_body_max_angular_velocity`` [rad/s] and ``steel:rigid_body_max_linear_velocity`` [m/s] at
+    construction. ``edit_cap`` sets the angular limit after construction, then notifies ``BODY_PROPERTIES`` if
+    ``notify``.
+    """
+    b = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(b)
+    attributes = {}
+    if cap is not None:
+        attributes["steel:rigid_body_max_angular_velocity"] = cap
+    if linear_cap is not None:
+        attributes["steel:rigid_body_max_linear_velocity"] = linear_cap
+    root = b.add_link(mass=1.0, inertia=wp.mat33(np.eye(3, dtype=np.float32) * 0.1), custom_attributes=attributes)
+    b.add_articulation([b.add_joint_free(parent=-1, child=root)])
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r".*another joint already connects these bodies")
+        b.add_joint_revolute(parent=-1, child=root, axis=(0.0, 0.0, 1.0))
+    model = b.finalize(device=device)
+    solver = SolverSteel(model, **solver_kwargs)
+    if edit_cap is not None:
+        limits = model.steel.rigid_body_max_angular_velocity.numpy()
+        limits[root] = edit_cap
+        model.steel.rigid_body_max_angular_velocity.assign(limits)
+        if notify:
+            solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    joint_qd = state_0.joint_qd.numpy()
+    joint_qd[5] = 5.0
+    state_0.joint_qd.assign(joint_qd)
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    solver.step(state_0, state_1, control, None, 1.0 / 60.0)
+    return solver, float(state_1.body_qd.numpy()[root, 5])
+
+
+# One step of the default angular damping (0.05 1/s) at 1/60 s, applied after the speed limit.
+_SPIN_DAMPING = 1.0 - 0.05 / 60.0
+
+
+def test_preelimination_keeps_held_root_speed_limits(test, device):
+    """A speed limit on a free root that a loop closure holds keeps the original layout and iterative closures."""
+    options = {"enable_bilateral_preelimination": True}
+    with test.assertWarnsRegex(newton.NewtonWarning, "rigid_body_max_angular_velocity on a free root.*whole solver"):
+        solver, wz = _spin_world_hinged_root(device, cap=1.0, **options)
+    test.assertFalse(solver._preelim_active)
+    test.assertEqual(solver._free_rigid_body_count, 1)
+    test.assertEqual(solver._model_plan.is_free_rigid.tolist(), [1])
+    test.assertTrue(solver._has_rigid_body_velocity_limits)
+    test.assertAlmostEqual(wz, 1.0 * _SPIN_DAMPING, delta=1.0e-6)
+    _option_off, wz_off = _spin_world_hinged_root(device, cap=1.0)
+    test.assertEqual(wz, wz_off)
+
+    # A linear limit alone also keeps the layout; the closure holds the root's position.
+    with test.assertWarnsRegex(newton.NewtonWarning, "rigid_body_max_linear_velocity"):
+        solver, wz = _spin_world_hinged_root(device, linear_cap=1.0, **options)
+    test.assertFalse(solver._preelim_active)
+    test.assertEqual(solver._free_rigid_body_count, 1)
+    test.assertAlmostEqual(wz, 5.0 * _SPIN_DAMPING, delta=1.0e-5)
+
+
+def test_ineligible_preelimination_keeps_free_root_routing(test, device):
+    """With elimination disabled by ``velocity_iterations``, a held free root keeps the free-body rows and its limit."""
+    for cap, expected in ((1.0, 1.0 * _SPIN_DAMPING), (None, 5.0 * _SPIN_DAMPING)):
+        with test.subTest(cap=cap):
+            with test.assertWarnsRegex(newton.NewtonWarning, "velocity_iterations > 0"):
+                solver, wz = _spin_world_hinged_root(
+                    device, cap=cap, enable_bilateral_preelimination=True, velocity_iterations=1
+                )
+            test.assertFalse(solver._preelim_active)
+            test.assertEqual(solver._free_rigid_body_count, 1)
+            test.assertEqual(solver._model_plan.is_free_rigid.tolist(), [1])
+            test.assertAlmostEqual(wz, expected, delta=1.0e-5)
+            _option_off, wz_off = _spin_world_hinged_root(device, cap=cap, velocity_iterations=1)
+            test.assertEqual(wz, wz_off)
+
+
+def test_preelimination_routes_unlimited_held_root_dense(test, device):
+    """Without a speed limit, an eliminated closure's free root takes the dense rows; a later limit is reported."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", newton.NewtonWarning)
+        solver, wz = _spin_world_hinged_root(device, enable_bilateral_preelimination=True)
+    test.assertTrue(solver._preelim_active)
+    test.assertEqual(solver._free_rigid_body_count, 0)
+    test.assertEqual(solver._model_plan.is_free_rigid.tolist(), [0])
+    test.assertAlmostEqual(wz, 5.0 * _SPIN_DAMPING, delta=1.0e-5)
+    with test.assertRaisesRegex(ValueError, "pre-eliminated loop closure"):
+        _spin_world_hinged_root(device, edit_cap=1.0, enable_bilateral_preelimination=True)
+    solver, _wz = _spin_world_hinged_root(device, edit_cap=1.0, notify=False, enable_bilateral_preelimination=True)
+    with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+        solver.check_constraint_capacity()
 
 
 def test_preelimination_capture_matches_eager(test, device):
@@ -2105,6 +2267,14 @@ for _name in (
     "test_warmstart_with_preelimination_holds_a_loaded_closure",
 ):
     add_function_test(TestSteelPreelimination, _name, globals()[_name], devices=cuda_devices)
+
+for _name in (
+    "test_preelimination_holds_a_light_world_welded_link",
+    "test_preelimination_keeps_held_root_speed_limits",
+    "test_ineligible_preelimination_keeps_free_root_routing",
+    "test_preelimination_routes_unlimited_held_root_dense",
+):
+    add_function_test(TestSteelPreelimination, _name, globals()[_name], devices=get_test_devices())
 
 
 add_function_test(
@@ -3758,6 +3928,177 @@ def test_mixed_arm_and_spinning_bodies(test, device):
             test.assertGreater(float(np.abs(scenes[1][3][0].joint_q.numpy()).max()), 0.01)
 
 
+def _anchored_spinner(device, inertia, omega_body, *, anchored, rotation):
+    """A free body whose FREE joint has rotated parent and child anchors when ``anchored``."""
+    builder = _undamped_builder()
+    body = builder.add_link(mass=1.0, inertia=wp.mat33(inertia), com=wp.vec3(0.03, -0.02, 0.01))
+    if anchored:
+        parent_xform = wp.transform(
+            wp.vec3(0.2, 0.0, 0.1), wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 0.0, 1.0)), 0.9)
+        )
+        child_xform = wp.transform(wp.vec3(0.05, 0.0, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.6))
+    else:
+        parent_xform = child_xform = wp.transform_identity()
+    builder.add_articulation([builder.add_joint_free(body, parent_xform=parent_xform, child_xform=child_xform)])
+    model = _finalize_undamped(builder, device)
+    state, output = model.state(), model.state()
+    q = state.joint_q.numpy()
+    q[3:7] = np.asarray(rotation)
+    state.joint_q.assign(q)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    # Set the body angular velocity through body_qd's world frame, then map it to joint_qd.
+    world_rotation = wp.quat(*state.body_q.numpy()[0, 3:])
+    omega_world = np.asarray(wp.quat_rotate(world_rotation, wp.vec3(*omega_body)))
+    anchor = wp.transform_get_rotation(parent_xform)
+    qd = state.joint_qd.numpy()
+    qd[3:6] = np.asarray(wp.quat_rotate_inv(anchor, wp.vec3(*omega_world)))
+    state.joint_qd.assign(qd)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    return model, state, output
+
+
+def _world_momentum(state, inertia):
+    rotation = np.asarray(wp.quat_to_matrix(wp.quat(*state.body_q.numpy()[0, 3:])), dtype=np.float64).reshape(3, 3)
+    omega = state.body_qd.numpy()[0, 3:].astype(np.float64)
+    world_inertia = rotation @ inertia @ rotation.T
+    return world_inertia @ omega, 0.5 * omega @ world_inertia @ omega
+
+
+def test_midpoint_rotation_steps_in_place(test, device):
+    """The midpoint correction reads the start of the step even when integration overwrites it."""
+    inertia = np.diag([0.001, 0.02, 0.0205])
+    rotation = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.7)
+    for iterations in (0, 2):
+        ends = []
+        for in_place in (False, True):
+            model, state, output = _anchored_spinner(
+                device, inertia, (20.0, 4.0, 10.0), anchored=True, rotation=rotation
+            )
+            solver = newton.solvers.SolverSteel(model, free_rigid_rotation="midpoint", velocity_iterations=iterations)
+            control = model.control()
+            for _ in range(10):
+                solver.step(state, state if in_place else output, control, None, 1.0 / 30.0)
+                if not in_place:
+                    state, output = output, state
+            ends.append(state)
+        with test.subTest(velocity_iterations=iterations):
+            for name in ("body_q", "body_qd", "joint_q", "joint_qd"):
+                np.testing.assert_array_equal(
+                    getattr(ends[1], name).numpy(), getattr(ends[0], name).numpy(), err_msg=name
+                )
+
+
+def test_midpoint_rotation_conserves_world_momentum(test, device):
+    """Keep a torque-free asymmetric body's world angular momentum fixed at a coarse step.
+
+    The default end-of-step rotation keeps the energy and ``|L|`` but moves ``L`` by 46% of its length in
+    these 2 s at 30 Hz; the midpoint rotation must keep it to roundoff, with any FREE anchor frames.
+    """
+    inertia = np.diag([0.001, 0.02, 0.0205])
+    rotation = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.7)
+    for anchored in (False, True):
+        drift = {}
+        for mode in ("end", "midpoint"):
+            model, state, output = _anchored_spinner(
+                device, inertia, (20.0, 4.0, 10.0), anchored=anchored, rotation=rotation
+            )
+            solver = newton.solvers.SolverSteel(model, free_rigid_rotation=mode)
+            control = model.control()
+            momentum, energy = _world_momentum(state, inertia)
+            for _ in range(60):
+                solver.step(state, output, control, None, 1.0 / 30.0)
+                state, output = output, state
+            final_momentum, final_energy = _world_momentum(state, inertia)
+            drift[mode] = float(np.linalg.norm(final_momentum - momentum) / np.linalg.norm(momentum))
+            test.assertAlmostEqual(final_energy / energy, 1.0, delta=1.0e-4, msg=f"{mode}, anchored={anchored}")
+        test.assertGreater(drift["end"], 0.1, f"anchored={anchored}")
+        test.assertLess(drift["midpoint"], 1.0e-4, f"anchored={anchored}")
+
+
+def test_midpoint_rotation_follows_applied_torque(test, device):
+    """Change a gyroscope's world angular momentum by exactly the applied torque impulse."""
+    inertia = np.diag([0.01, 0.01, 0.02])
+    model, state, output = _anchored_spinner(
+        device, inertia, (0.0, 0.0, 60.0), anchored=False, rotation=wp.quat_identity()
+    )
+    solver = newton.solvers.SolverSteel(model, free_rigid_rotation="midpoint")
+    control = model.control()
+    momentum, _ = _world_momentum(state, inertia)
+    torque = np.array([0.05, 0.0, 0.0])
+    for _ in range(60):
+        state.body_f.assign(np.array([[0.0, 0.0, 0.0, *torque]], dtype=np.float32))
+        solver.step(state, output, control, None, 1.0 / 30.0)
+        state, output = output, state
+    final_momentum, _ = _world_momentum(state, inertia)
+    error = np.linalg.norm(final_momentum - (momentum + 2.0 * torque)) / np.linalg.norm(momentum)
+    test.assertLess(error, 1.0e-4)
+
+
+def _top_on_smooth_plane(device, mode):
+    """A disc top spinning at 120 rad/s on its tip, tilted 0.25 rad, on a frictionless plane."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    newton.solvers.SolverSteel.register_custom_attributes(builder)
+    builder.default_shape_cfg.mu = 0.0
+    tilt = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.25)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0051), tilt))
+    builder.add_shape_cylinder(
+        body, xform=wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity()), radius=0.05, half_height=0.004
+    )
+    builder.add_shape_capsule(
+        body, xform=wp.transform(wp.vec3(0.0, 0.0, 0.03), wp.quat_identity()), radius=0.005, half_height=0.025
+    )
+    builder.add_ground_plane()
+    model = _finalize_undamped(builder, device)
+    state, output = model.state(), model.state()
+    qd = state.joint_qd.numpy()
+    qd[3:6] = np.asarray(wp.quat_rotate(tilt, wp.vec3(0.0, 0.0, 120.0)))
+    state.joint_qd.assign(qd)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    return model, state, output, newton.solvers.SolverSteel(model, free_rigid_rotation=mode)
+
+
+def test_midpoint_rotation_keeps_fast_top_up(test, device):
+    """Check that a fast top on a frictionless plane keeps its tilt and vertical angular momentum.
+
+    The plane's vertical forces cannot change the angular momentum's vertical component about the
+    center of mass. With the end-of-step rotation the contact moment also turns the spin, and the top
+    falls from a tilt of 0.25 rad onto its rim (axis z 0.97 -> 0.72) within 2 s at 120 Hz.
+    """
+    results = {}
+    for mode in ("end", "midpoint"):
+        model, state, output, solver = _top_on_smooth_plane(device, mode)
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn")
+        contacts = pipeline.contacts()
+        control = model.control()
+        inertia = model.body_inertia.numpy()[0].astype(np.float64)
+        momentum, _ = _world_momentum(state, inertia)
+        lowest = 1.0
+        for _ in range(240):
+            pipeline.collide(state, contacts)
+            solver.step(state, output, control, contacts, 1.0 / 120.0)
+            state, output = output, state
+            rotation = np.asarray(wp.quat_to_matrix(wp.quat(*state.body_q.numpy()[0, 3:]))).reshape(3, 3)
+            lowest = min(lowest, float(rotation[2, 2]))
+        final_momentum, _ = _world_momentum(state, inertia)
+        results[mode] = (lowest, final_momentum[2] / momentum[2])
+    test.assertLess(results["end"][0], 0.8, results)
+    test.assertGreater(results["midpoint"][0], 0.95, results)
+    test.assertAlmostEqual(results["midpoint"][1], 1.0, delta=5.0e-3, msg=results)
+
+
+def test_free_rigid_rotation_option(test, device):
+    """Validate ``free_rigid_rotation`` and keep the end-of-step update the default."""
+    model, _, _ = _model(device, np.diag([0.001, 0.02, 0.0205]), (1.0, 0.0, 0.0))
+    test.assertEqual(newton.solvers.SolverSteel(model).free_rigid_rotation, "end")
+    with test.assertRaises(ValueError):
+        newton.solvers.SolverSteel(model, free_rigid_rotation="start")
+    builder = newton.ModelBuilder()
+    builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    model = builder.finalize(device=device, requires_grad=True)
+    with test.assertRaisesRegex(ValueError, 'free_rigid_rotation="end"'):
+        newton.solvers.SolverSteel(model, free_rigid_rotation="midpoint", differentiable=True)
+
+
 class TestSteelGyroscopic(unittest.TestCase):
     pass
 
@@ -3780,6 +4121,15 @@ for _device in get_cuda_test_devices():
     add_function_test(
         TestSteelGyroscopic, "test_gyro_precession_converges", test_gyro_precession_converges, devices=[_device]
     )
+
+for _name, _func in (
+    ("test_midpoint_rotation_steps_in_place", test_midpoint_rotation_steps_in_place),
+    ("test_midpoint_rotation_conserves_world_momentum", test_midpoint_rotation_conserves_world_momentum),
+    ("test_midpoint_rotation_follows_applied_torque", test_midpoint_rotation_follows_applied_torque),
+    ("test_midpoint_rotation_keeps_fast_top_up", test_midpoint_rotation_keeps_fast_top_up),
+    ("test_free_rigid_rotation_option", test_free_rigid_rotation_option),
+):
+    add_function_test(TestSteelGyroscopic, _name, _func, devices=get_test_devices())
 
 
 # Off-origin center of mass, so the tests distinguish the body COM from the body origin.
