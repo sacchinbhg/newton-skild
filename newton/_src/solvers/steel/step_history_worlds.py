@@ -300,6 +300,8 @@ class WorldMerge:
         self.status = self._buffer("status", 4, fill=0)
         self._world_copies = []
         self._world_moves = []
+        # (pointer table, rows) of the queued world-row copies; None until built, () if none are queued.
+        self._world_table = None
         # Entries naming no world (or past world_count) keep the live history.
         self.source = self._buffer("source", layout.world_count)
         wp.launch(
@@ -371,16 +373,44 @@ class WorldMerge:
         rows = min(live.shape[0], ranks.world.shape[0])
         if rows:
             self._world_copies.append((saved, live, rows, ranks))
+            self._world_table = None
             if values is not None:
                 if live.dtype != wp.int32 or live.ndim != 1:
                     raise AssertionError("entity values must be one int32 per row")
                 self._world_moves.append((live, rows, ranks, values))
 
+    def prepare_world_rows(self) -> None:
+        """Build the pointer table of the queued world-row copies; call before the first write to a live buffer.
+
+        The table is a device allocation, so a restore that queues every copy and then calls this before it writes
+        anything restores nothing when that allocation fails.
+        """
+        copies = self._world_copies
+        if not copies:
+            self._world_table = ()
+            return
+        entries = []
+        for saved, live, rows, ranks in copies:
+            unit, units = _units(live)
+            entity_offset, start_offset = self.layout.offsets(ranks)
+            entries.append((live.ptr, saved.ptr, units, unit, rows, entity_offset, start_offset))
+        self._world_table = (self._table("world_row_table", entries), max(e[4] for e in entries))
+
     def flush_world_rows(self) -> None:
         """Copy every queued world-row buffer in one launch, then move the copied entity indices."""
-        copies, self._world_copies = self._world_copies, []
+        if self._world_table is None:
+            self.prepare_world_rows()
+        prepared, self._world_table = self._world_table, None
+        self._world_copies = []
         moves, self._world_moves = self._world_moves, []
-        self._flush_copies(copies)
+        if prepared:
+            table, rows = prepared
+            wp.launch(
+                _copy_world_rows,
+                dim=(rows, table[0].shape[0]),
+                inputs=[*table, *self.layout.tables, self.source, self.layout.world_count, self.status],
+                device=self.device,
+            )
         for live, rows, ranks, values in moves:
             wp.launch(
                 _move_row_values,
@@ -389,22 +419,6 @@ class WorldMerge:
                 outputs=[live],
                 device=self.device,
             )
-
-    def _flush_copies(self, copies) -> None:
-        if not copies:
-            return
-        entries = []
-        for saved, live, rows, ranks in copies:
-            unit, units = _units(live)
-            entity_offset, start_offset = self.layout.offsets(ranks)
-            entries.append((live.ptr, saved.ptr, units, unit, rows, entity_offset, start_offset))
-        table = self._table("world_row_table", entries)
-        wp.launch(
-            _copy_world_rows,
-            dim=(max(e[4] for e in entries), len(entries)),
-            inputs=[*table, *self.layout.tables, self.source, self.layout.world_count, self.status],
-            device=self.device,
-        )
 
     def _table(self, name: str, entries, pointers: int = 2) -> tuple[wp.array, ...]:
         """Device columns of a pointer table, rebuilt only when a buffer moved (never under capture).
@@ -430,7 +444,9 @@ class WorldMerge:
     def build_contacts(self, fields) -> None:
         """Lay out the merged previous contact frame: kept live rows and each target's moved source rows.
 
-        Every host check, and the allocation of the gather workspace, runs before the first write to a live buffer.
+        Every host check and every work allocation of the restore runs before the first write to a live buffer: the
+        gather workspace, the friction-patch sort buffers and the world-row pointer table, so the caller queues every
+        world-row copy before this call. A failed allocation then restores nothing.
         """
         history, solver, layout = self.history, self.solver, self.layout
         matcher = history._matcher
@@ -451,6 +467,15 @@ class WorldMerge:
         cap = matcher._prev_sorted_keys.shape[0]
         self.cap = cap
         self._plan_contacts(fields)
+        for saved, live, ranks in self._row_copies:
+            self.copy_world_rows(saved, live, ranks)
+        if patches is not None:
+            # The buffers of _rebuild_patch_order, which apply_contacts runs after its first writes.
+            for name in ("live_row_keys", "saved_row_keys"):
+                buf(name, cap, wp.int64)
+            buf("patch_keys", 2 * cap, wp.int64)
+            buf("patch_rows", 2 * cap)
+        self.prepare_world_rows()
         world_count = layout.world_count
         shape_arrays = layout.shape.arrays
         live_keys, live_count = matcher._prev_sorted_keys, matcher._prev_count
@@ -659,8 +684,7 @@ class WorldMerge:
     def apply_contacts(self) -> None:
         for live in self._counts:
             wp.launch(_write_count, dim=1, inputs=[self.status], outputs=[live], device=self.device)
-        for saved, live, ranks in self._row_copies:
-            self.copy_world_rows(saved, live, ranks)
+        # build_contacts queued the world-row copies of the contact history; flush_world_rows runs them.
         self._gather()
         if self.patches is not None:
             for prefix in _PATCH_FRAMES:

@@ -1579,6 +1579,84 @@ def test_world_source_merges_through_a_chunked_workspace(test, device):
                     test.assertEqual(sim.solver.step_history_mismatches(live), {})
 
 
+def test_world_source_allocation_failure_restores_nothing(test, device):
+    """Any work buffer of a merge that cannot be allocated raises before the first write to the live history.
+
+    Each allocation of a first restore fails in turn: the gather workspace, the friction-patch key and row buffers, the
+    world-row pointer table and every other work buffer. The live history stays as it was, and a retry then gives the
+    same history as a restore that never failed.
+    """
+    model = _contact_scene(device, BRANCH_WORLDS)
+    options, pipeline_options, _scene = CONTACT_CONFIGS["sticky_report"]
+    sim = _Sim(model, options, pipeline_options)
+    sim.run(20)
+    history = sim.solver.step_history(sim.pipeline)
+    sim.solver.save_step_history(history, state=sim.state_in)
+    sim.run(5)
+    live = sim.solver.step_history(sim.pipeline)
+    sim.solver.save_step_history(live, state=sim.state_in)
+    continued = sim.save_state()
+    merge = _step_history_worlds.WorldMerge
+    allocators = {"_buffer": merge._buffer, "_table": merge._table, "_workspace": merge._workspace}
+
+    def cold_start():
+        """Live history as after the save, and no work buffer kept, so the next restore allocates every one."""
+        sim.load_state(continued)
+        sim.solver.restore_step_history(live, state=sim.state_in)
+        history._merge_buffers.clear()
+        for name in _workspace_chunks(history):
+            del history._scratch[name]
+
+    def failing(method, target):
+        allocate = allocators[method]
+
+        def call(self, *args, **options):
+            name = "rows" if method == "_workspace" else args[0]
+            if name == target:
+                raise MemoryError(f"no room for {name}")
+            return allocate(self, *args, **options)
+
+        return call
+
+    def recording(method, allocations):
+        allocate = allocators[method]
+
+        def call(self, *args, **options):
+            allocations.append((method, "rows" if method == "_workspace" else args[0]))
+            return allocate(self, *args, **options)
+
+        return call
+
+    selections = {
+        "world_source": {"world_source": np.array([-1, 1, 1, 0], dtype=np.int32)},
+        "world_mask": {"world_mask": wp.array([False, True, False, True, False], dtype=wp.bool, device=device)},
+    }
+    for selection, kwargs in selections.items():
+        # The work buffers of a first restore, and the history a restore that never fails leaves.
+        cold_start()
+        allocations = []
+        with (
+            mock.patch.object(merge, "_buffer", recording("_buffer", allocations)),
+            mock.patch.object(merge, "_table", recording("_table", allocations)),
+            mock.patch.object(merge, "_workspace", recording("_workspace", allocations)),
+        ):
+            sim.solver.restore_step_history(history, state=sim.state_in, **kwargs)
+        want = sim.solver.step_history(sim.pipeline)
+        sim.solver.save_step_history(want, state=sim.state_in)
+        allocations = list(dict.fromkeys(allocations))
+        for late in (("_buffer", "live_row_keys"), ("_buffer", "patch_keys"), ("_table", "world_row_table")):
+            test.assertIn(late, allocations)
+        for method, name in allocations:
+            with test.subTest(selection=selection, allocation=name):
+                cold_start()
+                with mock.patch.object(merge, method, failing(method, name)):
+                    with test.assertRaisesRegex(MemoryError, "no room"):
+                        sim.solver.restore_step_history(history, state=sim.state_in, **kwargs)
+                test.assertEqual(sim.solver.step_history_mismatches(live), {})
+                sim.solver.restore_step_history(history, state=sim.state_in, **kwargs)
+                test.assertEqual(sim.solver.step_history_mismatches(want), {})
+
+
 def test_world_source_rejects_contact_overflow(test, device):
     """A merged contact frame past the contact capacity raises and leaves the live history as it was."""
     builder = newton.ModelBuilder()
@@ -1957,6 +2035,7 @@ for _fn in (
     test_world_source_rejects_unsplittable_history,
     test_world_source_rejects_contact_overflow,
     test_world_source_merges_through_a_chunked_workspace,
+    test_world_source_allocation_failure_restores_nothing,
     test_closed_solver_rejects_history,
     test_restore_undoes_resets,
     test_restore_replays_patch_frames,
