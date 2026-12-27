@@ -2633,13 +2633,14 @@ def _finger_and_block_builder(block_mass, *, spring=(0.0, 0.0), floor=False, ide
     return builder
 
 
-def _push_block(model, solver, steps, dt, load, *, release_step=None, spring=(0.0, 0.0), ideal=False):
+def _push_block(model, solver, steps, dt, load, *, release_step=None, spring=(0.0, 0.0), ideal=False, finger_load=0.0):
     """Drive the finger ``_FINGER_LEAD`` ahead of itself into the block, which ``load(t)`` pushes back.
 
     Returns per step the finger velocity, the drive force ``m_f a_f + N``, the contact force
     ``N = M a_b + load - spring`` measured from the two bodies' velocity changes (the block's spring is implicit:
     ``-(k (q + dt qd') + b qd')``), and the finger's start-of-step position and velocity. From ``release_step`` on
-    the block is moved out of reach. ``ideal`` applies the effort limit to the finger as a body force.
+    the block is moved out of reach and ``finger_load`` pushes the finger along the drive (the drive force excludes
+    it). ``ideal`` applies the effort limit to the finger as a body force.
     """
     if not callable(load):
         load = functools.partial(lambda value, _t: value, load)
@@ -2662,6 +2663,8 @@ def _push_block(model, solver, steps, dt, load, *, release_step=None, spring=(0.
         force[1, 0] = -push
         if ideal:
             force[0, 0] = _FINGER_LIMIT
+        finger_push = finger_load if release_step is not None and step >= release_step else 0.0
+        force[0, 0] += finger_push
         state_0.body_f.assign(force)
         control.joint_target_q.assign(np.array([q[0] + _FINGER_LEAD, 0.0], dtype=np.float32))
         pipeline.collide(state_0, contacts)
@@ -2670,7 +2673,8 @@ def _push_block(model, solver, steps, dt, load, *, release_step=None, spring=(0.
         qd_new = state_0.joint_qd.numpy()
         spring_force = -(spring[0] * (q[1] + dt * qd_new[1]) + spring[1] * qd_new[1])
         contact = block_mass * (qd_new[1] - qd[1]) / dt + push - spring_force
-        history.append((qd_new[0], _FINGER_MASS * (qd_new[0] - qd[0]) / dt + contact, contact, q[0], qd[0]))
+        drive = _FINGER_MASS * (qd_new[0] - qd[0]) / dt + contact - finger_push
+        history.append((qd_new[0], drive, contact, q[0], qd[0]))
     return np.asarray(history)
 
 
@@ -2719,6 +2723,29 @@ def test_total_saturation_releases_a_held_finger_without_a_kick(test, device):
     test.assertLess(f_free, _FINGER_LIMIT)
     np.testing.assert_allclose(history[20, 0], qd0 + dt * f_free / _FINGER_MASS, rtol=1.0e-3)
     test.assertLess(history[20, 0] - qd0, 0.5 * dt * _FINGER_LIMIT / _FINGER_MASS)
+
+
+def test_total_saturation_stays_within_the_limit_when_a_load_replaces_the_held_contact(test, device):
+    """Keep the drive within its limit when the contact that held it goes and a load pushes the finger instead.
+
+    At the release a 20 N load pushes the finger along the drive. With the previous step's contact force counted
+    the drive appears to leave its limit in the step, but no contact is left to supply that force: the line to the
+    held end alone braked the free finger with -18.5 N from a 13 N drive at 480 Hz (-19.5 N at 240 Hz, -16.5 N at
+    960 Hz). A solver without the held force brakes with exactly the limit.
+    """
+    finger_load = 20.0
+    for dt in (1.0 / 240.0, 1.0 / 480.0, 1.0 / 960.0):
+        with test.subTest(dt=dt):
+            model = _finger_and_block(device, 2.0)
+            solver = _saturation_solver(model, "total")
+            history = _push_block(model, solver, 24, dt, 6.0, release_step=20, finger_load=finger_load)
+            # The held contact force and the load leave the drive inside its limit at the release.
+            q0, qd0 = history[20, 3], history[20, 4]
+            u = -(_FINGER_KE * (q0 - (q0 + _FINGER_LEAD) + dt * qd0) + _FINGER_KD * qd0)
+            test.assertGreater(u, _FINGER_LIMIT)
+            np.testing.assert_allclose(history[20:, 2], 0.0, atol=1.0e-3)
+            np.testing.assert_allclose(history[20, 1], -_FINGER_LIMIT, rtol=1.0e-3)
+            test.assertTrue(np.all(np.abs(history[20:, 1]) <= _FINGER_LIMIT * (1.0 + 1.0e-3)), history[20:, 1])
 
 
 def test_total_saturation_holds_the_limit_on_a_pad_without_chatter(test, device):
@@ -3435,6 +3462,7 @@ for _func in (
     test_total_saturation_releases_a_light_link_without_a_kick,
     test_total_saturation_delivers_the_limit_through_a_contact,
     test_total_saturation_releases_a_held_finger_without_a_kick,
+    test_total_saturation_stays_within_the_limit_when_a_load_replaces_the_held_contact,
     test_total_saturation_holds_the_limit_on_a_pad_without_chatter,
     test_total_saturation_ignores_contacts_across_the_drive,
     test_total_saturation_holds_the_limit_through_a_mimic_follower,

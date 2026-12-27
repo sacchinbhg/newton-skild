@@ -6135,8 +6135,11 @@ def saturate_augmented_drives(
     direction (``drive_blocked``, from :func:`mark_drive_blocking_contacts` and
     :func:`share_drive_blocking_through_mimics`; a stage that solves another constraint can set the same bits),
     the held drive acts as the constant
-    force ``L`` instead: no lag, and the contact bounds the motion. Without a held force the drive keeps the
-    terms above bit for bit.
+    force ``L`` instead: no lag, and the contact bounds the motion. When the held force lets the drive leave its
+    limit, the secant runs to the end where that force repeats; if no contact of the step can push on the DOF like
+    the held force did and the line passes ``L`` at the end without it (another load can take the place of the
+    reaction that went), the line runs through the two ends instead, so the drive stays within ``L`` either way.
+    Without a held force the drive keeps the terms above bit for bit.
     """
     articulation, slot = wp.tid()
     if articulation_active[articulation] == 0 or slot >= row_counts[articulation]:
@@ -6182,6 +6185,8 @@ def saturate_augmented_drives(
         return
     c = stiffness_theta * ke * dt + kd
     f_free = (mass * u - c * dt * other) / (mass + dt * c)
+    other_released = float(0.0)
+    f_released = float(0.0)
     if held != 0.0:
         f_held = (mass * u - c * dt * (other + held)) / (mass + dt * c)
         if wp.abs(u) <= limit and wp.abs(f_held) <= limit:
@@ -6211,6 +6216,8 @@ def saturate_augmented_drives(
             row_K[row] = slope * dt + damping_K
             return
         # The constraint lets the drive leave its limit in the step: the secant below runs to that end.
+        other_released = other
+        f_released = wp.clamp(f_free, -limit, limit)
         f_free = f_held
         other = other + held
     elif wp.abs(u) <= limit and wp.abs(f_free) <= limit:
@@ -6234,6 +6241,22 @@ def saturate_augmented_drives(
                     tau[dof] = tau[dof] - f0 + f_end + slope * dv_end
                 else:
                     slope = cap
+    held_bit = 1
+    if held > 0.0:
+        held_bit = 2
+    if held != 0.0 and (drive_blocked[dof] & held_bit) == 0:
+        # The secant runs to the end where the held force repeats, but no contact of this step can push on the DOF
+        # like the held force did (it went, or a joint limit held the DOF). If the force does not come back, the
+        # step ends on the released end (dv_r, f_r) computed without it; when the line passes the limit there, the
+        # drive would exceed its limit, so the line runs through the held end and the released end instead.
+        dv_released = dt * (other_released + f_released) / mass
+        f_zero = tau[dof] - (other - held)
+        f_at_release = f_zero - slope * dv_released
+        if wp.abs(f_at_release) > limit:
+            slope = float(0.0)
+            if dv_released != dv_end:
+                slope = wp.clamp((f_end - f_released) / (dv_released - dv_end), 0.0, c)
+            tau[dof] = other_released + f_released + slope * dv_released
     row_K[row] = slope * dt + damping_K
 
 
