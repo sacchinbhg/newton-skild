@@ -296,6 +296,30 @@ def test_reset_starts_anchors_sticking(test, device):
     test.assertLess(np.abs(speeds).max(), 1.0e-3)
 
 
+def test_reused_slot_starts_anchors_sticking(test, device):
+    """A slot removed and reused before the next collision forgets the slip of the removed instance."""
+    model, downhill = _ramp_model(device, mu=0.1)
+    solver = SolverSteel(model, stick_slip_friction=True)
+    rollout = _Rollout(model, solver, downhill)
+    rollout.run(5)
+    rollout.set_speed(0.5)
+    speeds, _friction = rollout.run(10)
+    test.assertGreater(speeds[-1], 0.5)
+    solver.set_articulation_activity(rollout.state, wp.array([False], dtype=wp.bool, device=device))
+    rollout.state.joint_q.assign(model.joint_q)
+    rollout.state.joint_qd.zero_()
+    body_active = solver.set_articulation_activity(rollout.state, wp.array([True], dtype=wp.bool, device=device))
+    test.assertEqual(int(solver._stick_slip_slipped.numpy().sum()), 0)
+    rollout.speed = 0.0
+    start = rollout.state.body_q.numpy()[0, :3].copy()
+    for _ in range(120):
+        rollout.pipeline.collide(rollout.state, rollout.contacts, body_active=body_active)
+        rollout.state.clear_forces()
+        solver.step(rollout.state, rollout.next_state, rollout.control, rollout.contacts, DT)
+        rollout.state, rollout.next_state = rollout.next_state, rollout.state
+    test.assertLess(np.linalg.norm(rollout.state.body_q.numpy()[0, :3] - start), 1.0e-4)
+
+
 def test_non_finite_static_coefficient_is_rejected(test, device):
     pattern = r"shape_material_mu_static \* contact_friction_scale is not finite for shape 0"
     model = _flat_model(device)
@@ -901,6 +925,7 @@ for _fn in (
     test_notify_changes_the_breakaway_force,
     test_runtime_edit_of_mu_alone,
     test_reset_starts_anchors_sticking,
+    test_reused_slot_starts_anchors_sticking,
     test_non_finite_static_coefficient_is_rejected,
     test_point_friction_warns_and_uses_mu,
     test_compact_friction_history_is_refused,

@@ -7763,7 +7763,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         A solver-owned pipeline uses the mask automatically.
         Newly activated slots publish poses and restart their mass update interval.
         Other articulations keep their refresh schedule. Removed bodies lose
-        their anchors and warm starts. Reattach detached local joints with
+        their anchors, slip flags and warm starts. Reattach detached local joints with
         :meth:`set_local_joint_endpoints`. Call before capturing the step, or include this operation
         in the captured graph.
         This experimental operation excludes connect and mimic constraints. A differentiable solver
