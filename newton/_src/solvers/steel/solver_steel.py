@@ -4189,6 +4189,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 after the impact. Velocities are read at half steps, as the integrator moves positions, so a
                 ball bouncing under gravity stays on the integrator's own free-flight parabola. Without
                 forces the rebound velocity is unchanged. The position shift conserves a pair's momentum.
+                A timed body's published angular velocity carries no more kinetic energy in its timed end
+                orientation than the default law's in its own.
                 Resting, pressed, sliding, articulated and multi-partner contacts keep the default law.
                 A contact whose surface moves along its normal (a kinematic or prescribed body, or a
                 ``Contacts.rigid_contact_surface_velocity`` with a normal component when
@@ -15252,6 +15254,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._integrate(state_in, state_aug, state_out, dt, self._v_out)
             if time_of_impact:
                 self._apply_time_of_impact(state_out, state_aug)
+        if time_of_impact:
+            self._republish_time_of_impact(state_out)
         if self._rod_material is not None and self._rod_material.carried:
             # Before stage 7 replaces the start-of-step motion subspaces.
             self._rod_material.carry(self, state_in, state_aug, state_out)
@@ -15577,9 +15581,14 @@ class SolverSteel(SolverBase, CouplingInterface):
             "body_extent": wp.zeros(max(model.body_count, 1), dtype=wp.float32, device=device),
             "displacement_bound": wp.zeros(count, dtype=wp.float32, device=device),
             "neighbour_blocked": wp.zeros(count, dtype=wp.int32, device=device),
-            "impact_shape_min": wp.zeros(count, dtype=wp.int32, device=device),
-            "impact_shape_max": wp.zeros(count, dtype=wp.int32, device=device),
+            # Per shape: the lowest and highest index of the shapes its timed contacts hit.
+            "impact_shape_min": wp.zeros(max(model.shape_count, 1), dtype=wp.int32, device=device),
+            "impact_shape_max": wp.zeros(max(model.shape_count, 1), dtype=wp.int32, device=device),
             "end_pose": SimpleNamespace(body_q=wp.zeros_like(model.body_q), body_qd=wp.zeros_like(model.body_qd)),
+            # The end poses of the time-of-impact integration, which the neighbour guard checks the timed bodies at.
+            "timed_pose": SimpleNamespace(body_q=wp.zeros_like(model.body_q), body_qd=wp.zeros_like(model.body_qd)),
+            # The default law's root rotation of each timed body, which its published angular velocity is for.
+            "ordinary_rotation": wp.zeros(count, dtype=wp.quat, device=device),
         }
         _impact_timing.refresh_body_extents(model, self._impact_timing_buffers["body_extent"])
 
@@ -15622,7 +15631,14 @@ class SolverSteel(SolverBase, CouplingInterface):
             _impact_timing.reset_time_of_impact,
             dim=model.articulation_count,
             inputs=[],
-            outputs=[*split, buffers["fraction"], buffers["impact_shape_min"], buffers["impact_shape_max"]],
+            outputs=[*split, buffers["fraction"]],
+            device=model.device,
+        )
+        wp.launch(
+            _impact_timing.reset_time_of_impact_shapes,
+            dim=max(model.shape_count, 1),
+            inputs=[],
+            outputs=[buffers["impact_shape_min"], buffers["impact_shape_max"]],
             device=model.device,
         )
         geo, bodies, shape_body, body_q = self._time_of_impact_structs(state_in, contacts)
@@ -15737,7 +15753,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Replace the integrated root coordinates of the timed bodies by their time-of-impact ones.
 
         First returns to the default law every timed body that its timing could bring into contact with a
-        neighbouring body, from the default end poses of all bodies (see
+        neighbouring body, from its timed end pose and the default end poses of all bodies (see
         :func:`~.impact_timing.block_time_of_impact_neighbours`); this needs no reported contact.
         """
         model = self.model
@@ -15745,6 +15761,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         if model.shape_count:
             end_pose = buffers["end_pose"]
             eval_fk(model, state_out.joint_q, state_out.joint_qd, end_pose)
+            timed_pose = buffers["timed_pose"]
+            eval_fk(model, buffers["state"].joint_q, buffers["state"].joint_qd, timed_pose)
             bodies = self._time_of_impact_bodies()
             wp.launch(
                 _impact_timing.block_time_of_impact_neighbours,
@@ -15765,6 +15783,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._body_to_articulation,
                     state_aug._body_v_s,
                     end_pose.body_q,
+                    timed_pose.body_q,
                     buffers["partner_min"],
                     buffers["impact_shape_min"],
                     buffers["impact_shape_max"],
@@ -15784,7 +15803,34 @@ class SolverSteel(SolverBase, CouplingInterface):
             _impact_timing.apply_time_of_impact_positions,
             dim=model.articulation_count,
             inputs=[buffers["root_joint"], model.joint_q_start, buffers["fraction"], buffers["state"].joint_q],
-            outputs=[state_out.joint_q],
+            outputs=[state_out.joint_q, buffers["ordinary_rotation"]],
+            device=model.device,
+        )
+
+    def _republish_time_of_impact(self, state_out: State) -> None:
+        """Express the timed bodies' final published angular velocity in their timed end orientation.
+
+        Runs once the published velocity is final; see
+        :func:`~.impact_timing.republish_time_of_impact_angular_velocity`.
+        """
+        model = self.model
+        buffers = self._impact_timing_buffers
+        wp.launch(
+            _impact_timing.republish_time_of_impact_angular_velocity,
+            dim=model.articulation_count,
+            inputs=[
+                buffers["root_joint"],
+                model.joint_q_start,
+                model.joint_qd_start,
+                model.joint_child,
+                model.joint_X_c,
+                model.body_inertia,
+                buffers["fraction"],
+                buffers["ordinary_rotation"],
+                state_out.joint_q,
+                int(self._free_root_midpoint_rotation),
+            ],
+            outputs=[state_out.joint_qd],
             device=model.device,
         )
 

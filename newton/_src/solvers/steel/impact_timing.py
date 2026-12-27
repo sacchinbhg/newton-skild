@@ -41,12 +41,19 @@ the whole-step position integration.
 The timing moves a body's end pose by at most ``alpha dt (|v_free - v| + 2 |w_free - w| r)`` from its default
 end pose (``r`` the body's reach from its origin). This can bring it into contact with a shape without any reported
 contact (a contact gap smaller than the displacement), so a timed body also keeps the whole-step position
-integration, with its impact partner, when any other colliding shape ends, by the default law, within the sum of
-the two bounds of it (static and ground shapes have none; the distance of the shape AABBs grown by the shape
-margins, a plane as a half-space). This needs no reported contact with that shape. Exempt is only what the timed
-impact is reported to hit: the timed partner body, which moves with the same fraction, and planes or convex ground
-shapes hit by the timed contacts. A triangle mesh or height field can include an unreported wall beside the
-reported landing surface, so landing on one can disable timing.
+integration, with its impact partner, when one of its shapes, at its timed end pose, ends within the other
+shape's bound of any other colliding shape at that shape's default end pose (static and ground shapes have none;
+the distance of the shape AABBs grown by the shape margins, a plane as a half-space). This needs no reported
+contact with that shape. Exempt are only the shape pairs that the timed impact is reported to hit: a shape of the
+timed partner body, which moves with the same fraction, and planes or convex ground shapes, each only for the
+shape of the timed body that hit it. Another shape of the timed body keeps the guard against them. A triangle mesh
+or height field can include an unreported wall beside the reported landing surface, so landing on one can disable
+timing.
+
+The timing replaces only the end orientation, for which the step computed the published angular velocity. The
+published angular velocity is then expressed in the timed orientation (with ``free_rigid_rotation="midpoint"`` it
+carries the same angular momentum there) and scaled down to at most the default law's kinetic energy
+(:func:`republish_time_of_impact_angular_velocity`).
 """
 
 import numpy as np
@@ -194,12 +201,8 @@ def reset_time_of_impact(
     split_partner_min: wp.array[int],
     split_partner_max: wp.array[int],
     split_fraction: wp.array[float],
-    impact_shape_min: wp.array[int],
-    impact_shape_max: wp.array[int],
 ):
     art = wp.tid()
-    impact_shape_min[art] = _UNSET_PARTNER
-    impact_shape_max[art] = _UNSET_PARTNER_MAX
     split_events[art] = 0
     split_blocked[art] = 0
     split_alpha_min[art] = 1.0e30
@@ -765,8 +768,14 @@ def _shape_world_box(
     shape_upper: wp.array[wp.vec3],
     shape_margin: wp.array[float],
 ):
-    """Center and half extents of the world AABB of a shape at the pose ``body_q``, grown by its surface margin."""
+    """Center and half extents of the world AABB of a shape at the pose ``body_q``, grown by its surface margin.
+
+    A sphere's is its exact, rotation-invariant box; another shape's is the box of its rotated local AABB.
+    """
     xform = _shape_world_transform(s, body, body_q, shape_transform)
+    if shape_type[s] == _SPHERE:
+        r = shape_scale[s][0] + shape_margin[s]
+        return wp.transform_get_translation(xform), wp.vec3(r, r, r)
     lower, upper = _shape_local_bounds(s, shape_type, shape_scale, shape_lower, shape_upper)
     half_local = 0.5 * (upper - lower)
     rotation = wp.quat_to_matrix(wp.transform_get_rotation(xform))
@@ -789,6 +798,23 @@ def _bounded_shape(s: int, shape_type: wp.array[int], shape_lower: wp.array[wp.v
 
 
 @wp.kernel
+def reset_time_of_impact_shapes(
+    # outputs
+    impact_shape_min: wp.array[int],
+    impact_shape_max: wp.array[int],
+):
+    s = wp.tid()
+    impact_shape_min[s] = _UNSET_PARTNER
+    impact_shape_max[s] = _UNSET_PARTNER_MAX
+
+
+@wp.func
+def _record_impact_pair(shape: int, other: int, impact_shape_min: wp.array[int], impact_shape_max: wp.array[int]):
+    wp.atomic_min(impact_shape_min, shape, other)
+    wp.atomic_max(impact_shape_max, shape, other)
+
+
+@wp.kernel
 def record_time_of_impact_shapes(
     geo: ContactGeometry,
     bodies: FreeBodies,
@@ -799,17 +825,23 @@ def record_time_of_impact_shapes(
     impact_shape_min: wp.array[int],
     impact_shape_max: wp.array[int],
 ):
-    """Record, per timed articulation, the lowest and highest index of the ground shapes its timed impact hits."""
+    """Record, per shape of a timed body, the lowest and highest index of the shapes its timed contacts hit.
+
+    The record is per shape pair: a reported hit exempts the hit shape from the neighbour guard only for the shape
+    of the timed body that hit it, not for the body's other shapes.
+    """
     c = wp.tid()
     if c >= geo.count[0] or contact_split[c] == 0:
         return
+    shape_a = geo.shape0[c]
+    shape_b = geo.shape1[c]
+    if shape_a < 0 or shape_b < 0:
+        return
     _body_a, _body_b, resp_a, resp_b, _free_a, _free_b = _contact_sides(c, geo, bodies, shape_body)
-    if resp_a and not resp_b and geo.shape1[c] >= 0 and split_fraction[geo.art_a[c]] > 0.0:
-        wp.atomic_min(impact_shape_min, geo.art_a[c], geo.shape1[c])
-        wp.atomic_max(impact_shape_max, geo.art_a[c], geo.shape1[c])
-    if resp_b and not resp_a and geo.shape0[c] >= 0 and split_fraction[geo.art_b[c]] > 0.0:
-        wp.atomic_min(impact_shape_min, geo.art_b[c], geo.shape0[c])
-        wp.atomic_max(impact_shape_max, geo.art_b[c], geo.shape0[c])
+    if resp_a and split_fraction[geo.art_a[c]] > 0.0:
+        _record_impact_pair(shape_a, shape_b, impact_shape_min, impact_shape_max)
+    if resp_b and split_fraction[geo.art_b[c]] > 0.0:
+        _record_impact_pair(shape_b, shape_a, impact_shape_min, impact_shape_max)
 
 
 @wp.kernel
@@ -829,6 +861,7 @@ def block_time_of_impact_neighbours(
     body_to_articulation: wp.array[int],
     body_v_s: wp.array[wp.spatial_vector],
     end_body_q: wp.array[wp.transform],
+    timed_body_q: wp.array[wp.transform],
     split_partner_min: wp.array[int],
     impact_shape_min: wp.array[int],
     impact_shape_max: wp.array[int],
@@ -838,12 +871,15 @@ def block_time_of_impact_neighbours(
 ):
     """Block the timing of a body that could reach any other shape, whether or not a contact was reported.
 
-    ``end_body_q`` holds every body's end pose by the default law. Timing moves a body by at most its
-    ``displacement_bound`` from that pose (other timed bodies likewise; static and ground shapes do not move), so
-    it can only be brought into contact with a shape whose distance from it at the default end poses (AABBs grown
-    by the shape margins; a plane as a half-space) is at most the sum of the two bounds. Such a body keeps the
-    default law. Exempt are only what the body's timed impact is reported to hit: its timed impact partner (both
-    move with one fraction) or a plane or convex ground shape hit by its timed impact contacts. Shapes that do not collide with shapes are skipped.
+    ``end_body_q`` holds every body's end pose by the default law and ``timed_body_q`` the timed bodies' end poses
+    by the timing. Another timed body ends at most its ``displacement_bound`` from its default end pose; static and
+    ground shapes do not move. So a shape of a timed body can only end in contact with a shape whose distance from
+    it, at its timed end pose and the other's default end pose (AABBs grown by the shape margins; a plane as a
+    half-space), is at most the other's bound. Such a body keeps the default law. Exempt are only the shape pairs
+    that the body's timed impact is reported to hit: a shape of its timed impact partner (both move with one
+    fraction) or a plane or convex ground shape, each only for the shape of this body whose timed contact hit it
+    (``impact_shape_min``/``impact_shape_max`` per shape). Another shape of the same body keeps the guard against
+    it. Shapes that do not collide with shapes are skipped.
     """
     s = wp.tid()
     body = shape_body[s]
@@ -860,7 +896,7 @@ def block_time_of_impact_neighbours(
     half = wp.vec3(0.0)
     if bounded:
         center, half = _shape_world_box(
-            s, body, end_body_q, shape_transform, shape_type, shape_scale, shape_lower, shape_upper, shape_margin
+            s, body, timed_body_q, shape_transform, shape_type, shape_scale, shape_lower, shape_upper, shape_margin
         )
     world = shape_world[s]
     first_start = int(0)
@@ -873,6 +909,8 @@ def block_time_of_impact_neighbours(
         second_start = shape_world_start[world_count]
         second_end = shape_world_start[world_count + 1]
     partner = split_partner_min[art]
+    hit_min = impact_shape_min[s]
+    hit_max = impact_shape_max[s]
     # Replication can leave global shapes on either side of the per-world ranges.
     for k in range(3):
         start = first_start
@@ -895,11 +933,13 @@ def block_time_of_impact_neighbours(
             other_reach = float(0.0)
             if other_art >= 0:
                 other_reach = displacement_bound[other_art]
-                if other_reach > 0.0 and other_art == partner and split_partner_min[other_art] == art:
-                    continue
+            # Only the shape pairs of the timed impact are exempt: the hit shape, for the shape of this body that hit it.
+            hit = other == hit_min or other == hit_max
+            if hit and other_reach > 0.0 and other_art == partner and split_partner_min[other_art] == art:
+                continue
             responding = other_art >= 0 and bodies.response_dof_count[other_art] > 0
             ground = not responding and not _moving_body(other_body, other_art, body_v_s)
-            if ground and (other == impact_shape_min[art] or other == impact_shape_max[art]):
+            if ground and hit:
                 # A floor and wall can share a mesh. A reported floor hit cannot exempt the wall.
                 kind = shape_type[other]
                 if (
@@ -920,7 +960,7 @@ def block_time_of_impact_neighbours(
                 n = wp.quat_rotate(wp.transform_get_rotation(xform), wp.vec3(0.0, 0.0, 1.0))
                 distance = wp.dot(n, center - wp.transform_get_translation(xform))
                 distance -= wp.abs(n[0]) * half[0] + wp.abs(n[1]) * half[1] + wp.abs(n[2]) * half[2]
-                close = distance - shape_margin[other] <= reach + other_reach
+                close = distance - shape_margin[other] <= other_reach
             elif bounded and _bounded_shape(other, shape_type, shape_lower, shape_upper):
                 other_center, other_half = _shape_world_box(
                     other,
@@ -936,7 +976,7 @@ def block_time_of_impact_neighbours(
                 gap = wp.vec3(0.0)
                 for i in range(3):
                     gap[i] = wp.max(wp.abs(other_center[i] - center[i]) - half[i] - other_half[i], 0.0)
-                close = wp.length(gap) <= reach + other_reach
+                close = wp.length(gap) <= other_reach
             if close:
                 neighbour_blocked[art] = 1
                 return
@@ -988,11 +1028,87 @@ def apply_time_of_impact_positions(
     split_joint_q: wp.array[float],
     # outputs
     joint_q: wp.array[float],
+    ordinary_rotation: wp.array[wp.quat],
 ):
-    """Take the free root's coordinates from the time-of-impact integration on timed articulations."""
+    """Take the free root's coordinates from the time-of-impact integration on timed articulations.
+
+    ``ordinary_rotation`` keeps the root rotation of the default law that this replaces, for
+    :func:`republish_time_of_impact_angular_velocity`.
+    """
     art = wp.tid()
     if split_fraction[art] <= 0.0:
         return
     start = joint_q_start[root_joint[art]]
+    ordinary_rotation[art] = wp.quat(joint_q[start + 3], joint_q[start + 4], joint_q[start + 5], joint_q[start + 6])
     for k in range(7):
         joint_q[start + k] = split_joint_q[start + k]
+
+
+@wp.func
+def _isotropic(inertia: wp.mat33):
+    return (
+        inertia[0, 0] == inertia[1, 1]
+        and inertia[1, 1] == inertia[2, 2]
+        and inertia[0, 1] == 0.0
+        and inertia[0, 2] == 0.0
+        and inertia[1, 0] == 0.0
+        and inertia[1, 2] == 0.0
+        and inertia[2, 0] == 0.0
+        and inertia[2, 1] == 0.0
+    )
+
+
+@wp.kernel
+def republish_time_of_impact_angular_velocity(
+    root_joint: wp.array[int],
+    joint_q_start: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_child: wp.array[int],
+    joint_X_c: wp.array[wp.transform],
+    body_inertia: wp.array[wp.mat33],
+    split_fraction: wp.array[float],
+    ordinary_rotation: wp.array[wp.quat],
+    joint_q: wp.array[float],
+    carry_momentum: int,
+    # in/out
+    joint_qd: wp.array[float],
+):
+    """Express a timed root's published angular velocity in its timed end orientation without adding energy.
+
+    The step publishes the angular velocity for the default law's end orientation (with
+    ``free_rigid_rotation="midpoint"`` the one that carries the step's angular momentum in that pose, capped by the
+    energy budget). The timing replaces only the orientation, and the same world angular velocity carries a
+    different kinetic energy ``w . R I R^T w`` in another pose. With ``carry_momentum`` the published velocity
+    carries the default law's angular momentum in the timed pose; otherwise it stays the solved one. Either way it is
+    scaled down to at most the default law's kinetic energy. Isotropic bodies are unaffected.
+    """
+    art = wp.tid()
+    if split_fraction[art] <= 0.0:
+        return
+    joint = root_joint[art]
+    inertia = body_inertia[joint_child[joint]]
+    if _isotropic(inertia):
+        return
+    c = joint_q_start[joint]
+    d = joint_qd_start[joint]
+    timed = wp.quat(joint_q[c + 3], joint_q[c + 4], joint_q[c + 5], joint_q[c + 6])
+    ordinary = ordinary_rotation[art]
+    if timed[0] == ordinary[0] and timed[1] == ordinary[1] and timed[2] == ordinary[2] and timed[3] == ordinary[3]:
+        return
+    # Body frames in the joint's parent frame, the frame of the FREE joint's angular velocity.
+    child_rotation = wp.quat_inverse(wp.transform_get_rotation(joint_X_c[joint]))
+    frame_ordinary = ordinary * child_rotation
+    frame_timed = timed * child_rotation
+    w = wp.vec3(joint_qd[d + 3], joint_qd[d + 4], joint_qd[d + 5])
+    w_body = wp.quat_rotate_inv(frame_ordinary, w)
+    budget = wp.dot(w_body, inertia * w_body)
+    published = w
+    if carry_momentum != 0:
+        momentum = inertia * w_body
+        published = wp.quat_rotate(frame_timed, wp.inverse(inertia) * momentum)
+    published_body = wp.quat_rotate_inv(frame_timed, published)
+    energy = wp.dot(published_body, inertia * published_body)
+    if energy > budget:
+        published = published * wp.sqrt(budget / energy)
+    for k in range(3):
+        joint_qd[d + 3 + k] = published[k]

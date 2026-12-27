@@ -779,12 +779,12 @@ def test_time_of_impact_guard_follows_a_shape_moved_after_construction(test, dev
 def test_time_of_impact_guard_follows_a_shape_grown_after_construction(test, device):
     """Keep a timed body off an unreported wall when one of its shapes was grown after construction.
 
-    The probe, 1.5 m above the ball, grows from a radius of 10 mm to 1.4 m by ``shape_scale`` with a
+    The probe, 1.5 m above the ball, grows from a radius of 10 mm to 1.0 m by ``shape_scale`` with a
     SHAPE_PROPERTIES notification. The broad and narrow phases follow the new radius, but the model's local
     collision AABBs keep the authored one. A guard that bounds the probe by those would let the timing end the
-    grown probe 95 mm inside the wall.
+    grown probe 175 mm inside the wall. The timed probe ends 0.1 m above the ground, which does not untime it.
     """
-    height, radius, face = 1.5, 1.4, 2.379
+    height, radius, face = 1.5, 1.0, 1.9
     model, body, probe, wall, dt = _spinning_ball_with_probe(device, height, None)
     default = _step_after_moving_probe(model, body, probe, wall, dt, False, height, radius)[0]
     timed = _step_after_moving_probe(model, body, probe, wall, dt, True, height, radius)[0]
@@ -915,6 +915,139 @@ def test_time_of_impact_leaves_impacts_on_normally_moving_surfaces_on_the_defaul
         test.assertGreater(float(default_gap - gap), 1.0e-4, str(surface))
 
 
+def _ball_with_low_probe(device, partner, probe=True):
+    """A spinning, sliding ball landing on a plane or on a heavy free slab, with a small massless probe sphere on it.
+
+    The ball (gap 10 mm) starts 5 mm above the surface; the probe and the surface have gaps of 0.1 mm, so only the
+    ball reports a contact. The probe starts 3.55 mm above the surface. Returns the model, the ball, the slab (or
+    None) and the probe's local position.
+    """
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    ball_cfg = _material(0.5, 2.0)
+    ball_cfg.gap = 1.0e-2
+    side_cfg = _material(0.5, 2.0)
+    side_cfg.gap = 1.0e-4
+    ball = builder.add_body(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 0.055), wp.quat_identity()),
+        mass=1.0,
+        inertia=_diagonal_inertia(1.0e-3),
+        lock_inertia=True,
+    )
+    builder.add_shape_sphere(ball, radius=RADIUS, cfg=ball_cfg)
+    local = (-0.045 * np.sin(0.4), 0.07, -0.045 * np.cos(0.4))
+    if probe:
+        builder.add_shape_sphere(
+            ball, xform=wp.transform(wp.vec3(*local), wp.quat_identity()), radius=0.01, cfg=side_cfg
+        )
+    slab = None
+    if partner == "plane":
+        builder.add_ground_plane(cfg=side_cfg)
+    else:
+        slab = builder.add_body(
+            xform=wp.transform(wp.vec3(0.0, 0.0, -0.05), wp.quat_identity()),
+            mass=1.0e4,
+            inertia=_diagonal_inertia(1.0e3),
+            lock_inertia=True,
+        )
+        builder.add_shape_box(slab, hx=1.0, hy=1.0, hz=0.05, cfg=side_cfg)
+    return builder.finalize(device=device), ball, slab, local
+
+
+def test_time_of_impact_guard_scopes_a_reported_hit_to_the_hitting_shape(test, device):
+    """Keep another shape of a timed body out of the surface that only the body's impacting shape hits.
+
+    The ball's timed impact hits the plane (or a heavy free slab, its timed partner). Timing turns the ball less
+    than the default law, which would carry the probe from 3.55 mm above the surface to 2.5 mm below it, although
+    the probe ends 14.5 mm clear by the default law. A reported hit exempts the hit shape from the neighbour guard
+    only for the shape that hit it, so the probe untimes the ball. Without the probe the ball stays timed.
+    """
+    dt = 1.0e-2
+    for partner in ("plane", "slab"):
+        model, ball, slab, local = _ball_with_low_probe(device, partner)
+        joint_qd = np.zeros(6 * model.body_count)
+        joint_qd[:6] = (-9.2, 0.0, -1.0, 0.0, 40.0, 0.0)
+        ends = {}
+        for timed in (False, True):
+            _start, end, count = _run(model, joint_qd, timed, dt, iterations=64, run_to_run=True)
+            test.assertEqual(count, 1, partner)
+            ends[timed] = end
+        q = ends[True].body_q.numpy().astype(np.float64)
+        pose = wp.transform(wp.vec3(*q[ball][:3]), wp.quat(*q[ball][3:]))
+        surface = 0.0 if slab is None else q[slab][2] + 0.05
+        clearance = float(wp.transform_point(pose, wp.vec3(*local))[2]) - 0.01 - surface
+        test.assertGreater(clearance, 1.0e-2, f"{partner}: probe ends {clearance * 1.0e3:+.3f} mm from the surface")
+        np.testing.assert_array_equal(q, ends[False].body_q.numpy().astype(np.float64), err_msg=partner)
+        # Non-vacuity: without the probe the same landing is timed.
+        model, ball, _slab, _local = _ball_with_low_probe(device, partner, probe=False)
+        q_default, q_timed = (
+            _run(model, joint_qd, timed, dt, iterations=64, run_to_run=True)[1].body_q.numpy()[ball]
+            for timed in (False, True)
+        )
+        test.assertFalse(np.array_equal(q_default, q_timed), f"{partner}: the ball was not timed")
+
+
+def test_time_of_impact_adds_no_kinetic_energy_through_the_timed_orientation(test, device):
+    """Publish a timed spinning rebound with no more kinetic energy than the default law, in its timed pose.
+
+    An elastic, frictionless impact of an anisotropic body with an offset sphere: the timing turns it to another
+    end orientation than the default law, for which the published angular velocity was computed. With the same
+    world angular velocity the kinetic energy ``w . R I R^T w`` in the timed pose was 2.2 % above the start energy
+    with ``free_rigid_rotation="midpoint"``.
+    """
+    dt = 1.0e-2
+    inertia = np.diag([0.004, 0.004, 0.001])
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    cfg = _material(1.0)
+    cfg.gap = 0.012
+    body = builder.add_body(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 0.058), wp.quat_identity()),
+        mass=1.0,
+        inertia=wp.mat33(*inertia.flatten()),
+        lock_inertia=True,
+    )
+    builder.add_shape_sphere(
+        body, xform=wp.transform(wp.vec3(0.03, 0.0, 0.0), wp.quat_identity()), radius=RADIUS, cfg=cfg
+    )
+    builder.add_ground_plane(cfg=cfg)
+    model = builder.finalize(device=device)
+    joint_qd = np.array([0.0, 0.0, -1.0, 0.0, 0.0, 30.0])
+    start_energy = 0.5 * 1.0 + 0.5 * 1.0e-3 * 30.0**2
+
+    def energy(end):
+        q = end.body_q.numpy()[body].astype(np.float64)
+        v = end.body_qd.numpy()[body].astype(np.float64)
+        rotation = np.array(wp.quat_to_matrix(wp.quat(*q[3:]))).reshape(3, 3)
+        return 0.5 * v[:3] @ v[:3] + 0.5 * v[3:] @ rotation @ inertia @ rotation.T @ v[3:]
+
+    for rotation in ("midpoint", "end"):
+        for velocity_iterations in (0, 2):
+            label = f"{rotation}, velocity_iterations={velocity_iterations}"
+            ends = {
+                timed: _run(
+                    model,
+                    joint_qd,
+                    timed,
+                    dt,
+                    iterations=64,
+                    run_to_run=True,
+                    free_rigid_rotation=rotation,
+                    velocity_iterations=velocity_iterations,
+                )[1]
+                for timed in (False, True)
+            }
+            # Non-vacuity: the impact is timed and ends in another orientation.
+            q_default = ends[False].body_q.numpy()[body]
+            q_timed = ends[True].body_q.numpy()[body]
+            test.assertGreater(float(np.max(np.abs(q_default[3:] - q_timed[3:]))), 1.0e-2, label)
+            default_energy = energy(ends[False])
+            test.assertLessEqual(default_energy, start_energy * (1.0 + 1.0e-6), label)
+            test.assertLessEqual(energy(ends[True]), default_energy * (1.0 + 1.0e-6), label)
+            # The rebound's linear velocity is the default law's.
+            np.testing.assert_array_equal(
+                ends[True].body_qd.numpy()[body][:3], ends[False].body_qd.numpy()[body][:3], err_msg=label
+            )
+
+
 class TestSteelImpactTiming(unittest.TestCase):
     pass
 
@@ -940,6 +1073,8 @@ for _fn in (
     test_time_of_impact_rejects_temporal_iterations,
     test_time_of_impact_with_substeps_times_each_substep,
     test_time_of_impact_leaves_impacts_on_normally_moving_surfaces_on_the_default_law,
+    test_time_of_impact_guard_scopes_a_reported_hit_to_the_hitting_shape,
+    test_time_of_impact_adds_no_kinetic_energy_through_the_timed_orientation,
 ):
     add_function_test(TestSteelImpactTiming, _fn.__name__, _fn, devices=get_test_devices())
 add_function_test(
