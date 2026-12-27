@@ -1016,11 +1016,12 @@ def test_time_of_impact_adds_no_kinetic_energy_through_the_timed_orientation(tes
     joint_qd = np.array([0.0, 0.0, -1.0, 0.0, 0.0, 30.0])
     start_energy = 0.5 * 1.0 + 0.5 * 1.0e-3 * 30.0**2
 
-    def energy(end):
+    def energy_and_momentum(end):
         q = end.body_q.numpy()[body].astype(np.float64)
         v = end.body_qd.numpy()[body].astype(np.float64)
         rotation = np.array(wp.quat_to_matrix(wp.quat(*q[3:]))).reshape(3, 3)
-        return 0.5 * v[:3] @ v[:3] + 0.5 * v[3:] @ rotation @ inertia @ rotation.T @ v[3:]
+        momentum = rotation @ inertia @ rotation.T @ v[3:]
+        return 0.5 * v[:3] @ v[:3] + 0.5 * v[3:] @ momentum, momentum
 
     for rotation in ("midpoint", "end"):
         for velocity_iterations in (0, 2):
@@ -1042,9 +1043,13 @@ def test_time_of_impact_adds_no_kinetic_energy_through_the_timed_orientation(tes
             q_default = ends[False].body_q.numpy()[body]
             q_timed = ends[True].body_q.numpy()[body]
             test.assertGreater(float(np.max(np.abs(q_default[3:] - q_timed[3:]))), 1.0e-2, label)
-            default_energy = energy(ends[False])
+            default_energy, default_momentum = energy_and_momentum(ends[False])
+            timed_energy, timed_momentum = energy_and_momentum(ends[True])
             test.assertLessEqual(default_energy, start_energy * (1.0 + 1.0e-6), label)
-            test.assertLessEqual(energy(ends[True]), default_energy * (1.0 + 1.0e-6), label)
+            test.assertLessEqual(timed_energy, default_energy * (1.0 + 1.0e-6), label)
+            if rotation == "midpoint":
+                # The energy cap is inactive here. Rotating momentum with the body would also pass the energy check.
+                np.testing.assert_allclose(timed_momentum, default_momentum, atol=1.0e-7, rtol=0.0, err_msg=label)
             # The rebound's linear velocity is the default law's.
             np.testing.assert_array_equal(
                 ends[True].body_qd.numpy()[body][:3], ends[False].body_qd.numpy()[body][:3], err_msg=label

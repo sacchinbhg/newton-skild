@@ -1104,8 +1104,9 @@ def republish_time_of_impact_angular_velocity(
     budget = wp.dot(w_body, inertia * w_body)
     published = w
     if carry_momentum != 0:
-        momentum = inertia * w_body
-        published = wp.quat_rotate(frame_timed, wp.inverse(inertia) * momentum)
+        # Carry momentum in the joint parent frame, then apply the inverse inertia in the timed body frame.
+        momentum = wp.quat_rotate(frame_ordinary, inertia * w_body)
+        published = wp.quat_rotate(frame_timed, wp.inverse(inertia) * wp.quat_rotate_inv(frame_timed, momentum))
     published_body = wp.quat_rotate_inv(frame_timed, published)
     energy = wp.dot(published_body, inertia * published_body)
     if energy > budget:
