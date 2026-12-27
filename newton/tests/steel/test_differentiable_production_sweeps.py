@@ -22,7 +22,9 @@ from newton.tests.steel.test_differentiable import (
     _DT,
     _arm_on_box_inputs,
     _build_arm_on_box_stack,
+    _build_box_chain_on_plane,
     _build_slider_on_plane,
+    _contact_inputs,
 )
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -147,6 +149,30 @@ def test_unrolled_production_slider_matches_finite_difference(test, device):
             _check(test, device, _build_slider_on_plane, _slider_inputs, _FRICTION_OPTIONS, iterations, warmstart)
 
 
+def test_unrolled_production_support_sweeps_keep_articulated_carry(test, device):
+    """With support sweeps the default step carries an articulated contact's impulses without the warm-start decay;
+    so does the replayed carry. Every decay gives the same forward and so the same gradient. Decaying the replayed
+    carry raised the ``joint_f`` error on this box chain from 1.1% at decay 1 to 26% at decay 0."""
+    results = {}
+    for decay in (1.0, 0.0):
+        options = {
+            **_CONTACT_OPTIONS,
+            "nesterov_momentum": False,
+            "iterations": 1,
+            "contact_warmstart": True,
+            "contact_warmstart_support_sweeps": 4,
+            "contact_warmstart_decay": decay,
+        }
+        dopts = steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="production", world_diagnostics=True)
+        results[decay] = _fd_errors(device, _build_box_chain_on_plane, _contact_inputs, options, dopts)
+    for decay, (errors, _final) in results.items():
+        for key, (error, ad, fd) in errors.items():
+            with test.subTest(decay=decay, input=key):
+                test.assertLess(error, _TOLERANCE, f"adjoint {ad} vs FD {fd}")
+    np.testing.assert_array_equal(results[0.0][1][0], results[1.0][1][0])
+    np.testing.assert_array_equal(results[0.0][1][1], results[1.0][1][1])
+
+
 def test_unrolled_production_refuses_other_iterates(test, device):
     """The replay is the step's plain serial sweep, so options that change the default step's iterates are refused."""
     model = _build_arm_on_box_stack(device)
@@ -166,6 +192,7 @@ class TestSteelDifferentiableProductionSweeps(unittest.TestCase):
 for _test in (
     test_unrolled_production_arm_on_box_matches_finite_difference,
     test_unrolled_production_slider_matches_finite_difference,
+    test_unrolled_production_support_sweeps_keep_articulated_carry,
     test_unrolled_production_refuses_other_iterates,
 ):
     add_function_test(TestSteelDifferentiableProductionSweeps, _test.__name__, _test, devices=get_test_devices())

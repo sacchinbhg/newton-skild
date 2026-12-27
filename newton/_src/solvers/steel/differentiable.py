@@ -62,6 +62,7 @@ from .friction_patches import (
     coupled_patch_partner,
     finish_patch_impulses,
     link_patch_rows,
+    warmstart_contact_decay,
     warmstart_dt_scale,
 )
 from .kernels import (
@@ -184,6 +185,32 @@ def _untaped():
         yield
     finally:
         runtime.tape = tape
+
+
+# A State written by SolverSteel.reset_state names the step buffers its next step links to: those of the step that
+# wrote the reset's input State, or None when the reset ran off the tape.
+_RESET_PREDECESSOR = "_steel_differentiable_reset_predecessor"
+
+
+def _previous_step_buffers(state: State):
+    """The step buffers that the step reading ``state`` links its cross-step history to.
+
+    These are the buffers of the step that wrote ``state`` or, after :meth:`SolverSteel.reset_state`, those of the
+    step that wrote the reset's input.
+    """
+    if _RESET_PREDECESSOR in state.__dict__:
+        return state.__dict__[_RESET_PREDECESSOR]
+    return getattr(state, "_steel_differentiable_buffers", None)
+
+
+def link_reset_state(state_in: State, state_out: State) -> None:
+    """Let the step after a reset link to the step that wrote ``state_in``, as it would without the reset.
+
+    A taped reset keeps the chain; the reset worlds' warm starts and anchors are cleared, so their history carries
+    nothing. An untaped reset breaks the chain, as an untaped step does.
+    """
+    taped = wp._src.context.runtime.tape is not None
+    state_out.__dict__[_RESET_PREDECESSOR] = _previous_step_buffers(state_in) if taped else None
 
 
 # Smallest (worlds x row capacity) launch that _live_rows trims on the CPU.
@@ -1471,6 +1498,8 @@ class DifferentiableStep:
             buffers = _StepBuffers(self)
             state_out._steel_differentiable_buffers = buffers
         buffers.written = True
+        # The State is now a step's output; a link left by an earlier reset no longer applies.
+        state_out.__dict__.pop(_RESET_PREDECESSOR, None)
         return buffers
 
     def step(
@@ -1510,6 +1539,7 @@ class DifferentiableStep:
                 if previous is not None and previous.owner is self:
                     # The output's buffers now describe an overwritten step.
                     previous.written = False
+                state_out.__dict__.pop(_RESET_PREDECESSOR, None)
                 return solver._default_step(state_in, state_out, control, contacts, dt, observables, last_substep)
             with _untaped():
                 if solver._friction_anchors_enabled:
@@ -1518,7 +1548,7 @@ class DifferentiableStep:
                     self._keep_patch_history()
                 keep_start = (self.production_sweeps or self.redundant_split == "path") and solver._contact_warmstart
                 if keep_start:
-                    previous = getattr(state_in, "_steel_differentiable_buffers", None)
+                    previous = _previous_step_buffers(state_in)
                     chained = previous is not None and previous is self._carry_buffers and contacts is not None
                     self._carry_previous = previous if chained else None
                     self._carry_buffers = None
@@ -5460,10 +5490,10 @@ class DifferentiableStep:
             self._start_impulses = tuple(
                 wp.zeros_like(array, requires_grad=False) for array in (solver._impulses, solver._mf_impulses)
             )
-            self._carry_scale = wp.zeros(1, dtype=float, device=device)
         capacity = 1 if contacts is None else contacts.rigid_contact_max
         if self._carry_source is None or self._carry_source.shape[0] != capacity:
             self._carry_source = wp.full(capacity, -1, dtype=wp.int32, device=device)
+            self._carry_scale = wp.zeros(capacity, dtype=float, device=device)
 
     def _keep_start_impulses(self, contacts: Contacts | None, dt: float) -> None:
         """Before the default step's first sweep (the solver's ``_pgs_start_hook``): copy its impulses, and record
@@ -5492,6 +5522,13 @@ class DifferentiableStep:
                 solver._contact_warmstart_decay,
                 solver._ws_prev_dense_slot,
                 solver._ws_prev_mf_slot if solver._mf_rows_possible else solver._ws_prev_dense_slot,
+                solver._contact_world,
+                solver._ws_prev_row_type,
+                solver._ws_prev_mf_row_type if solver._mf_rows_possible else solver._ws_prev_row_type,
+                solver._warmstart_route_decay(0),
+                solver._contact_art_a,
+                solver._contact_art_b,
+                solver._ws_art_articulated,
             ],
             outputs=[self._carry_source, self._carry_scale],
             device=device,
@@ -5561,10 +5598,10 @@ class DifferentiableStep:
         # This step's copies: the solver's arrays change before the backward replays the carry.
         if getattr(c, "carry_source", None) is None or c.carry_source.shape[0] != c.capacity:
             c.carry_source = wp.zeros(c.capacity, dtype=wp.int32, device=device)
-            c.carry_scale = wp.zeros(1, dtype=float, device=device)
+            c.carry_scale = wp.zeros(c.capacity, dtype=float, device=device)
             c.start_forward = wp.zeros_like(lam, requires_grad=False)
         wp.copy(c.carry_source, self._carry_source, count=min(c.capacity, self._carry_source.shape[0]))
-        wp.copy(c.carry_scale, self._carry_scale)
+        wp.copy(c.carry_scale, self._carry_scale, count=min(c.capacity, self._carry_scale.shape[0]))
         wp.copy(c.start_forward, lam)
         wp.launch(
             _carry_warmstart_rows,
@@ -6764,7 +6801,7 @@ class DifferentiableStep:
         solver = self.solver
         device = solver.model.device
         patches = solver._friction_patches
-        previous = getattr(state_in, "_steel_differentiable_buffers", None)
+        previous = _previous_step_buffers(state_in)
         linked = (
             self._patch_history_chain
             and previous is not None
@@ -14696,6 +14733,14 @@ def _straight_through_copy(shadow: wp.array[float], forward: wp.array[float], ou
     out[i] = _straight_through(shadow[i], forward[i])
 
 
+@wp.func
+def _previous_contact_row(row_type: wp.array2d[int], world: int, slot: int):
+    """Whether the warm-start history holds a contact row at ``slot`` of ``world``."""
+    if world < 0 or world >= row_type.shape[0] or slot < 0 or slot >= row_type.shape[1]:
+        return False
+    return row_type[world, slot] == PGS_CONSTRAINT_TYPE_CONTACT
+
+
 @wp.kernel(enable_backward=False)
 def _warmstart_carry_sources(
     contact_count: wp.array[int],
@@ -14711,32 +14756,45 @@ def _warmstart_carry_sources(
     decay: float,
     previous_dense_slot: wp.array[int],
     previous_mf_slot: wp.array[int],
+    contact_world: wp.array[int],
+    previous_dense_row_type: wp.array2d[int],
+    previous_mf_row_type: wp.array2d[int],
+    dense_decay: float,
+    contact_art_a: wp.array[int],
+    contact_art_b: wp.array[int],
+    art_articulated: wp.array[wp.int32],
     source: wp.array[int],
     scale: wp.array[float],
 ):
     """Each contact's index in the previous step's contact set when the default step seeds it from there, else -1.
 
     Runs before the default step's first sweep, while the warm-start history still describes the previous step;
-    the same relation as ``gather_contact_warmstart``. ``scale[0]`` is the carried impulses' factor.
+    the same relation as ``gather_contact_warmstart``, which also needs a contact row in the previous slot: a
+    :meth:`SolverSteel.reset` discards a world's rows, so its contacts carry nothing. ``scale[c]`` is contact
+    ``c``'s factor on the carried impulses, with the gather's per-contact decay: ``dense_decay`` (the dense family's
+    :meth:`SolverSteel._warmstart_route_decay`) for an articulated contact on the dense rows, else ``decay``.
     """
     c = wp.tid()
     relation = warmstart_history_relation(
         contact_generation, match_generation, contact_stream, history_generation, history_stream
     )
-    if c == 0:
-        scale[0] = decay * warmstart_dt_scale(dt, history_dt)
     result = int(-1)
+    factor = float(0.0)
     if c < contact_count[0] and relation != 0:
         mi = match_index[c]
         if relation == 1:
             mi = c
         if mi >= 0:
             path = contact_path[c]
-            if path == 0 and previous_dense_slot[mi] >= 0:
+            world = contact_world[c]
+            if path == 0 and _previous_contact_row(previous_dense_row_type, world, previous_dense_slot[mi]):
                 result = mi
-            elif path == 1 and previous_mf_slot[mi] >= 0:
+                factor = warmstart_contact_decay(c, decay, dense_decay, contact_art_a, contact_art_b, art_articulated)
+            elif path == 1 and _previous_contact_row(previous_mf_row_type, world, previous_mf_slot[mi]):
                 result = mi
+                factor = decay
     source[c] = result
+    scale[c] = factor * warmstart_dt_scale(dt, history_dt)
 
 
 @wp.func
@@ -14796,7 +14854,7 @@ def _carry_warmstart_rows(
         return
     if previous_row_type[world, previous] != PGS_CONSTRAINT_TYPE_CONTACT:
         return
-    s = scale[0]
+    s = scale[c]
     n = normal[c]
     n_previous = previous_normal[src]
     normal_impulse = s * previous_impulses[world, previous]

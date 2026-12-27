@@ -11,6 +11,7 @@ import warp as wp
 import newton
 from newton.solvers import SolverSteel, steel
 from newton.tests.steel.test_differentiable_backward import _DT, _OPTIONS, _build_worlds, _world_slices
+from newton.tests.steel.test_differentiable_checkpointing import _Problem
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 _STEPS = 8
@@ -192,6 +193,67 @@ def test_reset_state_rejects_aliased_states(test, device):
         solver.reset_state(state, state, model.joint_q, model.joint_qd)
 
 
+def _history_rollout(device, case, mask, loss_world=0):
+    """Eight taped production steps of a checkpointing scene, with a ``reset_state`` before step 4 unless ``mask`` is
+    ``None``; returns the gradient of the final first joint coordinate of ``loss_world`` on the initial joint
+    coordinates and speeds, and the per-world index arrays."""
+    problem = _Problem(device, case)
+    model = problem.model
+    reset_q = wp.array(problem.state_0.joint_q.numpy(), dtype=float, device=device)
+    reset_qd = wp.zeros(model.joint_dof_count, dtype=float, device=device)
+    tape = wp.Tape()
+    current = problem.state_0
+    for k in range(_STEPS):
+        if k == _RESET_STEP and mask is not None:
+            target = model.state(requires_grad=True)
+            with tape:
+                problem.solver.reset_state(
+                    current, target, reset_q, reset_qd, wp.array(mask, dtype=wp.bool, device=device)
+                )
+            current = target
+        contacts = problem.collide(k, current)
+        target = model.state(requires_grad=True)
+        with tape:
+            problem.solver.step(current, target, problem.controls[k], contacts, problem.dt)
+        current = target
+    coords, dofs = _world_slices(model)
+    seed = np.zeros(model.joint_coord_count, dtype=np.float32)
+    seed[coords[loss_world][0]] = 1.0
+    tape.backward(grads={current.joint_q: wp.array(seed, dtype=float, device=device)})
+    return problem.state_0.joint_q.grad.numpy(), problem.state_0.joint_qd.grad.numpy(), (coords, dofs)
+
+
+def test_reset_state_keeps_history_of_other_worlds(test, device):
+    """A reset keeps the anchor and warm-start history of the worlds it does not select.
+
+    The step after ``reset_state`` links its cross-step history to the step before the reset, as it would without
+    the reset; the selected world's history was cleared and carries nothing. On the anchor case the history-less
+    chain gave d x_final / d x_initial = 0.41 instead of 1 on the uniform plane, for any mask.
+    """
+    for case in ("anchors", "warmstart_unrolled"):
+        reference_q, reference_qd, (coords, dofs) = _history_rollout(device, case, None)
+        worlds = len(coords)
+        if case == "anchors":
+            # Translation along the uniform plane carries over one to one.
+            test.assertAlmostEqual(float(reference_q[0]), 1.0, delta=1.0e-4)
+        for name in ("all_false", "reset_world"):
+            mask = np.zeros(worlds + 1, dtype=bool)
+            if name == "reset_world":
+                mask[_RESET_WORLD] = True
+            grad_q, grad_qd, _ = _history_rollout(device, case, mask)
+            with test.subTest(case=case, mask=name):
+                # The loss reads world 0 only, which no mask here selects: its gradient is the one without a reset.
+                np.testing.assert_allclose(grad_q[coords[0]], reference_q[coords[0]], rtol=1.0e-4, atol=1.0e-6)
+                np.testing.assert_allclose(grad_qd[dofs[0]], reference_qd[dofs[0]], rtol=1.0e-4, atol=1.0e-6)
+        # The reset world's discarded warm starts and anchors carry no gradient back across the reset.
+        mask = np.zeros(worlds + 1, dtype=bool)
+        mask[_RESET_WORLD] = True
+        grad_q, grad_qd, _ = _history_rollout(device, case, mask, loss_world=_RESET_WORLD)
+        with test.subTest(case=case, mask="reset_world_loss"):
+            test.assertEqual(float(np.abs(grad_q[coords[_RESET_WORLD]]).max()), 0.0)
+            test.assertEqual(float(np.abs(grad_qd[dofs[_RESET_WORLD]]).max()), 0.0)
+
+
 class TestSteelDifferentiableReset(unittest.TestCase):
     pass
 
@@ -202,6 +264,7 @@ for _device in get_test_devices():
         test_reset_state_gradient_matches_finite_difference,
         test_reset_state_forward_matches_host_reset,
         test_reset_state_rejects_aliased_states,
+        test_reset_state_keeps_history_of_other_worlds,
     ):
         add_function_test(TestSteelDifferentiableReset, _test.__name__, _test, devices=[_device])
 

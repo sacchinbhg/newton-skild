@@ -106,6 +106,7 @@ from .differentiable import (
     DifferentiableDiagnostics,
     DifferentiableOptions,
     DifferentiableStep,
+    link_reset_state,
     validate_differentiable_model,
     validate_differentiable_options,
 )
@@ -8031,6 +8032,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             if model.joint_count:
                 eval_fk(model, state_out.joint_q, state_out.joint_qd, state_out, joint_mask=joint_mask)
+        if self._differentiable_step is not None:
+            # The next step's cross-step history links to the step that wrote state_in, not to state_out.
+            link_reset_state(state_in, state_out)
         self.reset(state_out, world_mask)
 
     def step_history(self, collision_pipeline: "CollisionPipeline | None" = None) -> StepHistory:
