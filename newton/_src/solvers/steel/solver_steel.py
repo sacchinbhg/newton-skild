@@ -985,13 +985,14 @@ def _zero_disabled_gravity_acceleration(disable_gravity: wp.array[wp.bool], acce
 
 @wp.kernel(enable_backward=True)
 def _step_average_body_qdd(
+    bodies: wp.array[wp.int32],
     body_qd_start: wp.array[wp.spatial_vector],
     body_qd_end: wp.array[wp.spatial_vector],
     inv_dt: float,
     body_qdd: wp.array[wp.spatial_vector],
 ):
-    """Step-average acceleration ``(end - start) / dt``; ``body_qd_start`` may be ``body_qdd``."""
-    body = wp.tid()
+    """Step-average acceleration ``(end - start) / dt`` of ``bodies``; ``body_qd_start`` may be ``body_qdd``."""
+    body = bodies[wp.tid()]
     body_qdd[body] = (body_qd_end[body] - body_qd_start[body]) * inv_dt
 
 
@@ -7984,6 +7985,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         else:
             unarticulated = np.flatnonzero(self._body_to_articulation.numpy() < 0).astype(np.int32)
         self._unarticulated_bodies = wp.array(unarticulated, dtype=wp.int32, device=model.device)
+        articulated = np.setdiff1d(np.arange(model.body_count, dtype=np.int32), unarticulated).astype(np.int32)
+        self._articulated_bodies = wp.array(articulated, dtype=wp.int32, device=model.device)
         self._unplaced_parents = wp.array(self._find_unplaced_parents(model), dtype=wp.int32, device=model.device)
         self._unplaced_parent_qd = wp.zeros(self._unplaced_parents.size, dtype=wp.spatial_vector, device=model.device)
         self._classify_free_rigid_bodies(model)
@@ -14471,7 +14474,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 raise ValueError("Steel supports only AUTO, PRE_INIT and NONE for rigid collision detection")
         body_qdd = (
             observables.body_qdd
-            if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_QDD)
+            if observables is not None
+            and observables.is_requested(SolverBase.ObservableKind.BODY_QDD)
+            and self.model.body_count
             else None
         )
         body_qd_start = None
@@ -14489,14 +14494,26 @@ class SolverSteel(SolverBase, CouplingInterface):
             result = self._differentiable_step.step(state_in, state_out, control, contacts, dt, observables)
         else:
             result = self._default_step(state_in, state_out, control, contacts, dt, observables)
-        if body_qdd is not None and self.model.body_count:
-            wp.launch(
-                _step_average_body_qdd,
-                dim=self.model.body_count,
-                inputs=[body_qd_start, state_out.body_qd, 1.0 / dt],
-                outputs=[body_qdd],
-                device=self.model.device,
-            )
+        if body_qdd is not None:
+            if self._articulated_bodies.size:
+                wp.launch(
+                    _step_average_body_qdd,
+                    dim=self._articulated_bodies.size,
+                    inputs=[self._articulated_bodies, body_qd_start, state_out.body_qd, 1.0 / dt],
+                    outputs=[body_qdd],
+                    device=self.model.device,
+                )
+            if self._unarticulated_bodies.size:
+                # These bodies pass their prescribed twist through the step as stop-gradient state, so their
+                # acceleration carries no gradient to the input twist either.
+                wp.launch(
+                    _step_average_body_qdd,
+                    dim=self._unarticulated_bodies.size,
+                    inputs=[self._unarticulated_bodies, body_qd_start, state_out.body_qd, 1.0 / dt],
+                    outputs=[body_qdd],
+                    device=self.model.device,
+                    record_tape=False,
+                )
         return result
 
     def _default_step(

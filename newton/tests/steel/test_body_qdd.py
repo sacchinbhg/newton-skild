@@ -282,6 +282,74 @@ def test_body_qdd_through_solver_coupled(test, device):
     np.testing.assert_allclose(observables.body_qdd.numpy()[boxes[0]], [0.0, 0.0, -G, 0.0, 0.0, 0.0], atol=1.0e-3)
 
 
+def test_body_qdd_without_bodies(test, device):
+    """An empty model and a ground-only model step with BODY_QDD requested, as they do without it."""
+    for label in ("empty", "ground"):
+        builder = newton.ModelBuilder()
+        SolverSteel.register_custom_attributes(builder)
+        if label == "ground":
+            builder.add_ground_plane()
+        model = builder.finalize(device=device)
+        solver = SolverSteel(model)
+        observables = solver.observables({QDD})
+        with test.subTest(model=label):
+            state_in, state_out = model.state(), model.state()
+            test.assertIs(
+                solver.step(state_in, state_out, model.control(), None, DT, observables=observables), state_out
+            )
+
+
+@wp.kernel
+def _linear_x_loss(body_qdd: wp.array[wp.spatial_vector], body: int, loss: wp.array[float]):
+    loss[0] = body_qdd[body][0]
+
+
+def test_body_qdd_pass_through_gradient(test, device):
+    """A body outside every articulation keeps its twist, so its acceleration has no gradient to the input twist."""
+    for forward, adjoint in (("mirrored", "unrolled"), ("production", "implicit")):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        SolverSteel.register_custom_attributes(builder)
+        free = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+        link = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+        model = builder.finalize(device=device, requires_grad=True)
+        options = newton.solvers.steel.DifferentiableOptions(pgs_adjoint=adjoint, forward=forward)
+        solver = SolverSteel(model, differentiable=True, differentiable_options=options)
+        observables = solver.observables({QDD}, requires_grad=True)
+
+        def loss_of(body, vx, tape=None, solver=solver, model=model, observables=observables, link=link):
+            state_in, state_out = model.state(requires_grad=True), model.state(requires_grad=True)
+            if body == link:
+                qd = state_in.body_qd.numpy()
+                qd[body, 0] = vx
+                state_in.body_qd.assign(qd)
+            else:
+                qd = state_in.joint_qd.numpy()
+                qd[0] = vx
+                state_in.joint_qd.assign(qd)
+            loss = wp.zeros(1, dtype=float, device=device, requires_grad=True)
+            with tape if tape is not None else wp.ScopedDevice(device):
+                if body != link:
+                    # The free body's input twist follows its joint velocity, on the tape.
+                    newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
+                solver.step(state_in, state_out, model.control(), None, DT, observables=observables)
+                wp.launch(_linear_x_loss, 1, inputs=[observables.body_qdd, body], outputs=[loss], device=device)
+            return loss, state_in
+
+        for body in (link, free):
+            with test.subTest(forward=forward, body=body):
+                tape = wp.Tape()
+                loss, state_in = loss_of(body, 1.0, tape)
+                test.assertEqual(float(loss.numpy()[0]), 0.0)
+                tape.backward(loss)
+                if body == link:
+                    analytic = float(state_in.body_qd.grad.numpy()[body, 0])
+                else:
+                    analytic = float(state_in.joint_qd.grad.numpy()[0])
+                fd = (loss_of(body, 1.01)[0].numpy()[0] - loss_of(body, 0.99)[0].numpy()[0]) / 0.02
+                test.assertEqual(float(fd), 0.0)
+                test.assertAlmostEqual(analytic, 0.0, delta=1.0e-3)
+
+
 class TestSteelBodyQdd(unittest.TestCase):
     pass
 
@@ -297,6 +365,8 @@ for _name in (
     "test_body_qdd_rejects_non_positive_dt",
     "test_body_qdd_differentiable_step",
     "test_body_qdd_through_solver_coupled",
+    "test_body_qdd_without_bodies",
+    "test_body_qdd_pass_through_gradient",
 ):
     add_function_test(TestSteelBodyQdd, _name, globals()[_name], devices=get_test_devices())
 add_function_test(
