@@ -3161,9 +3161,9 @@ def _anchor_friction_power(
 ):
     """Return an anchor's solved tangent impulse dotted with its slip velocity, as :func:`finish_patch_impulses`."""
     n = frame.normal[c]
-    t0, t1 = contact_tangent_basis(n)
     if frame.flipped[c] != 0:
-        t0, t1 = contact_tangent_basis(-n)
+        n = -n
+    t0, t1 = contact_tangent_basis(n, frame.flipped[c] != 0)
     tangent = impulses[w, s + 1] * t0 + impulses[w, s + 2] * t1
     if frame.flipped[c] != 0:
         tangent = -tangent
