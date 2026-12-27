@@ -111,6 +111,7 @@ from .differentiable import (
 )
 from .friction import FRICTION_PAIR_CUDA, PATCH_ELLIPSOID_CUDA, coupled_contact_cuda
 from .friction_patches import (
+    _accumulate_body_radius,
     _FrictionPatchState,
     finish_patch_impulses,
     finish_patch_impulses_solved_pressure,
@@ -397,6 +398,8 @@ from .kernels import (
     store_propagation_connect_impulses,
     subtract_arrays,
     sweep_free_velocity_limits,
+    sweep_mf_contact_support,
+    sweep_mf_contact_support_warp,
     trisolve_loop,
     update_body_qd_from_featherstone,
     update_qdd_from_velocity,
@@ -2644,6 +2647,19 @@ def _apply_kernel_options(options: dict[str, object], overrides: dict[str, objec
         overrides.setdefault(name, value)
 
 
+_SUPPORT_TOUCH_FRACTION = 0.01
+"""Gap, as a fraction of the smaller body radius, up to which a contact holds static support in the
+``contact_warmstart_support_sweeps`` estimate (the friction patches' touch tolerance)."""
+
+_SUPPORT_SWEEP_TOLERANCE = 1.0e-3
+"""A world's support sweeps stop early once a sweep moves every row by at most this fraction of its impulse: a
+resting world, whose carried estimate is already converged, then pays one sweep per step."""
+
+_SUPPORT_WARP_BLOCK = 128
+"""Block size of the CUDA support sweep: four worlds (warps) per block, as one 32-thread block per world leaves the
+multiprocessors at a low occupancy (a block-count limit)."""
+
+
 class _ConstructionOption:
     """Read-only view of a constructor option stored as ``_<name>``."""
 
@@ -2896,9 +2912,11 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     - On a CPU device both solve modes run world-serial portable kernels (``"colored"``
       sweeps in serial order). Features with only CUDA rows (contact compliance, a
-      ``friction_mode`` other than ``"fixed_normal"``, joint friction and ``nesterov_momentum``) raise
-      :class:`NotImplementedError` there, as does sleeping with ``solve_mode="colored"``;
-      contact torsion raises :class:`ValueError`.
+      ``friction_mode`` other than ``"fixed_normal"`` and joint friction) raise
+      :class:`NotImplementedError` there, as do ``nesterov_momentum=True`` with
+      ``row_schedule="phased"``, the propagation response or mimic-star worlds, and sleeping with
+      ``solve_mode="colored"``; contact torsion raises :class:`ValueError`. On CPU,
+      ``nesterov_momentum`` is off by default and runs only when set to ``True``.
     - Mimic relationships across articulations or on joints whose position and velocity
       coordinates differ (BALL, FREE, DISTANCE), loop-closing joints of other types, and
       loop closures between two dynamic articulations raise
@@ -3183,6 +3201,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     contact_warmstart = _ConstructionOption()
     contact_patch_jacobi = _ConstructionOption()
     contact_warmstart_decay = _StepOption(_finite_non_negative)
+    contact_warmstart_support_sweeps = _ConstructionOption()
     enable_restitution = _ConstructionOption()
     restitution_velocity_threshold = _StepOption(_finite_non_negative)
     contact_speculative_scale = _StepOption(_finite_non_negative)
@@ -3522,6 +3541,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         friction_mode: Literal["fixed_normal", "bisection", "bisection_desaxce", "coulomb_newton"] = "fixed_normal",
         contact_warmstart: bool = False,
         contact_warmstart_decay: float = 1.0,
+        contact_warmstart_support_sweeps: int = 0,
         contact_patch_jacobi: bool = False,
         enable_restitution: bool = True,
         restitution_velocity_threshold: float = 0.5,
@@ -4120,6 +4140,26 @@ class SolverSteel(SolverBase, CouplingInterface):
                 their bodies' frames. The ``"bisection"`` and ``"bisection_desaxce"`` friction modes
                 reject it.
             contact_warmstart_decay: Non-negative scale applied to the carried impulses.
+            contact_warmstart_support_sweeps: With ``contact_warmstart``, a positive value makes
+                ``contact_warmstart_decay`` pull the carried normal impulses of free-body contacts toward a
+                static support estimate instead of toward zero: each such row starts at
+                ``decay * previous + (1 - decay) * support``. The estimate solves the step's contact
+                problem without the start velocity, the Baumgarte push-out, restitution and the
+                speculative allowance (rows open by more than 1 % of the smaller body radius hold none):
+                the impulses that hold the applied and gravity loads. Each step runs up to this many
+                projected Gauss-Seidel sweeps on it, continuing from the estimate carried by contact identity,
+                so it converges over steps; a world stops early once a sweep changes no row by more than 0.1 %. A carried impulse also holds the impulse that stopped the previous
+                step's motion; when the sweeps cannot remove it, the contact reaction of a tall stack's
+                tipping and bounce lags the motion and can grow. Decay removes that lag, and the support
+                estimate, which depends on the loads and the configuration only, keeps resting contacts
+                from sinking. ``4`` with ``contact_warmstart_decay=0.5`` is a balanced choice. Friction rows
+                and the contact rows of articulated bodies get no support; so that a grasp keeps its carried
+                impulses, ``contact_warmstart_decay`` then applies to free-body rows only. Friction-held
+                contacts can therefore still creep with decay below one. Under
+                ``articulated_contact_response="propagation"`` the contacts of free bodies are propagation rows,
+                which the estimate does not reach: they decay toward zero as without this option (the solver
+                warns). ``0`` (default) decays all rows toward zero. On CUDA, one warp visits the touching
+                rows of a world in sequence, so each sweep costs more as contacts per world increase.
             contact_patch_jacobi: Experimental, off by default. Solve each free-body friction patch with
                 order-free steps instead of one row after another: once per sweep, every normal row of the patch
                 takes its own projected update from the same velocity and the rows move together by the exact
@@ -4549,8 +4589,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 their own momentum step at each tree propagation instead, which holds a tied cable's grips;
                 the generalized and free-body rows keep this one. ``None`` enables it on CUDA outside temporal iterations, and on
                 rod models only that propagation-row step (Nesterov on their generalized rows lowered no arm
-                task's budget). ``True`` enables both on rod models, ``False`` neither. CPU uses plain sweeps, so at a fixed iteration count the
-                device defaults can produce different trajectories. Pass ``False`` for plain Gauss-Seidel
+                task's budget). ``True`` enables both on rod models, ``False`` neither. CPU runs plain sweeps
+                by default, so at a fixed iteration count the device defaults can produce different trajectories;
+                ``True`` on CPU runs the same momentum as CUDA (to float32 round-off) where the sweeps of a solve
+                run in one launch, and raises ``NotImplementedError`` for ``row_schedule="phased"``, the
+                propagation response and mimic-star worlds. Pass ``False`` for plain Gauss-Seidel
                 sweeps on CUDA. With the experimental sparse direct closure solve's contact rows
                 (``closure_direct_factor="sparse"`` with ``closure_direct_contacts="elim"`` or ``"sweep"``)
                 it defaults to disabled; ``True`` applies it to their sweep. Construction-only.
@@ -5401,6 +5444,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._contact_warmstart or self._velocity_iterations > 0 or self._row_schedule == "contact_then_internal"
         )
         self.contact_warmstart_decay = contact_warmstart_decay
+        self._contact_warmstart_support_sweeps = int(contact_warmstart_support_sweeps)
+        if self._contact_warmstart_support_sweeps < 0:
+            raise ValueError("contact_warmstart_support_sweeps must be non-negative")
+        if self._contact_warmstart_support_sweeps and not self._contact_warmstart:
+            raise ValueError("contact_warmstart_support_sweeps > 0 requires contact_warmstart=True")
         self._enable_restitution = bool(enable_restitution)
         self.restitution_velocity_threshold = restitution_velocity_threshold
         self.contact_speculative_scale = contact_speculative_scale
@@ -6025,6 +6073,19 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._has_free_rigid_bodies
             and (not self._propagation_active or (self._has_rigid_body_velocity_limits and not self._compact_free))
         )
+        if (
+            self._contact_warmstart_support_sweeps
+            and self._has_free_rigid_bodies
+            and not self._mf_contact_rows_possible
+        ):
+            warnings.warn(
+                "SolverSteel: contact_warmstart_support_sweeps does not reach free-body contacts under "
+                "articulated_contact_response='propagation' (they are propagation rows): their carried impulses "
+                "still decay toward zero with contact_warmstart_decay, while articulated contacts carry theirs "
+                "without decay.",
+                NewtonWarning,
+                stacklevel=2,
+            )
         # The propagation response leaves the free-body rows to velocity limits, at most two per axis of a free body.
         self._mf_row_capacity = self._free_body_constraint_max
         if (
@@ -7414,6 +7475,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._refresh_shared_model_sources()
         if self._friction_anchors_enabled and flags & ModelFlags.SHAPE_PROPERTIES:
             self._friction_patches.update_geometry(self.model)
+        if flags & ModelFlags.SHAPE_PROPERTIES and hasattr(self, "_ws_support_body_radius"):
+            self._refresh_support_body_radius()
         if self._device_torsion is not None and flags & ModelFlags.SHAPE_TYPE_AND_SOURCE:
             self._device_torsion.update_shape_types(self.model)
         if (
@@ -7659,6 +7722,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         families = [(self._ws_prev_impulses, self._ws_prev_row_type, self._ws_prev_row_parent)]
         if self._mf_rows_possible:
             families.append((self._ws_prev_mf_impulses, self._ws_prev_mf_row_type, self._ws_prev_mf_row_parent))
+        if self._support_warmstart_active:
+            families.append((self._ws_prev_support_impulses, self._ws_prev_mf_row_type, self._ws_prev_mf_row_parent))
         if self._propagation_active:
             families.append(
                 (
@@ -8422,6 +8487,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._unplaced_parents = wp.array(self._find_unplaced_parents(model), dtype=wp.int32, device=model.device)
         self._unplaced_parent_qd = wp.zeros(self._unplaced_parents.size, dtype=wp.spatial_vector, device=model.device)
         self._classify_free_rigid_bodies(model)
+        # Articulations whose contacts the support seed never reaches (response DOFs, not a free body): the warm-start
+        # gathers tell their contacts from free-body contacts on every row family.
+        articulated = np.zeros(max(model.articulation_count, 1), dtype=np.int32)
+        if self._is_free_rigid is not None:
+            articulated[: model.articulation_count] = (np.asarray(self._model_plan.response_dof_count) > 0) & (
+                self._is_free_rigid.numpy() == 0
+            )
+        self._ws_art_articulated = wp.array(articulated, dtype=wp.int32, device=model.device)
         self._compact_contact_jacobian = bool(
             model.device.is_cuda
             # The compact builder writes no rolling rows.
@@ -12752,6 +12825,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._mf_body_count = wp.zeros((worlds,), dtype=wp.int32, device=device)
             self._mf_local_body_a = wp.zeros((worlds, rows), dtype=wp.int32, device=device)
             self._mf_local_body_b = wp.zeros((worlds, rows), dtype=wp.int32, device=device)
+            if self._contact_warmstart_support_sweeps and self._mf_rows_possible:
+                self._ws_prev_support_impulses = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
+                self._mf_support_impulses = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
+                self._mf_support_velocity = wp.zeros((worlds, 6 * self._max_mf_bodies), dtype=wp.float32, device=device)
+                self._mf_support_touching_rows = wp.zeros((worlds, rows), dtype=wp.int32, device=device)
+                self._ws_support_body_radius = wp.zeros(max(model.body_count, 1), dtype=wp.float32, device=device)
+                self._refresh_support_body_radius()
         if not self._has_free_rigid_bodies:
             self._rigid_velocity_limit_slot = None
             self._rigid_velocity_limit_sign = None
@@ -13430,6 +13510,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._cpu_mf_meta_rhs = None
         self._cpu_mf_gs_v = None
+        self._cpu_mf_gs_momentum = None
         self._mf_gs_row_phases = False
         self._split_momentum = None
         self._split_momentum_rods = False
@@ -13597,8 +13678,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             if split_momentum:
                 self._setup_split_momentum(model)
             self._momentum_scratch = None
-            # A native sweep needs its own history only if it owns a full group of iterations.
-            if self._nesterov_momentum and (not split_momentum or self._row_schedule == "contact_then_internal"):
+            # A native sweep needs its own history only if it owns a full group of iterations. The CPU twin keeps
+            # its history in _cpu_mf_gs_momentum instead.
+            if (
+                model.device.is_cuda
+                and self._nesterov_momentum
+                and (not split_momentum or self._row_schedule == "contact_then_internal")
+            ):
                 self._allocate_mf_gs_momentum_scratch()
             if not model.device.is_cuda:
                 # CPU fallback: _launch_mf_gs_phase runs the world-serial twin of the native kernel.
@@ -13607,6 +13693,19 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._cpu_mf_gs_v = wp.zeros(
                     (self._world_count, self._max_world_dofs), dtype=float, device=model.device
                 )
+                # The twin's Nesterov history: [previous dense][previous free][lookahead dense][lookahead free]
+                # [previous velocity][velocity before limits][entry dense impulses].
+                if self._nesterov_momentum:
+                    if split_momentum or self._symmetric_momentum:
+                        raise NotImplementedError(
+                            "SolverSteel on CPU supports nesterov_momentum=True only for sweeps that run whole in one "
+                            "launch; the split momentum of row_schedule='phased' and propagation solves and the "
+                            "alternating sweeps of mimic-star worlds require CUDA."
+                        )
+                    width = 3 * self._impulses.shape[1] + 2 * self._mf_impulses.shape[1] + 2 * self._max_world_dofs
+                    self._cpu_mf_gs_momentum = wp.zeros((self._world_count, width), dtype=float, device=model.device)
+                else:
+                    self._cpu_mf_gs_momentum = wp.zeros((1, 1), dtype=float, device=model.device)
             elif row_phases:
                 # One kernel per row phase the schedule launches, each with its phase compiled in.
                 has_internal_rows, has_velocity_limits = self._internal_row_phases()
@@ -13627,6 +13726,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._pgs_solve_mf_gs_kernel = next(iter(self._pgs_solve_mf_gs_kernels.values()))
             self._init_local_solve_kernels(device_arch, mf_rows)
         if self._nesterov_momentum and self._propagation_active and self._split_momentum is None:
+            if not model.device.is_cuda:
+                raise NotImplementedError(
+                    "SolverSteel on CPU supports nesterov_momentum=True only for sweeps that run whole in one launch; "
+                    "the split momentum of propagation solves requires CUDA."
+                )
             # Without generalized rows (every articulation a rod tree) the row setup above does not run; the
             # propagation sweep still carries Nesterov's history across its launches.
             self._setup_split_momentum(model)
@@ -15994,9 +16098,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
 
-    def _apply_mf_warmstart_velocity(self, impulses: wp.array) -> None:
-        """Install the velocity of the free-body ``impulses`` into ``v_out``."""
-        model = self.model
+    def _build_mf_body_map(self) -> None:
+        """Map each world's free-body rows to local body slots and their DOF starts."""
         wp.launch(
             build_mf_body_map,
             dim=self._world_count,
@@ -16015,8 +16118,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._mf_local_body_a,
                 self._mf_local_body_b,
             ],
-            device=model.device,
+            device=self.model.device,
         )
+
+    def _apply_mf_warmstart_velocity(self, impulses: wp.array, body_map_built: bool = False) -> None:
+        """Install the velocity of the free-body ``impulses`` into ``v_out``. ``body_map_built``: this step's
+        free-body map is already built (the support seed builds it from the same rows)."""
+        model = self.model
+        if not body_map_built:
+            self._build_mf_body_map()
         wp.launch(
             apply_mf_warmstart_impulses,
             dim=self._world_count * self._max_mf_bodies * 6,
@@ -16071,6 +16181,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._ws_prev_propagation_row_parent,
                 )
             )
+        # The support sweep moves the support estimate to its history itself.
         for impulses, row_type, row_parent, prev_impulses, prev_type, prev_parent in families:
             wp.launch(
                 snapshot_row_warmstart,
@@ -16302,17 +16413,21 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         # Stages 5 and 6: projected Gauss-Seidel in impulse space, starting from v_hat.
         has_contacts = contacts is not None and contacts.rigid_contact_max > 0
-        if dense_rows_possible and self._contact_warmstart and has_contacts:
-            self._gather_warmstart(contacts, route=0, dt=dt)
-        if (
-            self._friction_anchors_enabled
-            and not reuse_rows
-            and has_contacts
-            and self._contact_warmstart
-            and self._contact_warmstart_decay > 0.0
-        ):
-            # Carried anchors replace the identity-matched tangent impulses of their rows.
+        if self._contact_warmstart and has_contacts:
+            if dense_rows_possible:
+                self._gather_warmstart(contacts, route=0, dt=dt)
+            if self._support_warmstart_active and not reuse_rows:
+                # Reused rows skip the free-body gather that carries the support estimate, and their impulses
+                # already hold the previous solve, so the seed runs only on freshly built rows.
+                self._seed_support_warmstart(contacts, state_aug, dt)
+        if self._friction_anchors_enabled and not reuse_rows and has_contacts and self._contact_warmstart:
+            # Carried anchors replace the identity-matched tangent impulses of their rows, with the same per-contact
+            # decay as the gather (articulated contacts do not decay when the support seed is on).
+            decay = float(self._contact_warmstart_decay)
             for route, parents, mu, impulses in self._patch_row_arrays():
+                articulated_decay = self._warmstart_route_decay(route)
+                if decay <= 0.0 and articulated_decay <= 0.0:
+                    continue
                 wp.launch(
                     seed_patch_impulses,
                     dim=contacts.rigid_contact_max,
@@ -16329,7 +16444,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                         parents,
                         mu,
                         impulses,
-                        self._contact_warmstart_decay,
+                        decay,
+                        articulated_decay,
+                        self._contact_art_a,
+                        self._contact_art_b,
+                        self._ws_art_articulated,
                         dt,
                         self._ws_history_dt,
                     ],
@@ -16467,7 +16586,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
             if self._mf_rows_possible:
                 self._apply_mf_warmstart_velocity(
-                    net_row_impulses(self, 1, self._mf_impulses) if adhesive else self._mf_impulses
+                    net_row_impulses(self, 1, self._mf_impulses) if adhesive else self._mf_impulses,
+                    body_map_built=self._support_warmstart_active and has_contacts,
                 )
         if self._preelim_active:
             # After the warm-start installs, so a carried contact impulse cannot reopen the projection.
@@ -18883,8 +19003,89 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._propagation_active:
             yield 2, self._propagation_row_parent, self._propagation_row_mu, self._propagation_impulses
 
+    @property
+    def _support_warmstart_active(self) -> bool:
+        return bool(self._contact_warmstart_support_sweeps) and self._contact_warmstart and self._mf_rows_possible
+
+    def _seed_support_warmstart(self, contacts: Contacts, state_aug: State, dt: float) -> None:
+        """Carry, advance and install the static support estimate of the free-body contact normals."""
+        model = self.model
+        # The free-body gather of stage 4 carried the estimate (the last sweep cleared its buffer).
+        self._build_mf_body_map()
+        support_inputs = [
+            self._mf_constraint_count,
+            self._mf_row_type,
+            self._mf_body_count,
+            self._mf_body_dof_start,
+            self._mf_local_body_a,
+            self._mf_local_body_b,
+            self._mf_J_a,
+            self._mf_J_b,
+            self._mf_MiJt_a,
+            self._mf_MiJt_b,
+            self._mf_eff_mass_inv,
+            self._mf_phi,
+            self._mf_body_a,
+            self._mf_body_b,
+            self._ws_support_body_radius,
+            _SUPPORT_TOUCH_FRACTION,
+            state_aug._joint_qdd,
+            float(dt),
+            self._contact_warmstart_support_sweeps,
+            _SUPPORT_SWEEP_TOLERANCE,
+            float(self._contact_warmstart_decay),
+        ]
+        support_outputs = [
+            self._mf_support_impulses,
+            self._mf_support_velocity,
+            self._mf_impulses,
+            self._ws_prev_support_impulses,
+        ]
+        if model.device.is_cuda:
+            # One warp per world, several worlds per block; lane k owns velocity component k (see the kernel).
+            wp.launch(
+                sweep_mf_contact_support_warp,
+                dim=32 * self._world_count,
+                inputs=support_inputs,
+                outputs=[*support_outputs[:2], self._mf_support_touching_rows, *support_outputs[2:]],
+                block_dim=_SUPPORT_WARP_BLOCK,
+                device=model.device,
+            )
+        else:
+            wp.launch(
+                sweep_mf_contact_support,
+                dim=self._world_count,
+                inputs=support_inputs,
+                outputs=support_outputs,
+                device=model.device,
+            )
+
+    def _refresh_support_body_radius(self) -> None:
+        """Size each body's bounding radius for the support touch tolerance (again on a ``SHAPE_PROPERTIES``
+        notification, like the friction patches' copy)."""
+        model = self.model
+        self._ws_support_body_radius.zero_()
+        if model.shape_body.shape[0]:
+            wp.launch(
+                _accumulate_body_radius,
+                dim=model.shape_body.shape[0],
+                inputs=[model.shape_body, model.shape_collision_radius, model.shape_transform],
+                outputs=[self._ws_support_body_radius],
+                device=model.device,
+            )
+
+    def _warmstart_route_decay(self, route: int) -> float:
+        """Decay of the articulated contacts' carried impulses in one row family. With the support seed, only
+        free-body contacts decay (toward the support, with ``contact_warmstart_decay`` on every route: the
+        propagation response puts them on propagation rows); articulated contacts, which get no support, carry
+        their impulses fully. The gathers pick the decay per contact (:func:`warmstart_contact_decay`)."""
+        if self._contact_warmstart_support_sweeps > 0 and route != 1:
+            return 1.0
+        return float(self._contact_warmstart_decay)
+
     def _gather_warmstart(self, contacts: Contacts, route: int, dt: float) -> None:
-        """Seed one row family's contact impulses (route 0 dense, 1 free-body, 2 propagation) from the previous step."""
+        """Seed one row family's contact impulses (route 0 dense, 1 free-body, 2 propagation) from the previous step.
+        The free-body gather also carries the support estimate when the support seed is on."""
         if route == 0:
             arrays = (
                 self._ws_prev_dense_slot,
@@ -18927,6 +19128,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         prev_slot, prev_impulses, prev_type, prev_parent, count, row_type, row_parent, row_mu, capacity, impulses = (
             arrays
         )
+        with_support = route == 1 and self._support_warmstart_active
+        support, prev_support = (
+            (self._mf_support_impulses, self._ws_prev_support_impulses)
+            if with_support
+            else (self._no_support, self._no_support)
+        )
         wp.launch(
             gather_contact_warmstart,
             dim=contacts.rigid_contact_max,
@@ -18950,7 +19157,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 row_mu,
                 self._propagation_row_contact if route == 2 else self._no_row_contact,
                 self._contact_units,
-                self._contact_warmstart_decay,
+                float(self._contact_warmstart_decay),
+                self._warmstart_route_decay(route),
+                self._contact_art_a,
+                self._contact_art_b,
+                self._ws_art_articulated,
                 dt,
                 self._ws_history_dt,
                 contacts.contact_generation,
@@ -18958,8 +19169,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._ws_history_generation,
                 self._ws_history_stream,
                 capacity,
+                prev_support,
+                int(with_support),
             ],
-            outputs=[impulses],
+            outputs=[impulses, support],
             device=self.model.device,
         )
 
@@ -21152,6 +21365,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_impulses = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
         # Row families without contact units (the warm-start gather reads these for every family).
         self._no_row_contact = wp.full((1, 1), -1, dtype=wp.int32, device=device)
+        self._no_support = wp.zeros((1, 1), dtype=wp.float32, device=device)
         self._contact_units = wp.zeros((PROPAGATION_CONTACT_UNIT_BLOCKS * 4,), dtype=wp.float32, device=device)
         if not self._propagation_active:
             return
@@ -21367,12 +21581,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                 for offset, node in enumerate(reversed(path)):
                     depth[node] = base + offset + 1
             depth[depth < 0] = 0
+            # Each body's tree root, the topmost body up its inbound tree joints.
+            up = np.where(inbound >= 0, parents[np.maximum(inbound, 0)], -1)
+            root = np.arange(model.body_count, dtype=np.int32)
+            while np.any(up[root] >= 0):
+                root = np.where(up[root] >= 0, up[root], root)
             capacity = 2 * int(depth.max(initial=1)) + 1
             # The rows to refine are listed first; one scratch path per thread, slot-major, and the kernel
             # strides over the list. Threads are bounded by a 64 MiB scratch budget.
             all_rows = max(self._world_count * self._propagation_max_constraints, 1)
             threads = max(min(all_rows, 65536, (64 << 20) // (capacity * 28)), 32)
             self._propagation_body_depth = wp.array(depth, dtype=wp.int32, device=device)
+            self._propagation_body_root = wp.array(root, dtype=wp.int32, device=device)
             # Contact units refine only the rows of the units with a response slot (three rows each).
             listed = all_rows
             if self._contact_units_on and self._propagation_same_articulation_contact_max is not None:
@@ -23129,6 +23349,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 inputs=[
                     self._is_free_rigid,
                     self._body_to_articulation,
+                    self._propagation_body_root,
                     self._propagation_constraint_count,
                     self._propagation_body_a,
                     self._propagation_body_b,
@@ -23682,8 +23903,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                 int(friction_start_iteration),
                 int(iteration_offset),
                 int(self._contact_patch_jacobi),
+                int(self._nesterov_momentum),
+                int(self._momentum_patch_anchors),
+                int(
+                    self._max_world_dofs > _MOMENTUM_WARP_WIDTH
+                    and self._articulation_constraint_max > _MOMENTUM_WARP_WIDTH
+                ),
             ],
-            outputs=[self._impulses, self._mf_impulses, self._cpu_mf_gs_v, self._v_out],
+            outputs=[self._impulses, self._mf_impulses, self._cpu_mf_gs_v, self._v_out, self._cpu_mf_gs_momentum],
             device=self.model.device,
         )
 
