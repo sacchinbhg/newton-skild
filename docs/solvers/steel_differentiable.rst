@@ -44,8 +44,7 @@ How the step works
   :class:`~newton.solvers.steel.CheckpointedRollout` keeps only the states at
   the start of each segment and records each segment again in the backward.
   Its gradient is bitwise equal to the gradient of a full tape.
-- :class:`~newton.solvers.steel.TorchRollout` wraps a taped window as a
-  :class:`torch.autograd.Function`. PyTorch is optional.
+
 
 Differentiable inputs
 ---------------------
@@ -614,10 +613,7 @@ A rollout with contacts is piecewise smooth in its inputs. Each impact,
 release or stick-slip change starts a new piece. The step in which a pusher
 reaches a box, or the corner on which a falling box lands, moves with the
 inputs. Thus the loss has many small kinks and steps, and the hard gradient
-(implicit, unrolled or refined) is the slope of one piece. For optimization,
-the useful gradient is the gradient of the smoothed loss
-``E[L(theta + sigma z)]``, with ``z`` a standard normal vector. Two opt-in
-methods give a smoothed gradient. Neither changes the forward.
+(implicit, unrolled or refined) is the slope of one piece. One way to smooth this response is to use the barrier adjoint.
 
 The barrier adjoint (one rollout, deterministic, biased)
    ``DifferentiableOptions(pgs_adjoint="barrier", barrier_energy=1e-3)``
@@ -627,23 +623,11 @@ The barrier adjoint (one rollout, deterministic, biased)
    ``barrier_energy`` smooths more and adds more bias. Add
    ``backward_contact_band`` to also give a gradient before contact (see
    :attr:`~newton.solvers.steel.DifferentiableOptions.backward_contact_band`).
-   The bias is relative to the smoothed loss. The barrier smooths each step,
-   not the loss, so no ``sigma`` matches it exactly.
-
-Randomized smoothing (many rollouts, unbiased for the smoothed loss)
-   :func:`~newton.solvers.steel.smoothed_gradient` samples ``theta + sigma z``
-   in antithetic pairs. ``estimator="first_order"`` averages the tape
-   gradients. It has low variance, but where the loss jumps inside ``sigma``
-   it misses the jumps. ``estimator="zeroth_order"`` uses only the losses.
-   It is unbiased for any loss, but its variance increases with the number
-   of inputs and with ``1 / sigma^2``. ``estimator="both"`` gives the two
-   estimates from the same samples, and ``bias_score`` tells when they
-   disagree. The tape gradients of the barrier adjoint are a valid input to
-   the first-order estimator: they have a lower variance and keep the
-   barrier's bias.
+   This changes the backward approximation while preserving the forward trajectory.
 
 Measured on CPU. The reference is the derivative of the Gaussian-smoothed
-loss, from the forward on a fine grid. The numbers are over a sweep of
+loss, estimated on a fine grid. Each row gives the standard deviation
+``sigma`` of the Gaussian in the input units. The numbers are over a sweep of
 ``theta`` (error: relative norm of the difference from the reference):
 
 .. list-table::
@@ -669,7 +653,7 @@ loss, from the forward on a fine grid. The numbers are over a sweep of
    * - Box that tips over or not, drop height, 1 cm
      - correlation 0.44
      - correlation 0.21
-     - the loss jumps: use ``"zeroth_order"``
+     - the loss jumps when the box tips over
    * - Box dropped on a box, initial velocity 0.3 to 1.3 m/s, 0.05 m/s
      - correlation 0.03, peak 28
      - correlation 0.07, peak 37
@@ -681,13 +665,7 @@ in the first three scenes is a measurement on those scenes.
 In the pusher scene, Adam from 0.3 N (learning rate 0.1) with the implicit or
 the unrolled gradient stayed near the start loss for 40 iterations (min 7.9e-3
 and 8.5e-3; start 9.8e-3). With the barrier gradient the loss was below 1e-3
-at iteration 21. With :func:`~newton.solvers.steel.smoothed_gradient`
-(``sigma=0.1``, 4 pairs, 8 rollouts per iteration), the zeroth-order estimate
-was below 1e-3 at iteration 24. The first-order estimate of the hard
-gradients stayed at 7.1e-3, because the loss has small steps at each change
-of the arrival step. At 0.5 N with 16 pairs, the first-order standard error
-was 2.8e-3 with the implicit adjoint and 1e-4 with the barrier adjoint;
-``bias_score`` was 0.1 and 5.7 (the barrier's bias).
+at iteration 21.
 
 ``newton/tests/steel/test_differentiable_impact.py`` checks the
 ``CONTACT_EVENT`` flag, the sign of the barrier gradient in the pusher scene

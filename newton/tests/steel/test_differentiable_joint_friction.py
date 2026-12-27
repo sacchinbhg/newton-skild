@@ -253,7 +253,7 @@ def test_joint_friction_coefficient_zero_warns(test, device):
     """A DOF with zero friction builds no row, so its coefficient gradient is zero; the step warns once."""
     model = _build_chain(device, friction=(4.0, 0.0, 0.3))
     solver = SolverSteel(model, differentiable=True, differentiable_options=_mirrored(), **_OPTIONS)
-    with test.assertWarnsRegex(UserWarning, "zero joint friction"):
+    with test.assertWarnsRegex(newton.NewtonWarning, "zero joint friction"):
         _rollout(model, solver, _FORCE, _QD, 2, wp.Tape())
 
 

@@ -1062,8 +1062,8 @@ class DifferentiableDiagnostics:
     so its gradient is the derivative on one side of the event: central differences across it can disagree, and the
     hard adjoints carry no information about the event's timing. The test can also fire on a loaded contact that stays
     a few micrometres above zero gap over several steps (see :attr:`contact_events`), so a set flag does not prove an
-    event. The barrier adjoint (:attr:`DifferentiableOptions.pgs_adjoint`) and
-    :func:`~newton.solvers.steel.smoothed_gradient` give smoothed gradients across such events."""
+    event. The barrier adjoint (:attr:`DifferentiableOptions.pgs_adjoint`) smooths the backward response
+    across such events."""
 
     adjoint_out: wp.array[wp.float32]
     """Norm of the world's adjoints of the output state's joint and body coordinates and velocities when the
@@ -1110,7 +1110,7 @@ class DifferentiableDiagnostics:
     that the bodies' velocities could make. The probe finds slow modes that warm start leaves no residual in. Under
     ``articulated_contact_response="propagation"`` both rates are those of the plain sweep, not of the executed
     propagation sweep, so the estimate is also at least the executed solve's error reduction: the first further plain
-    sweep's residual relative to the loaded rows' largest |rhs|. That is ``rate^k`` of the executed iteration for a
+    sweep's residual relative to the loaded rows' largest ``|rhs|``. That is ``rate^k`` of the executed iteration for a
     cold start; a warm start, which starts closer to the fixed point, hides it. Zero for
     the mirrored forward and for ``pgs_adjoint="unrolled"``, which differentiates the executed sweeps.
 
@@ -6518,7 +6518,7 @@ class DifferentiableStep:
                     f"SolverSteel differentiable step: DOFs {zero[:16].tolist()} have zero joint friction and build "
                     "no friction row, so Model.joint_friction.grad stays 0 there; the one-sided derivative at 0 is "
                     "not computed. Use a small positive friction to differentiate them.",
-                    UserWarning,
+                    NewtonWarning,
                     stacklevel=4,
                 )
         device = model.device
