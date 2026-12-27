@@ -239,6 +239,48 @@ def test_body_qdd_differentiable_step(test, device):
             test.assertAlmostEqual(float(analytic[k]), float(fd), delta=2.0e-2 * max(1.0, abs(fd)))
 
 
+@wp.kernel
+def _qdd_square_loss(body_qdd: wp.array[wp.spatial_vector], loss: wp.array[float]):
+    i = wp.tid()
+    a = body_qdd[i]
+    wp.atomic_add(loss, 0, 1.0e-3 * (a[0] * a[0] + 0.5 * a[2] * a[2] - 0.25 * a[4] * a[4]))
+
+
+def test_body_qdd_rejected_in_place_differentiable_step(test, device):
+    """A rejected in-place differentiable step leaves BODY_QDD and the gradient of an earlier taped step intact."""
+    model = _build_pendulum(device)
+    options = newton.solvers.steel.DifferentiableOptions(pgs_adjoint="unrolled", forward="mirrored")
+    solver = SolverSteel(
+        model,
+        differentiable=True,
+        differentiable_options=options,
+        nesterov_momentum=False,
+        velocity_limit_mode="stateless",
+    )
+    observables = solver.observables({QDD}, requires_grad=True)
+    control = model.control()
+    control.joint_f = wp.array([0.3, -0.2], dtype=float, device=device, requires_grad=True)
+    state_in, state_out = model.state(requires_grad=True), model.state(requires_grad=True)
+    state_in.joint_qd.assign(np.array([0.7, -0.4], np.float32))
+    newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
+    loss = wp.zeros(1, dtype=float, device=device, requires_grad=True)
+    tape = wp.Tape()
+    with tape:
+        solver.step(state_in, state_out, control, None, DT, observables=observables)
+        # The adjoint of this nonlinear loss reads the forward BODY_QDD values.
+        wp.launch(_qdd_square_loss, dim=model.body_count, inputs=[observables.body_qdd], outputs=[loss], device=device)
+    qdd = observables.body_qdd.numpy().copy()
+    tape.backward(loss)
+    expected = control.joint_f.grad.numpy().copy()
+    tape.zero()
+    with tape:
+        with test.assertRaisesRegex(ValueError, "distinct input and output states"):
+            solver.step(state_out, state_out, control, None, DT, observables=observables)
+    np.testing.assert_array_equal(observables.body_qdd.numpy(), qdd)
+    tape.backward(loss)
+    np.testing.assert_allclose(control.joint_f.grad.numpy(), expected, rtol=1.0e-5, atol=1.0e-7)
+
+
 def test_body_qdd_graph_capture(test, device):
     """A captured step fills BODY_QDD on replay, as the eager step does."""
     eager, _ = _run(*_box_scene(device), 60)
@@ -371,6 +413,12 @@ for _name in (
     add_function_test(TestSteelBodyQdd, _name, globals()[_name], devices=get_test_devices())
 add_function_test(
     TestSteelBodyQdd, "test_body_qdd_graph_capture", test_body_qdd_graph_capture, devices=get_cuda_test_devices()
+)
+add_function_test(
+    TestSteelBodyQdd,
+    "test_body_qdd_rejected_in_place_differentiable_step",
+    test_body_qdd_rejected_in_place_differentiable_step,
+    devices=get_test_devices(),
 )
 
 

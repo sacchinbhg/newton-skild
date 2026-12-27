@@ -14740,6 +14740,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             and (not math.isfinite(dt) or dt <= 0.0)
         ):
             raise ValueError("BODY_QDD requires a finite positive timestep")
+        if self._differentiable_step is not None:
+            # Rejected before any write, so a caught error leaves observables such as BODY_QDD unchanged.
+            rejection = self._differentiable_rejection
+            if rejection is None and state_in is state_out:
+                rejection = "differentiable=True requires distinct input and output states"
+            if rejection is not None:
+                raise ValueError(rejection)
         if contacts is not None and contacts.rigid_contact_max > self._max_contacts_alloc:
             raise ValueError(
                 "Steel contact capacity mismatch: received "
@@ -14782,8 +14789,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 wp.copy(body_qdd, state_in.body_qd)
                 body_qd_start = body_qdd
         if self._differentiable_step is not None:
-            if self._differentiable_rejection is not None:
-                raise ValueError(self._differentiable_rejection)
             result = self._differentiable_step.step(state_in, state_out, control, contacts, dt, observables)
         else:
             result = self._default_step(state_in, state_out, control, contacts, dt, observables)
